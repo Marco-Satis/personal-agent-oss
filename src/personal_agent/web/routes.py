@@ -55,6 +55,8 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/login/passkey/begin", "public", "login_passkey_begin"),
     Route("POST", "/api/login/passkey/finish", "public", "login_passkey_finish"),
     Route("POST", "/api/recovery", "public", "recovery"),
+    Route("POST", "/api/setup/begin", "public", "setup_begin"),    # the one-time link of `web init` (G4)
+    Route("POST", "/api/setup/finish", "public", "setup_finish"),
     Route("POST", "/api/logout", "session", "logout"),
     Route("POST", "/api/logout-all", "session", "logout_all"),
     Route("GET", "/api/today", "session", "today"),

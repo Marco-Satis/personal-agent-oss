@@ -543,8 +543,24 @@ Step-by-step shortcut: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
 ### Web app (in progress)
 
 The browser app gets its own listener, so the internal routes (`/escalate`, `/internal/`) simply do not
-exist on the port a proxy can reach. Off by default; for now it serves health, session state, the
-approval page, the Twilio webhooks and `/chat`, and answers 401 on every route that will need a sign-in.
+exist on the port a proxy can reach. Off by default; for now it serves health, sign-in, the approval
+page, the Twilio webhooks and `/chat`; the pages behind the sign-in follow.
+
+Accounts come only from the command line; there is no open sign-up page:
+
+```
+personal-agent web init marco      # prints a one-time setup link (15 minutes)
+personal-agent web users           # who exists, whether set up, recovery codes left (never a secret)
+personal-agent web reset marco     # clears password, authenticator and recovery codes, ends all sessions
+```
+
+The link sets a password (at least 12 characters, stored with scrypt) and an authenticator app (TOTP,
+every code works once) and shows ten recovery codes once. Sign-in is password plus authenticator code
+(or one recovery code); passkeys follow. The session lives in a `__Host-` cookie (HttpOnly, Secure,
+SameSite=Strict, 12 hours idle, 7 days at most) and the server keeps only its hash. Every change needs
+the session's CSRF token and an `Origin` equal to `PA_WEB_ORIGIN`. After five wrong tries the wait grows
+(1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Each sign-in
+sends you a notice.
 
 ```
 pip install 'personal-agent[web]'                 # cryptography, for passkeys and web push later

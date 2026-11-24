@@ -628,6 +628,35 @@ def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_web(config: Config, args: argparse.Namespace) -> int:
+    """Accounts of the web app: a one-time setup link (15 min), reset, list. No secret is ever printed twice."""
+    from .web.auth import Accounts, AuthError, Sessions
+
+    accounts = Accounts(config.state_dir)
+    if args.web_command in ("init", "reset"):
+        try:
+            token = accounts.start_setup(args.user, args.role, reset=args.web_command == "reset")
+        except (AuthError, ValueError, OSError) as exc:
+            print(f"web: {exc}", file=sys.stderr)
+            return 1
+        if args.web_command == "reset":
+            ended = Sessions(config.state_dir).end_all(args.user)
+            print(f"{args.user}: password, authenticator and recovery codes cleared, {ended} session(s) ended")
+        base = config.web_origin or "https://<PA_WEB_ORIGIN>"
+        print(f"setup link for {args.user}, valid 15 minutes, works once (open it only yourself):")
+        print(f"{base}/app/#setup={token}")
+        if not config.web_enabled:
+            print("note: PA_WEB is off; the link works once serve runs with PA_WEB=on")
+        return 0
+    people = accounts.people()
+    if not people:
+        print("no accounts; create the first one with: personal-agent web init <id>")
+    for user, role, has_password, has_totp, left in people:
+        state = "ready" if has_password and has_totp else "setup pending"
+        print(f"{user:<32} {role:<9} {state:<14} recovery codes left: {left}")
+    return 0
+
+
 def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     """Pack, list or check backups of the state directory and the vault (never restores)."""
     from .backup import BackupError, backup_dir, create_backup, extract_backup, list_backups, verify_backup
@@ -822,6 +851,15 @@ def build_parser() -> argparse.ArgumentParser:
     devices_revoke = devices_sub.add_parser("revoke", help="revoke a device token at once")
     devices_revoke.add_argument("name")
 
+    web = sub.add_parser("web", help="accounts of the web app: setup link, reset, list")
+    web_sub = web.add_subparsers(dest="web_command", required=True)
+    for name, text in (("init", "create an account and print its one-time setup link (15 min)"),
+                       ("reset", "clear password, authenticator and recovery codes; new setup link")):
+        cmd = web_sub.add_parser(name, help=text)
+        cmd.add_argument("user", help="login id: a-z, 0-9, - and _")
+        cmd.add_argument("--role", default="owner", choices=("owner", "office", "employee", "device"))
+    web_sub.add_parser("users", help="list the accounts (never a secret)")
+
     mail = sub.add_parser("mail", help="the read-only mail reader (PA_MAIL_CONFIG)")
     mail_sub = mail.add_subparsers(dest="mail_command", required=True)
     mail_check = mail_sub.add_parser("check", help="check the mail config (names only; --connect logs in)")
@@ -847,6 +885,7 @@ COMMANDS = {
     "backup": _cmd_backup,
     "audit": _cmd_audit,
     "devices": _cmd_devices,
+    "web": _cmd_web,
 }
 
 

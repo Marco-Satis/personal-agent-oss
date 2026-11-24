@@ -1,0 +1,371 @@
+"""L1-3: accounts, sign-in, sessions, CSRF and lockouts of the web app (design gate G4)."""
+
+import base64
+import json
+import os
+import stat
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+
+from personal_agent.cli import main
+from personal_agent.config import Config
+from personal_agent.server import Agent
+from personal_agent.telephony import FakeProvider
+from personal_agent.web import auth
+from personal_agent.web.auth import (
+    PENDING_COOKIE, SESSION_COOKIE, Accounts, AuthError, Lockout, Pending, Sessions, check_password_rules,
+    csrf_token, hash_password, match_totp, totp_code, totp_step, verify_password, web_dir,
+)
+from personal_agent.web.listener import make_web_server, parse_cookies
+
+ORIGIN = "https://agent.example.org:8788"
+PASSWORD = "correct horse battery"  # pragma: allowlist secret
+DEFAULT_N = auth.SCRYPT_N  # read before the fixture lowers it
+
+
+@pytest.fixture(autouse=True)
+def fast_scrypt(monkeypatch):
+    monkeypatch.setattr(auth, "SCRYPT_N", 2 ** 10)  # the real cost (2^17) is pinned in its own test
+
+
+class Clock:
+    def __init__(self, now=1_795_500_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+# --- passwords, TOTP, recovery codes --------------------------------------------------------------------
+
+
+def test_scrypt_parameters_of_the_design_gate():
+    assert (DEFAULT_N, auth.SCRYPT_R, auth.SCRYPT_P, auth.SCRYPT_MAXMEM) == (2 ** 17, 8, 1, 256 * 1024 * 1024)
+
+
+def test_passwords_hash_and_verify_without_telling_unknown_accounts_apart():
+    stored = hash_password(PASSWORD)
+    assert stored.startswith("scrypt$1024$8$1$") and PASSWORD not in stored
+    assert verify_password(PASSWORD, stored) and not verify_password(PASSWORD + "x", stored)
+    assert not verify_password(PASSWORD, None)  # unknown account: a dummy hash is still computed
+    assert not verify_password(PASSWORD, "scrypt$999999999$8$1$AA$AA")  # cost outside the allowed range
+    assert not verify_password(None, stored) and not verify_password(PASSWORD, "garbage")
+    with pytest.raises(AuthError):
+        check_password_rules("short")
+
+
+SECRET = base64.b32encode(b"12345678901234567890").decode()  # RFC 6238 appendix B, SHA-1
+
+
+@pytest.mark.parametrize("unix,code", [(59, "287082"), (1111111109, "081804"), (1234567890, "005924"),
+                                       (2000000000, "279037")])
+def test_totp_matches_the_rfc_6238_vectors(unix, code):
+    assert totp_code(SECRET, totp_step(unix)) == code
+
+
+def test_totp_allows_one_step_of_drift_and_each_step_once():
+    now = 1_795_500_000.0
+    step = totp_step(now)
+    assert match_totp(SECRET, totp_code(SECRET, step - 1), now, -1) == step - 1
+    assert match_totp(SECRET, totp_code(SECRET, step + 1), now, -1) == step + 1
+    assert match_totp(SECRET, totp_code(SECRET, step - 2), now, -1) is None
+    assert match_totp(SECRET, totp_code(SECRET, step), now, step) is None  # used already
+    assert match_totp(SECRET, " ".join(totp_code(SECRET, step)), now, -1) == step  # "1 2 3 4 5 6" still fine
+    for bad in ("12345", "abcdef", 123456, None, "1234567"):
+        assert match_totp(SECRET, bad, now, -1) is None
+
+
+# --- accounts ------------------------------------------------------------------------------------------
+
+
+def test_setup_link_works_once_and_expires(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    token = accounts.start_setup("marco")
+    assert accounts.setup_user(token) == "marco" and accounts.setup_user(token + "x") is None
+    with pytest.raises(AuthError, match="exists"):
+        accounts.start_setup("marco")
+    with pytest.raises(AuthError):
+        accounts.start_setup("Marco Satis")
+    secret = auth.new_totp_secret()
+    with pytest.raises(AuthError, match="code"):
+        accounts.finish_setup(token, PASSWORD, secret, "000000")
+    with pytest.raises(AuthError, match="password"):
+        accounts.finish_setup(token, "short", secret, totp_code(secret, totp_step(clock.now)))
+    user, codes = accounts.finish_setup(token, PASSWORD, secret, totp_code(secret, totp_step(clock.now)))
+    assert user == "marco" and len(codes) == 10 and len(set(codes)) == 10
+    assert accounts.setup_user(token) is None  # used
+    late = accounts.start_setup("anna", reset=False)
+    clock.now += 15 * 60 + 1
+    assert accounts.setup_user(late) is None  # expired
+    assert accounts.people() == [("anna", "owner", False, False, 0), ("marco", "owner", True, True, 10)]
+    assert accounts.owners() == 2
+
+
+def test_totp_and_recovery_codes_work_once(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    _, codes = accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret,
+                                     totp_code(secret, totp_step(clock.now)))
+    assert not accounts.use_totp("marco", totp_code(secret, totp_step(clock.now)))  # the setup used this step
+    assert accounts.use_totp("marco", totp_code(secret, totp_step(clock.now) + 1))
+    assert not accounts.use_totp("marco", totp_code(secret, totp_step(clock.now) + 1))
+    assert accounts.use_recovery("marco", codes[0].upper().replace("-", " ")) == 9
+    assert accounts.use_recovery("marco", codes[0]) is None
+    assert accounts.use_recovery("nobody", codes[1]) is None and accounts.use_recovery("marco", "x") is None
+
+
+def test_reset_clears_every_factor(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    accounts.finish_setup(accounts.start_setup("marco", "office"), PASSWORD, secret,
+                          totp_code(secret, totp_step(clock.now)))
+    with pytest.raises(AuthError, match="no such"):
+        accounts.start_setup("anna", reset=True)
+    accounts.start_setup("marco", reset=True)
+    assert accounts.people() == [("marco", "office", False, False, 0)]  # role kept, factors gone
+
+
+def test_files_are_private_and_hold_no_plain_secret(tmp_path):
+    clock = Clock()
+    accounts, sessions = Accounts(tmp_path, clock), Sessions(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    token = accounts.start_setup("marco")
+    _, codes = accounts.finish_setup(token, PASSWORD, secret, totp_code(secret, totp_step(clock.now)))
+    session = sessions.create("marco")
+    directory = web_dir(tmp_path)
+    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+    raw = ""
+    for name in ("users.json", "sessions.json"):
+        assert stat.S_IMODE(os.stat(directory / name).st_mode) == 0o600
+        raw += (directory / name).read_text()
+    for plain in (PASSWORD, token, session, codes[0], codes[0].replace("-", "")):
+        assert plain not in raw
+
+
+# --- sessions, pending, lockouts -----------------------------------------------------------------------
+
+
+def test_sessions_expire_idle_and_absolute_and_end_everywhere(tmp_path):
+    clock = Clock()
+    sessions = Sessions(tmp_path, clock)
+    a, b = sessions.create("marco"), sessions.create("marco")
+    assert sessions.user(a) == "marco" and sessions.user("x" * 43) is None and sessions.user(None) is None
+    clock.now += 11 * 3600
+    assert sessions.user(a) == "marco"  # touched: idle starts again
+    clock.now += 11 * 3600
+    assert sessions.user(a) == "marco" and sessions.user(b) is None  # b idled out after 12 h
+    for _ in range(13):  # 22 h + 13 x 11 h = 165 h: still inside 7 days, always touched in time
+        clock.now += 11 * 3600
+        assert sessions.user(a) == "marco"
+    clock.now += 11 * 3600
+    assert sessions.user(a) is None  # 176 h: never longer than 7 days
+    c, d = sessions.create("marco"), sessions.create("anna")
+    assert sessions.end_all("marco") == 1 and sessions.user(c) is None and sessions.user(d) == "anna"
+    sessions.end(d)
+    assert sessions.user(d) is None
+
+
+def test_csrf_token_belongs_to_its_session():
+    assert csrf_token("a" * 43) == csrf_token("a" * 43) != csrf_token("b" * 43)
+
+
+def test_pending_tokens_expire_and_are_taken_once():
+    clock = Clock()
+    pending = Pending(ttl_s=300, clock=clock)
+    token = pending.put("marco")
+    assert pending.get(token) == "marco" and pending.get(token, take=True) == "marco" and pending.get(token) is None
+    late = pending.put("marco")
+    clock.now += 301
+    assert pending.get(late) is None
+
+
+def test_lockout_waits_grow_after_five_failures_and_cap_each_account():
+    clock = Clock()
+    lockout = Lockout(clock)
+    for _ in range(5):
+        assert lockout.wait_s("marco", "100.64.0.1") == 0
+        lockout.fail("marco", "100.64.0.1")
+    assert lockout.wait_s("marco", "100.64.0.1") == 60  # the sixth try waits a minute
+    assert lockout.wait_s("marco", "100.64.0.2") == 0   # another address is not affected
+    clock.now += 60
+    assert lockout.wait_s("marco", "100.64.0.1") == 0
+    lockout.fail("marco", "100.64.0.1")
+    assert lockout.wait_s("marco", "100.64.0.1") == 120
+    lockout.success("marco", "100.64.0.1")
+    assert lockout.wait_s("marco", "100.64.0.1") == 0
+    for i in range(14):  # 6 + 14 = 20 failures within the hour, spread over addresses
+        lockout.fail("marco", f"100.64.1.{i}")
+    assert lockout.wait_s("marco", "100.64.9.9") > 3000  # the account cap holds for every address
+
+
+# --- over HTTP -----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def web(tmp_path):
+    config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "sessions", port=0, web_port=0,
+                    web_enabled=True, web_origin=ORIGIN)
+    agent = Agent(config, provider=FakeProvider())
+    server = make_web_server(agent)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    yield server, f"http://127.0.0.1:{server.server_address[1]}", config
+    server.shutdown()
+    server.server_close()
+
+
+def call(url, method="GET", payload=None, headers=None, origin=ORIGIN):
+    data = json.dumps(payload).encode() if payload is not None else None
+    head = {"Content-Type": "application/json", **({"Origin": origin} if origin else {}), **(headers or {})}
+    req = urllib.request.Request(url, data=data, method=method, headers=head)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.headers, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, json.loads(e.read().decode() or "{}")
+
+
+def jar(headers):
+    """Set-Cookie headers -> Cookie header value (only cookies with a value)."""
+    cookies = {}
+    for line in headers.get_all("Set-Cookie") or []:
+        name, _, rest = line.partition("=")
+        value = rest.split(";", 1)[0]
+        cookies[name] = value
+    return "; ".join(f"{k}={v}" for k, v in cookies.items() if v)
+
+
+def set_up(base, config, user="marco"):
+    token = Accounts(config.state_dir).start_setup(user)
+    code, _, begin = call(base + "/api/setup/begin", "POST", {"token": token})
+    assert code == 200 and begin["user"] == user and begin["otpauth_uri"].startswith("otpauth://totp/")
+    secret = begin["totp_secret"]
+    code, headers, done = call(base + "/api/setup/finish", "POST",
+                               {"token": token, "password": PASSWORD, "code": totp_code(secret, totp_step(time.time()))})
+    assert code == 200 and len(done["recovery_codes"]) == 10
+    return token, secret, done, headers
+
+
+def test_setup_link_signs_in_and_the_cookie_is_strict(web):
+    _, base, config = web
+    token, _, done, headers = set_up(base, config)
+    line = [c for c in headers.get_all("Set-Cookie") if c.startswith(SESSION_COOKIE + "=")][0]
+    for flag in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict", "Max-Age=604800"):
+        assert flag in line
+    cookie = jar(headers)
+    code, _, state = call(base + "/api/session", headers={"Cookie": cookie})
+    assert state == {"authenticated": True, "user": "marco", "role": "owner", "csrf": done["csrf"]}
+    assert call(base + "/api/setup/begin", "POST", {"token": token})[0] == 401  # the link works once
+    session_token = parse_cookies(cookie)[SESSION_COOKIE]
+    assert session_token not in (web_dir(config.state_dir) / "sessions.json").read_text()
+
+
+def test_session_routes_need_the_cookie_and_changes_need_csrf_and_origin(web):
+    _, base, config = web
+    _, _, done, headers = set_up(base, config)
+    cookie = jar(headers)
+    assert call(base + "/api/today", headers={"Cookie": cookie})[0] == 501  # signed in; the page comes in L1-5
+    assert call(base + "/api/today")[0] == 401
+    assert call(base + "/api/logout", "POST", {}, {"Cookie": cookie})[0] == 403  # no CSRF token
+    csrf = {"Cookie": cookie, "X-CSRF-Token": done["csrf"]}
+    assert call(base + "/api/logout", "POST", {}, csrf, origin="https://evil.example")[0] == 403
+    assert call(base + "/api/logout", "POST", {}, csrf, origin=None)[0] == 403
+    assert call(base + "/api/logout", "POST", {}, {**csrf, "Sec-Fetch-Site": "cross-site"})[0] == 403
+    assert call(base + "/api/logout", "POST", {}, {**csrf, "X-CSRF-Token": "é" * 10})[0] == 403
+    code, headers, _ = call(base + "/api/logout", "POST", {}, csrf)
+    assert code == 200 and headers["Clear-Site-Data"] == '"cache", "storage"'
+    assert call(base + "/api/session", headers={"Cookie": cookie})[2] == {"authenticated": False}
+
+
+def test_password_then_authenticator_and_each_code_once(web):
+    _, base, config = web
+    _, secret, _, _ = set_up(base, config)
+    assert call(base + "/api/login/password", "POST", {"user": "marco", "password": "wrong password!"})[0] == 401  # pragma: allowlist secret
+    assert call(base + "/api/login/password", "POST", {"user": "nobody", "password": PASSWORD})[0] == 401
+    code, headers, body = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    assert code == 200 and body == {"next": "totp"}
+    pending = jar(headers)
+    assert PENDING_COOKIE in pending and SESSION_COOKIE not in pending
+    used = totp_code(secret, totp_step(time.time()))  # the setup used the current step
+    assert call(base + "/api/login/totp", "POST", {"code": used}, {"Cookie": pending})[0] == 401
+    assert call(base + "/api/login/totp", "POST", {"code": "123456"})[0] == 401  # no pending cookie
+    fresh = totp_code(secret, totp_step(time.time()) + 1)
+    code, headers, body = call(base + "/api/login/totp", "POST", {"code": fresh}, {"Cookie": pending})
+    assert code == 200 and body["authenticated"] and SESSION_COOKIE in jar(headers)
+    assert call(base + "/api/login/totp", "POST", {"code": fresh}, {"Cookie": pending})[0] == 401  # pending used up
+
+
+def test_recovery_code_replaces_the_authenticator_once(web):
+    _, base, config = web
+    _, _, done, _ = set_up(base, config)
+    recovery = done["recovery_codes"][0]
+    for expected in (200, 401):
+        _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+        assert call(base + "/api/recovery", "POST", {"code": recovery}, {"Cookie": jar(headers)})[0] == expected
+
+
+def test_sixth_wrong_password_waits(web):
+    _, base, config = web
+    set_up(base, config)
+    for _ in range(5):
+        assert call(base + "/api/login/password", "POST", {"user": "marco", "password": "x" * 12})[0] == 401
+    code, headers, body = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    assert code == 429 and headers["Retry-After"] == "60" and body["retry_after"] == 60
+
+
+def test_sign_in_needs_json_from_the_app_itself(web):
+    _, base, config = web
+    set_up(base, config)
+    req = urllib.request.Request(base + "/api/login/password", data=b"user=marco&password=x", method="POST",
+                                 headers={"Origin": ORIGIN, "Content-Type": "application/x-www-form-urlencoded"})
+    with pytest.raises(urllib.error.HTTPError) as err:
+        urllib.request.urlopen(req, timeout=5)
+    assert err.value.code == 400
+    assert call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD},
+                origin="https://evil.example")[0] == 403
+
+
+def test_logout_everywhere_ends_every_session_of_the_person(web):
+    _, base, config = web
+    _, secret, done, headers = set_up(base, config)
+    first = jar(headers)
+    _, h, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    _, h2, body = call(base + "/api/login/totp", "POST", {"code": totp_code(secret, totp_step(time.time()) + 1)},
+                       {"Cookie": jar(h)})
+    second = jar(h2)
+    code, _, result = call(base + "/api/logout-all", "POST", {}, {"Cookie": second, "X-CSRF-Token": body["csrf"]})
+    assert code == 200 and result["ended"] == 2
+    assert call(base + "/api/today", headers={"Cookie": first})[0] == 401
+
+
+def test_setup_with_a_wrong_or_expired_link(web):
+    _, base, config = web
+    assert call(base + "/api/setup/begin", "POST", {"token": "x" * 43})[0] == 401
+    token = Accounts(config.state_dir).start_setup("marco")
+    assert call(base + "/api/setup/finish", "POST", {"token": token, "password": PASSWORD, "code": "123456"})[0] == 409
+    _, _, begin = call(base + "/api/setup/begin", "POST", {"token": token})
+    code, _, body = call(base + "/api/setup/finish", "POST", {"token": token, "password": "short", "code": "000000"})
+    assert code == 400 and "password" in body["error"]
+
+
+# --- CLI -----------------------------------------------------------------------------------------------
+
+
+def test_cli_prints_a_one_time_link_and_lists_without_secrets(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("PA_WEB_ORIGIN", ORIGIN)
+    assert main(["web", "users"]) == 0 and "no accounts" in capsys.readouterr().out
+    assert main(["web", "init", "marco"]) == 0
+    out = capsys.readouterr().out
+    link = [line for line in out.splitlines() if line.startswith(ORIGIN + "/app/#setup=")][0]
+    assert Accounts(tmp_path / "state").setup_user(link.split("=", 1)[1]) == "marco"
+    assert main(["web", "init", "marco"]) == 1
+    assert main(["web", "users"]) == 0 and "setup pending" in capsys.readouterr().out
+    assert main(["web", "reset", "marco"]) == 0 and "0 session(s) ended" in capsys.readouterr().out

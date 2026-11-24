@@ -18,6 +18,7 @@ Sign-in arrives with L1-3: until then every route that needs a session answers 4
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import logging
@@ -29,6 +30,10 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from ..server import MAX_BODY, Agent, Handler
+from .auth import (
+    PENDING_COOKIE, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S, USER_RE, Accounts, AuthError, Lockout, Pending,
+    Sessions, csrf_token, new_totp_secret, otpauth_uri, verify_password,
+)
 from .routes import resolve
 
 log = logging.getLogger(__name__)
@@ -99,6 +104,31 @@ def client_ip(peer: str, forwarded_for: str | None, proxies: tuple[Network, ...]
     return address
 
 
+def parse_cookies(header: str | None) -> dict[str, str]:
+    """name -> value; the first occurrence of a name wins, oversized values are dropped."""
+    cookies: dict[str, str] = {}
+    for part in (header or "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name and name not in cookies and len(value) <= 200:
+            cookies[name] = value
+    return cookies
+
+
+def cookie(name: str, value: str, max_age: int) -> str:
+    return f"{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max(0, int(max_age))}"
+
+
+class WebState:
+    """What the web listener keeps besides the agent: accounts, sessions and the short-lived state."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.accounts = Accounts(state_dir)
+        self.sessions = Sessions(state_dir)
+        self.lockout = Lockout()
+        self.pending_login = Pending()           # password passed, second factor missing
+        self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
+
+
 def static_file(dist: Path, rest: str) -> Path | None:
     """The file under `dist` for the URL rest, or None: no dot segments, no symlinks, known types only."""
     segments = (rest or "index.html").split("/")
@@ -126,6 +156,9 @@ class WebHandler(Handler):
     """Routes by `routes.ROUTES` only; reuses the checks of the existing public routes."""
 
     dist_dir: Path = DIST_DIR
+    web: WebState  # set by make_web_server
+    session_token: str | None = None
+    user: str | None = None
 
     def setup(self) -> None:
         super().setup()
@@ -188,7 +221,18 @@ class WebHandler(Handler):
                 self._json(404, {"error": "not found"})
             return
         if route.access in ("session", "confirm"):
-            self._json(401, {"error": "unauthorized"})  # sign-in arrives with L1-3
+            session = self._session()
+            if session is None:
+                self._json(401, {"error": "unauthorized"})
+                return
+            self.session_token, self.user = session
+            sent = self.headers.get("X-CSRF-Token", "").encode("utf-8", "replace")  # bytes: any header is safe
+            if method != "GET" and not (self._same_origin() and hmac.compare_digest(
+                    sent, csrf_token(self.session_token).encode())):
+                self._json(403, {"error": "forbidden"})
+                return
+        elif route.access == "public" and method != "GET" and not self._same_origin():
+            self._json(403, {"error": "forbidden"})  # sign-in forms only from the app itself (login CSRF)
             return
         body = b""
         if method != "GET":
@@ -207,8 +251,181 @@ class WebHandler(Handler):
     def _web_health(self, params: dict, query: str, body: bytes) -> None:
         self._json(200, {"ok": True})
 
+    # --- sign-in (L1-3) ---
+
+    def _same_origin(self) -> bool:
+        """Origin equals PA_WEB_ORIGIN exactly; a fetch metadata header, if sent, says same-origin."""
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if not origin or origin != (self.agent.config.web_origin or "").lower():
+            return False
+        site = self.headers.get("Sec-Fetch-Site")
+        return site is None or site.strip().lower() == "same-origin"
+
+    def _session(self) -> tuple[str, str] | None:
+        token = parse_cookies(self.headers.get("Cookie")).get(SESSION_COOKIE)
+        user = self.web.sessions.user(token)
+        if user is None or self.web.accounts.get(user) is None:
+            return None
+        return token, user  # type: ignore[return-value]
+
+    def _address(self) -> str:
+        return str(self.client_ip() or "?")
+
+    def _payload(self, body: bytes) -> dict | None:
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return None
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _reply(self, code: int, payload: dict, cookies: list[str] = (), extra: dict[str, str] | None = None) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for value in cookies:
+            self.send_header("Set-Cookie", value)
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _too_many(self, wait_s: int) -> None:
+        self._reply(429, {"error": "too many attempts, wait", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
+
+    def _notice(self, text: str) -> None:
+        notifier = self.agent.notifier
+        if notifier is None:
+            return
+        try:
+            notifier.send("info", lambda _target: text)
+        except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in
+            log.warning("sign-in notice failed: %s", type(exc).__name__)
+
+    def _signed_in(self, user: str, how: str) -> None:
+        self.web.lockout.success(user, self._address())
+        token = self.web.sessions.create(user)
+        role = (self.web.accounts.get(user) or {}).get("role")
+        self._notice(f"web sign-in: {user} ({how}) from {self._address()}")
+        self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(token)},
+                    [cookie(SESSION_COOKIE, token, SESSION_MAX_S), cookie(PENDING_COOKIE, "", 0)])
+
     def _web_session_state(self, params: dict, query: str, body: bytes) -> None:
-        self._json(200, {"authenticated": False})
+        session = self._session()
+        if session is None:
+            self._json(200, {"authenticated": False})
+            return
+        token, user = session
+        role = (self.web.accounts.get(user) or {}).get("role")
+        self._json(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(token)})
+
+    def _web_login_password(self, params: dict, query: str, body: bytes) -> None:
+        data = self._payload(body)
+        if data is None:
+            self._json(400, {"error": "invalid request"})
+            return
+        user = data.get("user")
+        account = user if isinstance(user, str) and USER_RE.fullmatch(user) else "?"
+        wait = self.web.lockout.wait_s(account, self._address())
+        if wait:
+            self._too_many(wait)
+            return
+        entry = self.web.accounts.get(user)
+        stored = entry.get("password") if entry else None
+        if not verify_password(data.get("password"), stored) or not (entry or {}).get("totp"):
+            self.web.lockout.fail(account, self._address())
+            self._json(401, {"error": "sign-in failed"})
+            return
+        pending = self.web.pending_login.put(account)
+        self._reply(200, {"next": "totp"}, [cookie(PENDING_COOKIE, pending, PENDING_TTL_S)])
+
+    def _second_factor(self, body: bytes, check, how: str) -> None:  # noqa: ANN001 - check(user, code) -> bool
+        data = self._payload(body)
+        pending = parse_cookies(self.headers.get("Cookie")).get(PENDING_COOKIE)
+        user = self.web.pending_login.get(pending)
+        if data is None or user is None:
+            self._json(401, {"error": "sign-in failed"})
+            return
+        wait = self.web.lockout.wait_s(user, self._address())
+        if wait:
+            self._too_many(wait)
+            return
+        if not check(user, data.get("code")):
+            self.web.lockout.fail(user, self._address())
+            self._json(401, {"error": "sign-in failed"})
+            return
+        self.web.pending_login.get(pending, take=True)
+        self._signed_in(user, how)
+
+    def _web_login_totp(self, params: dict, query: str, body: bytes) -> None:
+        self._second_factor(body, self.web.accounts.use_totp, "authenticator")
+
+    def _web_recovery(self, params: dict, query: str, body: bytes) -> None:
+        def check(user: str, code: object) -> bool:
+            left = self.web.accounts.use_recovery(user, code)
+            if left is not None:
+                self._notice(f"web: {user} used a recovery code, {left} left")
+            return left is not None
+
+        self._second_factor(body, check, "recovery code")
+
+    def _web_logout(self, params: dict, query: str, body: bytes) -> None:
+        self.web.sessions.end(self.session_token or "")
+        self._reply(200, {"ok": True}, [cookie(SESSION_COOKIE, "", 0)], {"Clear-Site-Data": '"cache", "storage"'})
+
+    def _web_logout_all(self, params: dict, query: str, body: bytes) -> None:
+        ended = self.web.sessions.end_all(self.user or "")
+        self._notice(f"web: {self.user} signed out everywhere ({ended} sessions)")
+        self._reply(200, {"ok": True, "ended": ended}, [cookie(SESSION_COOKIE, "", 0)],
+                    {"Clear-Site-Data": '"cache", "storage"'})
+
+    def _setup_guard(self, data: dict | None) -> tuple[str, str] | None:
+        """(token, user) of a valid setup link, or None after an answer was sent."""
+        wait = self.web.lockout.wait_s("setup", self._address())
+        if wait:
+            self._too_many(wait)
+            return None
+        token = data.get("token") if data else None
+        user = self.web.accounts.setup_user(token)
+        if user is None:
+            self.web.lockout.fail("setup", self._address())
+            self._json(401, {"error": "the setup link is invalid or expired"})
+            return None
+        return token, user  # type: ignore[return-value]
+
+    def _web_setup_begin(self, params: dict, query: str, body: bytes) -> None:
+        found = self._setup_guard(self._payload(body))
+        if found is None:
+            return
+        token, user = found
+        secret = self.web.pending_setup.get(token) or new_totp_secret()
+        self.web.pending_setup.put(secret, key=token)
+        self._json(200, {"user": user, "totp_secret": secret, "otpauth_uri": otpauth_uri(secret, user)})
+
+    def _web_setup_finish(self, params: dict, query: str, body: bytes) -> None:
+        data = self._payload(body)
+        found = self._setup_guard(data)
+        if found is None:
+            return
+        token, user = found
+        secret = self.web.pending_setup.get(token)
+        if secret is None:
+            self._json(409, {"error": "start the setup again"})
+            return
+        try:
+            user, codes = self.web.accounts.finish_setup(token, data.get("password"), secret, data.get("code"))
+        except AuthError as exc:
+            self.web.lockout.fail("setup", self._address())
+            self._json(400, {"error": str(exc)})
+            return
+        self.web.pending_setup.get(token, take=True)
+        session = self.web.sessions.create(user)
+        role = (self.web.accounts.get(user) or {}).get("role")
+        self._notice(f"web: account {user} set up from {self._address()}")
+        self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(session),
+                          "recovery_codes": codes}, [cookie(SESSION_COOKIE, session, SESSION_MAX_S)])
 
     def _web_app(self, params: dict, query: str, body: bytes) -> None:
         target = static_file(self.dist_dir, params["rest"])
@@ -268,7 +485,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThreadingHTTPServer:
-    handler = type("BoundWebHandler", (WebHandler,), {"agent": agent})
+    handler = type("BoundWebHandler", (WebHandler,), {"agent": agent, "web": WebState(agent.config.state_dir)})
     return BoundedThreadingHTTPServer((agent.config.bind_host, agent.config.web_port), handler, max_threads)
 
 

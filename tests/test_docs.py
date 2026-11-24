@@ -39,8 +39,9 @@ def test_cli_has_no_command_that_sends_to_a_session():
     commands = _subcommands(build_parser())
     assert set(commands) == set(COMMANDS) == {
         "serve", "escalate", "status", "simulate", "chat", "vault", "plugins", "brief", "hooks", "telegram", "safety",
-        "modules", "mail", "backup", "audit", "devices"}
+        "modules", "mail", "backup", "audit", "devices", "web"}
     assert set(_subcommands(commands["telegram"])) == {"pair", "status", "unpair"}
+    assert set(_subcommands(commands["web"])) == {"init", "reset", "users"}  # accounts only, never sends anything
     assert set(_subcommands(commands["backup"])) == {"create", "list", "verify", "extract"}  # extract: empty folder only
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}

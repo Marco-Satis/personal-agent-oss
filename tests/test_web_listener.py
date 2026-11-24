@@ -58,6 +58,7 @@ def test_route_table_is_exactly_design_gate_g6():
         ("GET", "/healthz"), ("GET", "/api/session"),
         ("POST", "/api/login/password"), ("POST", "/api/login/totp"), ("POST", "/api/login/passkey/begin"),
         ("POST", "/api/login/passkey/finish"), ("POST", "/api/recovery"),
+        ("POST", "/api/setup/begin"), ("POST", "/api/setup/finish"),
         ("POST", "/api/logout"), ("POST", "/api/logout-all"),
         ("GET", "/api/today"), ("GET", "/api/approvals"), ("POST", "/api/approvals/<id>"), ("GET", "/api/system"),
         ("GET", "/api/settings"), ("PUT", "/api/settings"),
@@ -108,7 +109,8 @@ def test_public_routes_unknown_paths_and_wrong_methods(web):
     _, base = web
     assert call(base + "/healthz")[:3:2] == (200, '{"ok": true}')
     assert json.loads(call(base + "/api/session")[2]) == {"authenticated": False}
-    assert call(base + "/api/login/password", "POST", b"{}")[0] == 501  # sign-in arrives with L1-3
+    assert call(base + "/api/login/password", "POST", b"{}")[0] == 403  # no Origin: never from another site
+    assert call(base + "/api/login/passkey/begin", "POST", b"{}", {"Origin": ORIGIN})[0] == 501  # passkeys: L1-4
     assert call(base + "/nope")[0] == 404
     assert call(base + "/api")[0] == 404
     code, headers, _ = call(base + "/healthz", "DELETE")
@@ -133,8 +135,9 @@ def test_security_headers_on_every_answer(web):
     _, base = web
     for code, headers, _ in (call(base + "/healthz"), call(base + "/api/today"), call(base + "/nope"),
                              call(base + "/healthz", "DELETE"),
-                             call(base + "/api/login/totp", "POST", b"x" * (MAX_API_BODY + 1))):
-        assert code in (200, 401, 404, 405, 413) and _security_headers_ok(headers)
+                             call(base + "/api/login/totp", "POST", b"x" * (MAX_API_BODY + 1), {"Origin": ORIGIN}),
+                             call(base + "/api/login/totp", "POST", b"{}")):
+        assert code in (200, 401, 403, 404, 405, 413) and _security_headers_ok(headers)
     # the approval page keeps its own, stricter policy instead of a second one
     code, headers, body = call(base + "/approve/" + "a" * 32)
     assert code == 404 and headers["Content-Type"].startswith("text/html")
@@ -156,8 +159,9 @@ def test_no_hsts_for_a_local_http_origin(tmp_path):
 
 def test_body_limits_per_route_family(web):
     _, base = web
-    assert call(base + "/api/login/password", "POST", b"x" * 9000)[0] == 501  # API: up to 64 KB
-    assert call(base + "/api/login/password", "POST", b"x" * (MAX_API_BODY + 1))[0] == 413
+    same = {"Origin": ORIGIN}
+    assert call(base + "/api/login/passkey/begin", "POST", b"x" * 9000, same)[0] == 501  # API: up to 64 KB
+    assert call(base + "/api/login/passkey/begin", "POST", b"x" * (MAX_API_BODY + 1), same)[0] == 413
     assert call(base + "/chat", "POST", b"x" * 9000)[0] == 413  # existing routes keep 8 KB
 
 
