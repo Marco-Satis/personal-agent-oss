@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import stat
+import sys
 import threading
 import urllib.parse
 from http.server import ThreadingHTTPServer
@@ -31,8 +32,9 @@ from pathlib import Path
 
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
-    PENDING_COOKIE, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S, USER_RE, Accounts, AuthError, Lockout, Pending,
-    Sessions, csrf_token, new_totp_secret, otpauth_uri, verify_password,
+    DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S, USER_RE, Accounts,
+    AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user, new_totp_secret,
+    otpauth_uri, prepare, server_key, verify_password,
 )
 from .routes import resolve
 
@@ -125,6 +127,8 @@ class WebState:
         self.accounts = Accounts(state_dir)
         self.sessions = Sessions(state_dir)
         self.lockout = Lockout()
+        self.key = server_key(state_dir)  # known-device cookies (review M3)
+        prepare()  # the dummy hash, so the first unknown account takes no longer (review N7)
         self.pending_login = Pending()           # password passed, second factor missing
         self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
 
@@ -169,7 +173,7 @@ class WebHandler(Handler):
         super().send_header(keyword, value)
 
     def end_headers(self) -> None:
-        path = urllib.parse.urlsplit(getattr(self, "path", "") or "").path
+        path = (getattr(self, "path", "") or "").split("?", 1)[0]  # no parsing here: it must never fail
         extra = list(BASE_HEADERS)
         if "content-security-policy" not in self._sent_headers:
             extra.append(("Content-Security-Policy", APP_CSP))  # the approval page brings its own, stricter one
@@ -184,8 +188,8 @@ class WebHandler(Handler):
         super().end_headers()
 
     def client_ip(self) -> Address | None:
-        return client_ip(str(self.client_address[0]), self.headers.get("X-Forwarded-For"),
-                         self.agent.config.trusted_proxies)
+        forwarded = ", ".join(self.headers.get_all("X-Forwarded-For") or [])  # every header line (review N5)
+        return client_ip(str(self.client_address[0]), forwarded or None, self.agent.config.trusted_proxies)
 
     def _read_body(self, limit: int = MAX_BODY) -> bytes | None:
         try:
@@ -211,7 +215,11 @@ class WebHandler(Handler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
-        parts = urllib.parse.urlsplit(self.path)
+        try:
+            parts = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self._json(400, {"error": "invalid request"})
+            return
         route, params, allowed = resolve(method, parts.path)
         if route is None:
             if allowed:
@@ -231,6 +239,9 @@ class WebHandler(Handler):
                     sent, csrf_token(self.session_token).encode())):
                 self._json(403, {"error": "forbidden"})
                 return
+            if route.access == "confirm" and not self.web.sessions.confirmed(self.session_token):
+                self._json(403, {"error": "confirm required"})  # fail closed (review M4)
+                return
         elif route.access == "public" and method != "GET" and not self._same_origin():
             self._json(403, {"error": "forbidden"})  # sign-in forms only from the app itself (login CSRF)
             return
@@ -244,7 +255,13 @@ class WebHandler(Handler):
         if handler is None:
             self._json(501, {"error": "not available yet"})
             return
-        handler(params, parts.query, body)
+        try:
+            handler(params, parts.query, body)
+        except Busy:
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+        except Exception as exc:  # noqa: BLE001 - one bad request never takes the listener down
+            log.warning("web %s %s failed: %s", method, route.path, type(exc).__name__)
+            self._json(500, {"error": "internal error"})
 
     # --- handlers ---
 
@@ -269,14 +286,17 @@ class WebHandler(Handler):
         return token, user  # type: ignore[return-value]
 
     def _address(self) -> str:
-        return str(self.client_ip() or "?")
+        return address_key(str(self.client_ip() or "?"))
+
+    def _known_device(self, user: str) -> bool:
+        return device_user(self.web.key, parse_cookies(self.headers.get("Cookie")).get(DEVICE_COOKIE)) == user
 
     def _payload(self, body: bytes) -> dict | None:
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             return None
         try:
             data = json.loads(body.decode("utf-8") or "{}")
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return None
         return data if isinstance(data, dict) else None
 
@@ -305,12 +325,12 @@ class WebHandler(Handler):
             log.warning("sign-in notice failed: %s", type(exc).__name__)
 
     def _signed_in(self, user: str, how: str) -> None:
-        self.web.lockout.success(user, self._address())
         token = self.web.sessions.create(user)
         role = (self.web.accounts.get(user) or {}).get("role")
         self._notice(f"web sign-in: {user} ({how}) from {self._address()}")
         self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(token)},
-                    [cookie(SESSION_COOKIE, token, SESSION_MAX_S), cookie(PENDING_COOKIE, "", 0)])
+                    [cookie(SESSION_COOKIE, token, SESSION_MAX_S), cookie(PENDING_COOKIE, "", 0),
+                     cookie(DEVICE_COOKIE, device_token(self.web.key, user), DEVICE_MAX_S)])
 
     def _web_session_state(self, params: dict, query: str, body: bytes) -> None:
         session = self._session()
@@ -328,16 +348,16 @@ class WebHandler(Handler):
             return
         user = data.get("user")
         account = user if isinstance(user, str) and USER_RE.fullmatch(user) else "?"
-        wait = self.web.lockout.wait_s(account, self._address())
+        wait = self.web.lockout.attempt(account, self._address(), self._known_device(account))
         if wait:
             self._too_many(wait)
             return
         entry = self.web.accounts.get(user)
         stored = entry.get("password") if entry else None
         if not verify_password(data.get("password"), stored) or not (entry or {}).get("totp"):
-            self.web.lockout.fail(account, self._address())
             self._json(401, {"error": "sign-in failed"})
             return
+        self.web.lockout.success(account, self._address())
         pending = self.web.pending_login.put(account)
         self._reply(200, {"next": "totp"}, [cookie(PENDING_COOKIE, pending, PENDING_TTL_S)])
 
@@ -348,14 +368,15 @@ class WebHandler(Handler):
         if data is None or user is None:
             self._json(401, {"error": "sign-in failed"})
             return
-        wait = self.web.lockout.wait_s(user, self._address())
+        key = "2fa:" + user  # its own counter: guessing passwords never blocks the second step (review M3)
+        wait = self.web.lockout.attempt(key, self._address(), self._known_device(user))
         if wait:
             self._too_many(wait)
             return
         if not check(user, data.get("code")):
-            self.web.lockout.fail(user, self._address())
             self._json(401, {"error": "sign-in failed"})
             return
+        self.web.lockout.success(key, self._address())
         self.web.pending_login.get(pending, take=True)
         self._signed_in(user, how)
 
@@ -371,6 +392,22 @@ class WebHandler(Handler):
 
         self._second_factor(body, check, "recovery code")
 
+    def _web_confirm(self, params: dict, query: str, body: bytes) -> None:
+        """A fresh second factor inside a session (5 min), for confirm routes and level-3 approvals (G4)."""
+        data = self._payload(body)
+        user = self.user or ""
+        key = "confirm:" + user
+        wait = self.web.lockout.attempt(key, self._address())
+        if wait:
+            self._too_many(wait)
+            return
+        if data is None or not self.web.accounts.use_totp(user, data.get("code")):
+            self._json(401, {"error": "the code does not match"})
+            return
+        self.web.lockout.success(key, self._address())
+        self.web.sessions.confirm(self.session_token or "")
+        self._json(200, {"confirmed": True})
+
     def _web_logout(self, params: dict, query: str, body: bytes) -> None:
         self.web.sessions.end(self.session_token or "")
         self._reply(200, {"ok": True}, [cookie(SESSION_COOKIE, "", 0)], {"Clear-Site-Data": '"cache", "storage"'})
@@ -383,16 +420,17 @@ class WebHandler(Handler):
 
     def _setup_guard(self, data: dict | None) -> tuple[str, str] | None:
         """(token, user) of a valid setup link, or None after an answer was sent."""
-        wait = self.web.lockout.wait_s("setup", self._address())
+        key = "setup@" + self._address()  # per address only: a 256-bit link needs no global cap (review N1)
+        wait = self.web.lockout.attempt(key, self._address())
         if wait:
             self._too_many(wait)
             return None
         token = data.get("token") if data else None
         user = self.web.accounts.setup_user(token)
         if user is None:
-            self.web.lockout.fail("setup", self._address())
             self._json(401, {"error": "the setup link is invalid or expired"})
             return None
+        self.web.lockout.success(key, self._address())
         return token, user  # type: ignore[return-value]
 
     def _web_setup_begin(self, params: dict, query: str, body: bytes) -> None:
@@ -417,7 +455,7 @@ class WebHandler(Handler):
         try:
             user, codes = self.web.accounts.finish_setup(token, data.get("password"), secret, data.get("code"))
         except AuthError as exc:
-            self.web.lockout.fail("setup", self._address())
+            self.web.lockout.attempt("setup@" + self._address(), self._address())
             self._json(400, {"error": str(exc)})
             return
         self.web.pending_setup.get(token, take=True)
@@ -482,6 +520,10 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._slots.release()
+
+    def handle_error(self, request, client_address) -> None:  # noqa: ANN001
+        """Only the type, never a traceback with request data (review N4)."""
+        log.warning("web connection failed: %s", getattr(sys.exc_info()[0], "__name__", "?"))
 
 
 def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThreadingHTTPServer:

@@ -57,6 +57,7 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/recovery", "public", "recovery"),
     Route("POST", "/api/setup/begin", "public", "setup_begin"),    # the one-time link of `web init` (G4)
     Route("POST", "/api/setup/finish", "public", "setup_finish"),
+    Route("POST", "/api/confirm", "session", "confirm"),  # fresh second factor for 5 min (G4)
     Route("POST", "/api/logout", "session", "logout"),
     Route("POST", "/api/logout-all", "session", "logout_all"),
     Route("GET", "/api/today", "session", "today"),

@@ -159,7 +159,8 @@ def _parse_web_origin(raw: str | None) -> str | None:
             or parts.password or parts.scheme not in ("https", "http")
             or (parts.scheme == "http" and netloc_host not in _LOOPBACK_HOSTS)):
         raise ConfigError("PA_WEB_ORIGIN must look like https://host[:port] (http only for 127.0.0.1)")
-    return f"{parts.scheme}://{netloc_host}" + (f":{port}" if port else "")
+    default = {"https": 443, "http": 80}[parts.scheme]  # browsers send the origin without its default port
+    return f"{parts.scheme}://{netloc_host}" + (f":{port}" if port and port != default else "")
 
 
 NTFY_TOKEN_RE = re.compile(r"^tk_[A-Za-z0-9]{20,64}$")

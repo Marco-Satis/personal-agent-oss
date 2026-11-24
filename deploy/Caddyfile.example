@@ -1,0 +1,36 @@
+# Stage B (public address): Caddy in front of the web listener. A template - copy, set your domain, check.
+# The agent itself binds to 127.0.0.1 only (PA_WEB_PORT 8788); set PA_WEB_ORIGIN=https://<your domain>.
+# Give the app a hostname of its own: cookies are scoped to the host, not the port, so every other
+# service on the same hostname would receive the session cookie.
+{
+	admin off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 30s
+			write 35m       # live updates (/api/events) end after 30 minutes and reconnect
+			idle 2m
+		}
+	}
+}
+
+agent.example.org {
+	request_body {
+		max_size 3MB
+	}
+
+	# Only what the web listener serves to the outside. /chat stays tailnet only and is not forwarded;
+	# /escalate and /internal live on the other port and do not exist here anyway.
+	@app path /app/* /api/* /approve/* /twilio/* /healthz
+	handle @app {
+		reverse_proxy 127.0.0.1:8788 {
+			# Caddy ignores incoming X-Forwarded-* by default and sets its own.
+			# Identity headers only ever come from tailscale serve; a client must not send them.
+			header_up -Tailscale-*
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

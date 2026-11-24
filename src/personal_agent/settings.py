@@ -38,7 +38,9 @@ _BAD_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 # (group, keys, needs a fresh second factor) - the fixed list of design gate G2
 GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ("day", ("PA_BRIEF_TIME", "PA_BRIEF_POLISH", "PA_BRIEF_TELEGRAM", "PA_RHYTHM_MIDDAY", "PA_RHYTHM_EVENING",
-             "PA_RHYTHM_WEEKLY", "PA_QUIET_HOURS"), False),
+             "PA_RHYTHM_WEEKLY"), False),
+    # quiet hours silence escalation calls: a stolen session must not switch alarms off unnoticed (review N8)
+    ("alarms", ("PA_QUIET_HOURS",), True),
     ("language", ("PA_LANGUAGE",), False),
     ("mail", ("PA_MAIL_DAYS", "PA_MAIL_TELEGRAM"), False),
     ("notices", ("PA_NOTIFY_TASK_DETAIL", "PA_TELEGRAM_MAX_TURNS_PER_HOUR"), False),
@@ -149,7 +151,9 @@ def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: 
             config = Config.from_env({**merged, **environ})
             config.validate_for_serve()
         except ConfigError as exc:
-            raise SettingsError(str(exc)) from exc
+            # name the keys, never echo a value (some checks quote the input, e.g. module names; review N10)
+            names = [k for k in EDITABLE if k in str(exc)] or sorted(changes)
+            raise SettingsError(f"{', '.join(names)}: the change does not pass the checks") from exc
         if current is not None and not write_private_json(
                 directory, LAST_GOOD_FILE, {"version": VERSION, "revision": current_revision, "values": values}):
             raise SettingsError("the settings could not be saved")

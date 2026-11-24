@@ -23,6 +23,8 @@ import base64
 import fcntl
 import hashlib
 import hmac
+import ipaddress
+import json
 import os
 import re
 import secrets
@@ -54,13 +56,18 @@ PENDING_TTL_S = 5 * 60
 SESSION_IDLE_S = 12 * 3600
 SESSION_MAX_S = 7 * 24 * 3600
 SESSION_TOUCH_S = 300
+CONFIRM_TTL_S = 300  # a fresh second factor counts for 5 minutes (G4)
 MAX_SESSIONS_PER_USER = 20
 TOTP_STEP_S = 30
 TOTP_DIGITS = 6
 RECOVERY_CODES = 10
 FREE_FAILURES = 5
 MAX_WAIT_S = 3600
-ACCOUNT_FAILURES_PER_HOUR = 20
+ACCOUNT_FAILURES_PER_HOUR = 20   # beyond: one try a minute per account, a brake, never a lock-out
+ADDRESS_FAILURES_PER_HOUR = 30   # one address over all accounts
+BRAKE_S = 60
+SCRYPT_WAIT_S = 2.0
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{20,100}")
 MAX_TRACKED = 10_000
 SESSION_COOKIE = "__Host-pa_session"
 PENDING_COOKIE = "__Host-pa_pending"
@@ -71,6 +78,10 @@ _B32 = "abcdefghijklmnopqrstuvwxyz234567"  # the base32 alphabet  # pragma: allo
 
 class AuthError(ValueError):
     """A refused step; the message is safe to show and never names which part was wrong."""
+
+
+class Busy(RuntimeError):
+    """Too many password checks at once: answer 503 instead of queueing without end."""
 
 
 def _b64(data: bytes) -> str:
@@ -93,13 +104,22 @@ def web_dir(state_dir: Path) -> Path:
 
 
 def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
-    with _SCRYPT_SLOTS:
-        return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, maxmem=SCRYPT_MAXMEM, dklen=32)
+    data = password.encode("utf-8", "surrogatepass")
+    if not _SCRYPT_SLOTS.acquire(timeout=SCRYPT_WAIT_S):
+        raise Busy("too many sign-ins at once")
+    try:
+        return hashlib.scrypt(data, salt=salt, n=n, r=r, p=p, maxmem=SCRYPT_MAXMEM, dklen=32)
+    finally:
+        _SCRYPT_SLOTS.release()
 
 
 def check_password_rules(password: object) -> str:
     if not isinstance(password, str) or not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
         raise AuthError(f"the password needs {MIN_PASSWORD} to {MAX_PASSWORD} characters")
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AuthError("the password holds characters that cannot be stored") from exc
     return password
 
 
@@ -127,6 +147,11 @@ def verify_password(password: object, stored: str | None) -> bool:
 
 
 _DUMMY: dict[int, str] = {}
+
+
+def prepare() -> None:
+    """Compute the dummy hash at start, so the first unknown account takes no longer (review N7)."""
+    _dummy_hash()
 
 
 def _dummy_hash() -> str:
@@ -201,27 +226,60 @@ def _recovery_hash(code: str) -> str:
 # --- locked JSON files ----------------------------------------------------------------------------------
 
 
+def private_dir(directory: Path) -> Path:
+    """Create state_dir/web with 0700, or tighten an existing one that we own (review 24.11.)."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        info = os.stat(directory, follow_symlinks=False)
+        if info.st_uid == os.getuid() and info.st_mode & 0o077:
+            os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
 class _LockedFile:
-    """Read-modify-write of one private JSON file under an flock."""
+    """Read-modify-write of one private JSON file under an flock.
+
+    A file that exists but cannot be read (wrong owner, damaged, newer version, I/O error) is never
+    replaced by an empty one: the update fails instead (review 24.11., M2). Before every write the
+    previous state is kept as `<name>.last-good`; reads fall back to it. Nothing is written when the
+    change left the data as it was (e.g. a wrong code).
+    """
 
     def __init__(self, state_dir: Path, name: str, empty: Callable[[], dict]) -> None:
         self.directory = web_dir(state_dir)
         self.name = name
         self.empty = empty
 
+    def _load(self, name: str) -> dict | None:
+        return read_private_json(self.directory, name, MAX_FILE_BYTES, VERSION)
+
     def read(self) -> dict:
-        data = read_private_json(self.directory, self.name, MAX_FILE_BYTES, VERSION)
+        data = self._load(self.name)
+        if data is None:
+            data = self._load(self.name + ".last-good")
         return data if data is not None else self.empty()
 
     def update(self, change: Callable[[dict], object]) -> object:
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_dir(self.directory)
         fd = os.open(self.directory / f".{self.name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            data = self.read()
-            result = change(data)
-            if not write_private_json(self.directory, self.name, data):
+            current = self._load(self.name)
+            if current is None:
+                if os.path.lexists(self.directory / self.name):
+                    raise OSError(f"{self.name} is unreadable; refusing to overwrite it")
+                current = self._load(self.name + ".last-good") or self.empty()
+            before = json.dumps(current, sort_keys=True)
+            result = change(current)
+            if json.dumps(current, sort_keys=True) == before:
+                return result
+            if os.path.lexists(self.directory / self.name) and not write_private_json(
+                    self.directory, self.name + ".last-good", json.loads(before)):
+                raise OSError("could not save " + self.name)
+            if not write_private_json(self.directory, self.name, current):
                 raise OSError("could not save " + self.name)
             return result
         finally:
@@ -284,13 +342,18 @@ class Accounts:
         return token
 
     def setup_user(self, token: object) -> str | None:
-        if not isinstance(token, str) or not 20 <= len(token) <= 100:
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
             return None
-        wanted, now = _sha256("setup:" + token), self.clock()
+        wanted, now = _sha256("setup:" + token).encode(), self.clock()
         for user, entry in self._users(self.file.read()).items():
             setup = entry.get("setup") if isinstance(entry, dict) else None
-            if (isinstance(setup, dict) and hmac.compare_digest(str(setup.get("hash", "")), wanted)
-                    and now < float(setup.get("expires", 0))):
+            if not isinstance(setup, dict):
+                continue
+            try:
+                stored, expires = str(setup.get("hash", "")).encode("ascii"), float(setup.get("expires", 0))
+            except (ValueError, TypeError, UnicodeEncodeError):
+                continue
+            if hmac.compare_digest(stored, wanted) and now < expires:
                 return user
         return None
 
@@ -325,7 +388,10 @@ class Accounts:
             totp = entry.get("totp") if isinstance(entry, dict) else None
             if not isinstance(totp, dict):
                 return False
-            step = match_totp(str(totp.get("secret", "")), code, now, int(totp.get("last_step", -1)))
+            try:
+                step = match_totp(str(totp.get("secret", "")), code, now, int(totp.get("last_step", -1)))
+            except (ValueError, TypeError):  # a damaged file: refuse, never crash
+                return False
             if step is None:
                 return False
             totp["last_step"] = step
@@ -346,7 +412,7 @@ class Accounts:
             if not isinstance(codes, list):
                 return None
             for stored in codes:
-                if isinstance(stored, str) and hmac.compare_digest(stored, wanted):
+                if isinstance(stored, str) and stored.isascii() and hmac.compare_digest(stored, wanted):
                     codes.remove(stored)
                     return len(codes)
             return None
@@ -375,8 +441,11 @@ class Sessions:
         return sessions
 
     def _alive(self, entry: object, now: float) -> bool:
-        return (isinstance(entry, dict) and now - float(entry.get("created", 0)) < SESSION_MAX_S
-                and now - float(entry.get("seen", 0)) < SESSION_IDLE_S)
+        try:
+            return (isinstance(entry, dict) and now - float(entry.get("created", 0)) < SESSION_MAX_S
+                    and now - float(entry.get("seen", 0)) < SESSION_IDLE_S)
+        except (ValueError, TypeError):
+            return False
 
     def create(self, user: str) -> str:
         token = secrets.token_urlsafe(32)
@@ -389,13 +458,14 @@ class Sessions:
             mine = sorted((v.get("created", 0), k) for k, v in sessions.items() if v.get("user") == user)
             for _, key in mine[:max(0, len(mine) - MAX_SESSIONS_PER_USER + 1)]:
                 del sessions[key]
-            sessions[_sha256(token)] = {"user": user, "created": now, "seen": now}
+            # signing in is a fresh second factor: it confirms for CONFIRM_TTL_S (G4)
+            sessions[_sha256(token)] = {"user": user, "created": now, "seen": now, "confirmed_until": now + CONFIRM_TTL_S}
 
         self.file.update(change)
         return token
 
     def user(self, token: object) -> str | None:
-        if not isinstance(token, str) or not 20 <= len(token) <= 100:
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
             return None
         key, now = _sha256(token), self.clock()
         entry = self._sessions(self.file.read()).get(key)
@@ -411,6 +481,26 @@ class Sessions:
             except OSError:
                 pass
         return str(entry.get("user"))
+
+    def confirmed(self, token: object) -> bool:
+        """A second factor was given in this session within the last CONFIRM_TTL_S."""
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+            return False
+        entry = self._sessions(self.file.read()).get(_sha256(token))
+        try:
+            return self._alive(entry, self.clock()) and self.clock() < float(entry.get("confirmed_until", 0))
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    def confirm(self, token: str) -> None:
+        now = self.clock()
+
+        def change(data: dict) -> None:
+            entry = self._sessions(data).get(_sha256(token))
+            if isinstance(entry, dict):
+                entry["confirmed_until"] = now + CONFIRM_TTL_S
+
+        self.file.update(change)
 
     def end(self, token: str) -> None:
         self.file.update(lambda data: self._sessions(data).pop(_sha256(token), None))
@@ -460,40 +550,120 @@ class Pending:
             return item[1]
 
 
+def address_key(address: str) -> str:
+    """The lockout key of a client address: IPv6 per /64, since one host owns a whole /64 (review N6)."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if ip.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 class Lockout:
-    """Growing waits per (account, address) after FREE_FAILURES, and a cap per account per hour."""
+    """Brakes against guessing, checked and counted in one step (review N3).
+
+    - per (account, address): FREE_FAILURES free tries, then a growing wait (1, 2, 4 ... 60 min);
+    - per account over all addresses: beyond ACCOUNT_FAILURES_PER_HOUR one try a minute. A brake, not a
+      lock-out, so nobody can shut the owner out for an hour (review M3); a device that signed in before
+      (`known_device`) is not slowed by it at all;
+    - per address over all accounts: beyond ADDRESS_FAILURES_PER_HOUR one try a minute (review N2).
+
+    `attempt` counts the try at once; `success` takes it back. Kept in memory: a restart clears it.
+    """
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self.clock = clock
         self._pairs: OrderedDict[tuple[str, str], tuple[int, float]] = OrderedDict()
         self._accounts: OrderedDict[str, list[float]] = OrderedDict()
+        self._addresses: OrderedDict[str, list[float]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def wait_s(self, account: str, address: str) -> int:
-        """Seconds until the next try is allowed (0: go ahead)."""
-        now = self.clock()
-        with self._lock:
-            failures, last = self._pairs.get((account, address), (0, 0.0))
-            wait = 0.0
-            if failures >= FREE_FAILURES:
-                wait = last + min(MAX_WAIT_S, 60 * 2 ** (failures - FREE_FAILURES)) - now
-            recent = [t for t in self._accounts.get(account, []) if now - t < 3600]
-            if len(recent) >= ACCOUNT_FAILURES_PER_HOUR:
-                wait = max(wait, recent[0] + 3600 - now)
-            return max(0, int(wait + 0.999))
+    def _wait(self, account: str, address: str, now: float, known_device: bool) -> float:
+        failures, last = self._pairs.get((account, address), (0, 0.0))
+        wait = 0.0
+        if failures >= FREE_FAILURES:
+            wait = last + min(MAX_WAIT_S, 60 * 2 ** (failures - FREE_FAILURES)) - now
+        for table, limit, exempt in ((self._accounts, ACCOUNT_FAILURES_PER_HOUR, known_device),
+                                     (self._addresses, ADDRESS_FAILURES_PER_HOUR, False)):
+            key = account if table is self._accounts else address
+            recent = [t for t in table.get(key, []) if now - t < 3600]
+            if not exempt and len(recent) >= limit:
+                wait = max(wait, recent[-1] + BRAKE_S - now)
+        return wait
 
-    def fail(self, account: str, address: str) -> None:
+    def wait_s(self, account: str, address: str, known_device: bool = False) -> int:
+        """Seconds until the next try is allowed (0: go ahead), without counting anything."""
+        with self._lock:
+            return max(0, int(self._wait(account, address, self.clock(), known_device) + 0.999))
+
+    def attempt(self, account: str, address: str, known_device: bool = False) -> int:
+        """0: go ahead, and the try counts as a failure until `success`; otherwise the seconds to wait."""
         now = self.clock()
         with self._lock:
+            wait = self._wait(account, address, now, known_device)
+            if wait > 0:
+                return max(1, int(wait + 0.999))
             failures, _ = self._pairs.pop((account, address), (0, 0.0))
             self._pairs[(account, address)] = (failures + 1, now)
-            recent = [t for t in self._accounts.pop(account, []) if now - t < 3600] + [now]
-            self._accounts[account] = recent[-ACCOUNT_FAILURES_PER_HOUR:]
+            for table, key, limit in ((self._accounts, account, ACCOUNT_FAILURES_PER_HOUR),
+                                      (self._addresses, address, ADDRESS_FAILURES_PER_HOUR)):
+                recent = [t for t in table.pop(key, []) if now - t < 3600] + [now]
+                table[key] = recent[-limit:]
+                while len(table) > MAX_TRACKED:
+                    table.popitem(last=False)
             while len(self._pairs) > MAX_TRACKED:
                 self._pairs.popitem(last=False)
-            while len(self._accounts) > MAX_TRACKED:
-                self._accounts.popitem(last=False)
+            return 0
 
     def success(self, account: str, address: str) -> None:
+        """The counted try was right: forget the pair's failures and take the try back from the totals."""
         with self._lock:
             self._pairs.pop((account, address), None)
+            for table, key in ((self._accounts, account), (self._addresses, address)):
+                recent = table.get(key)
+                if recent:
+                    recent.pop()
+
+
+# --- known devices (review M3) --------------------------------------------------------------------------
+
+DEVICE_COOKIE = "__Host-pa_device"
+DEVICE_MAX_S = 365 * 24 * 3600
+SERVER_KEY_FILE = "server_key.json"
+
+
+def server_key(state_dir: Path) -> bytes:
+    """32 random bytes per installation (0600), for values only this server can make (device cookies)."""
+    directory = private_dir(web_dir(state_dir))
+    data = read_private_json(directory, SERVER_KEY_FILE, 4096, VERSION)
+    if data is not None:
+        try:
+            key = base64.urlsafe_b64decode(str(data.get("key", "")) + "==")
+            if len(key) == 32:
+                return key
+        except (ValueError, TypeError):
+            pass
+        raise OSError(f"{SERVER_KEY_FILE} is damaged; move it away to create a new one")
+    if os.path.lexists(directory / SERVER_KEY_FILE):
+        raise OSError(f"{SERVER_KEY_FILE} is unreadable")
+    key = secrets.token_bytes(32)
+    if not write_private_json(directory, SERVER_KEY_FILE, {"version": VERSION, "key": _b64(key)}):
+        raise OSError("could not save " + SERVER_KEY_FILE)
+    return key
+
+
+def device_token(key: bytes, user: str) -> str:
+    return user + "." + _b64(hmac.new(key, b"pa-device-v1:" + user.encode(), hashlib.sha256).digest())
+
+
+def device_user(key: bytes, token: object) -> str | None:
+    """The account a known-device cookie belongs to, or None."""
+    if not isinstance(token, str) or "." not in token or len(token) > 120:
+        return None
+    user = token.split(".", 1)[0]
+    if not USER_RE.fullmatch(user):
+        return None
+    expected = device_token(key, user)
+    return user if hmac.compare_digest(token.encode(), expected.encode()) else None

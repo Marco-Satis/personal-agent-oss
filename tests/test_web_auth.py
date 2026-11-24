@@ -186,23 +186,105 @@ def test_pending_tokens_expire_and_are_taken_once():
     assert pending.get(late) is None
 
 
-def test_lockout_waits_grow_after_five_failures_and_cap_each_account():
+def test_lockout_waits_grow_after_five_failures_and_only_brakes_an_account():
     clock = Clock()
     lockout = Lockout(clock)
     for _ in range(5):
-        assert lockout.wait_s("marco", "100.64.0.1") == 0
-        lockout.fail("marco", "100.64.0.1")
-    assert lockout.wait_s("marco", "100.64.0.1") == 60  # the sixth try waits a minute
-    assert lockout.wait_s("marco", "100.64.0.2") == 0   # another address is not affected
+        assert lockout.attempt("marco", "100.64.0.1") == 0  # counted at once (review N3)
+    assert lockout.attempt("marco", "100.64.0.1") == 60   # the sixth try waits a minute
+    assert lockout.attempt("marco", "100.64.0.2") == 0    # another address is not affected
     clock.now += 60
-    assert lockout.wait_s("marco", "100.64.0.1") == 0
-    lockout.fail("marco", "100.64.0.1")
+    assert lockout.attempt("marco", "100.64.0.1") == 0
     assert lockout.wait_s("marco", "100.64.0.1") == 120
     lockout.success("marco", "100.64.0.1")
     assert lockout.wait_s("marco", "100.64.0.1") == 0
-    for i in range(14):  # 6 + 14 = 20 failures within the hour, spread over addresses
-        lockout.fail("marco", f"100.64.1.{i}")
-    assert lockout.wait_s("marco", "100.64.9.9") > 3000  # the account cap holds for every address
+    for i in range(14):  # 6 counted + 14 = 20 failures within the hour (success took one back)
+        assert lockout.attempt("marco", f"100.64.1.{i}") == 0
+    assert lockout.wait_s("marco", "100.64.9.9") == 60    # a brake: one try a minute, never an hour (review M3)
+    assert lockout.wait_s("marco", "100.64.9.9", known_device=True) == 0  # a device that signed in before
+    clock.now += 60
+    assert lockout.attempt("marco", "100.64.9.9") == 0
+
+
+def test_one_address_is_braked_over_all_accounts():
+    clock = Clock()
+    lockout = Lockout(clock)
+    for i in range(30):
+        assert lockout.attempt(f"user{i}", "100.64.0.7") == 0
+    assert lockout.attempt("user99", "100.64.0.7") == 60  # rotating names does not help (review N2)
+    assert lockout.attempt("user99", "100.64.0.8") == 0
+
+
+def test_ipv6_addresses_count_per_64():
+    assert auth.address_key("2001:db8:1:2:aaaa::1") == auth.address_key("2001:db8:1:2:bbbb::9") == "2001:db8:1:2::/64"
+    assert auth.address_key("100.64.0.1") == "100.64.0.1" and auth.address_key("?") == "?"
+
+
+def test_known_device_cookie_is_made_by_this_server_only(tmp_path):
+    key = auth.server_key(tmp_path)
+    assert auth.server_key(tmp_path) == key and len(key) == 32
+    assert stat.S_IMODE(os.stat(web_dir(tmp_path) / "server_key.json").st_mode) == 0o600
+    token = auth.device_token(key, "marco")
+    assert auth.device_user(key, token) == "marco"
+    assert auth.device_user(key, "anna" + token[5:]) is None
+    assert auth.device_user(b"x" * 32, token) is None and auth.device_user(key, None) is None
+
+
+def test_an_unreadable_accounts_file_is_never_overwritten(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret, totp_code(secret, totp_step(clock.now)))
+    path = web_dir(tmp_path) / "users.json"
+    good = path.read_text()
+    path.write_text("{damaged")
+    assert accounts.get("marco") is not None  # reads fall back to the last good copy
+    with pytest.raises(OSError, match="refusing"):
+        accounts.use_totp("marco", "123456")
+    assert path.read_text() == "{damaged"     # left for a human to look at, not replaced by an empty file
+    path.write_text(good)
+    os.chmod(path, 0o600)
+
+
+def test_a_wrong_code_writes_nothing(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret, totp_code(secret, totp_step(clock.now)))
+    path = web_dir(tmp_path) / "users.json"
+    before = (path.read_text(), os.stat(path).st_mtime_ns)
+    assert not accounts.use_totp("marco", "000000") and accounts.use_recovery("marco", "aaaa-bbbb-cccc") is None
+    assert (path.read_text(), os.stat(path).st_mtime_ns) == before
+
+
+def test_a_confirmation_lasts_five_minutes(tmp_path):
+    clock = Clock()
+    sessions = Sessions(tmp_path, clock)
+    token = sessions.create("marco")
+    assert sessions.confirmed(token)  # signing in is a fresh second factor
+    clock.now += 301
+    assert not sessions.confirmed(token) and sessions.user(token) == "marco"
+    sessions.confirm(token)
+    assert sessions.confirmed(token) and not sessions.confirmed("x" * 43)
+
+
+def test_surrogates_and_odd_tokens_are_refused_not_crashing(tmp_path):
+    accounts = Accounts(tmp_path, Clock())
+    assert accounts.setup_user("\ud800" * 30) is None and accounts.setup_user("a b" * 10) is None
+    with pytest.raises(AuthError):
+        check_password_rules("password-\ud800-long")
+    assert not verify_password("x\ud800" * 5, hash_password(PASSWORD))
+
+
+def test_password_checks_never_queue_without_end(monkeypatch):
+    monkeypatch.setattr(auth, "_SCRYPT_SLOTS", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(auth, "SCRYPT_WAIT_S", 0.05)
+    auth._SCRYPT_SLOTS.acquire()
+    try:
+        with pytest.raises(auth.Busy):
+            hash_password(PASSWORD)
+    finally:
+        auth._SCRYPT_SLOTS.release()
 
 
 # --- over HTTP -----------------------------------------------------------------------------------------
@@ -369,3 +451,52 @@ def test_cli_prints_a_one_time_link_and_lists_without_secrets(tmp_path, monkeypa
     assert main(["web", "init", "marco"]) == 1
     assert main(["web", "users"]) == 0 and "setup pending" in capsys.readouterr().out
     assert main(["web", "reset", "marco"]) == 0 and "0 session(s) ended" in capsys.readouterr().out
+
+
+def test_confirm_routes_need_a_fresh_factor_and_api_confirm_gives_one(web):
+    server, base, config = web
+    _, secret, done, headers = set_up(base, config)
+    cookie = jar(headers)
+    auth_headers = {"Cookie": cookie, "X-CSRF-Token": done["csrf"]}
+    assert call(base + "/api/totp", "POST", {}, auth_headers)[0] == 501  # confirmed right after signing in
+    sessions = server.RequestHandlerClass.web.sessions
+    token = parse_cookies(cookie)[SESSION_COOKIE]
+    sessions.file.update(lambda data: data["sessions"][auth._sha256(token)].update(confirmed_until=0))
+    code, _, body = call(base + "/api/totp", "POST", {}, auth_headers)
+    assert code == 403 and body == {"error": "confirm required"}  # fail closed (review M4)
+    assert call(base + "/api/confirm", "POST", {"code": "000000"}, auth_headers)[0] == 401
+    fresh = totp_code(secret, totp_step(time.time()) + 1)
+    assert call(base + "/api/confirm", "POST", {"code": fresh}, auth_headers)[2] == {"confirmed": True}
+    assert call(base + "/api/totp", "POST", {}, auth_headers)[0] == 501
+
+
+def test_sign_in_sets_a_known_device_cookie_that_skips_the_account_brake(web):
+    server, base, config = web
+    _, secret, _, _ = set_up(base, config)
+    _, h, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    _, h2, _ = call(base + "/api/login/totp", "POST", {"code": totp_code(secret, totp_step(time.time()) + 1)},
+                    {"Cookie": jar(h)})
+    line = [c for c in h2.get_all("Set-Cookie") if c.startswith(auth.DEVICE_COOKIE + "=")][0]
+    assert "HttpOnly" in line and "Max-Age=31536000" in line
+    device = jar(h2).split("; ")
+    device = [c for c in device if c.startswith(auth.DEVICE_COOKIE)][0]
+    lockout = server.RequestHandlerClass.web.lockout
+    for i in range(20):  # someone else guesses from 20 addresses: the account is braked
+        lockout.attempt("marco", f"100.64.5.{i}")
+    assert call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})[0] == 429
+    code, _, body = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD},
+                         {"Cookie": device})
+    assert code == 200 and body == {"next": "totp"}  # the owner's own device is not slowed (review M3)
+
+
+def test_a_flood_of_password_checks_gets_503_not_a_queue(web, monkeypatch):
+    _, base, config = web
+    set_up(base, config)
+    monkeypatch.setattr(auth, "_SCRYPT_SLOTS", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(auth, "SCRYPT_WAIT_S", 0.05)
+    auth._SCRYPT_SLOTS.acquire()
+    try:
+        code, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+        assert code == 503 and headers["Retry-After"] == "2"
+    finally:
+        auth._SCRYPT_SLOTS.release()

@@ -137,6 +137,7 @@ def test_restart_keys_and_confirm_groups():
     assert needs_restart({"PA_MODULES"}) and not needs_restart({"PA_LANGUAGE", "PA_BRIEF_TIME"})
     assert EDITABLE["PA_MODULES"] == ("modules", True) and EDITABLE["PA_SPEND_CAP_DAY_USD"] == ("costs", True)
     assert EDITABLE["PA_LANGUAGE"] == ("language", False)
+    assert EDITABLE["PA_QUIET_HOURS"] == ("alarms", True)  # silences calls: needs a fresh factor (review N8)
     assert not {"PA_CLAUDE_BIN", "PA_STATE_DIR", "PA_ACCESS_MODE", "PA_TELEGRAM_TOKEN", "PA_WEB_ORIGIN"} & set(EDITABLE)
 
 
@@ -157,3 +158,9 @@ def test_two_saves_on_the_same_revision_cannot_both_win(environ):
     for t in threads:
         t.join(10)
     assert sorted(map(str, results)) == ["1", "conflict"]
+
+
+def test_errors_name_the_key_but_never_echo_the_value(environ):
+    with pytest.raises(SettingsError) as err:
+        save_settings(state(environ), {"PA_MODULES": "mail,evil-module-xyz"}, 0, environ)
+    assert "PA_MODULES" in str(err.value) and "evil-module-xyz" not in str(err.value)

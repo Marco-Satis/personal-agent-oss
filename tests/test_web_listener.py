@@ -59,7 +59,7 @@ def test_route_table_is_exactly_design_gate_g6():
         ("POST", "/api/login/password"), ("POST", "/api/login/totp"), ("POST", "/api/login/passkey/begin"),
         ("POST", "/api/login/passkey/finish"), ("POST", "/api/recovery"),
         ("POST", "/api/setup/begin"), ("POST", "/api/setup/finish"),
-        ("POST", "/api/logout"), ("POST", "/api/logout-all"),
+        ("POST", "/api/confirm"), ("POST", "/api/logout"), ("POST", "/api/logout-all"),
         ("GET", "/api/today"), ("GET", "/api/approvals"), ("POST", "/api/approvals/<id>"), ("GET", "/api/system"),
         ("GET", "/api/settings"), ("PUT", "/api/settings"),
         ("PUT", "/api/secrets/<name>"), ("DELETE", "/api/secrets/<name>"),
@@ -291,6 +291,7 @@ def test_web_is_off_by_default_and_trusts_only_loopback_proxies(env):
     ("https://Agent.Example.org/", "https://agent.example.org"),
     ("http://127.0.0.1:8788", "http://127.0.0.1:8788"),
     ("http://[::1]:8788", "http://[::1]:8788"),
+    ("https://agent.example.org:443", "https://agent.example.org"),  # browsers omit the default port
 ])
 def test_web_origin_is_normalised(env, raw, expected):
     env.setenv("PA_WEB_ORIGIN", raw)
@@ -317,3 +318,25 @@ def test_web_needs_an_origin_and_its_own_port(env):
     env.setenv("PA_TRUSTED_PROXIES", "0.0.0.0/0")
     with pytest.raises(ConfigError, match="PA_TRUSTED_PROXIES"):
         Config.from_env()
+
+
+def test_bad_input_never_crashes_the_listener(web):
+    _, base = web
+    same = {"Origin": ORIGIN, "Content-Type": "application/json"}
+    assert call(base + "/api/login/password", "POST", b"[" * 60000, same)[0] == 400  # deep JSON (review N4)
+    host, port = base[len("http://"):].split(":")
+    with socket.create_connection((host, int(port))) as raw:
+        raw.sendall(b"GET http://[x/ HTTP/1.0\r\n\r\n")
+        assert raw.recv(64).startswith(b"HTTP/1.0 400")
+    assert call(base + "/healthz")[0] == 200
+
+
+def test_a_failing_handler_answers_500_without_details(web, monkeypatch):
+    server, base = web
+
+    def boom(self, params, query, body):
+        raise KeyError("secret detail")
+
+    monkeypatch.setattr(server.RequestHandlerClass, "_web_health", boom)
+    code, _, body = call(base + "/healthz")
+    assert code == 500 and "secret" not in body
