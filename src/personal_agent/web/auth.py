@@ -319,7 +319,10 @@ class Accounts:
         return rows
 
     def owners(self) -> int:
-        return sum(1 for _, role, _, _, _ in self.people() if role == Role.OWNER.value)
+        """Owners who can sign in (password and authenticator set). An account still waiting for its setup
+        does not count, or a pending second owner would block every level-3 approval of the first."""
+        return sum(1 for _, role, has_password, has_totp, _ in self.people()
+                   if role == Role.OWNER.value and has_password and has_totp)
 
     def start_setup(self, user: str, role: Role | str = Role.OWNER, *, reset: bool = False) -> str:
         """A one-time setup token for a new account (or a reset one); every earlier factor is dropped."""

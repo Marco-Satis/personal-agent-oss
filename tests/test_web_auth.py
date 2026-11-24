@@ -103,7 +103,7 @@ def test_setup_link_works_once_and_expires(tmp_path):
     clock.now += 15 * 60 + 1
     assert accounts.setup_user(late) is None  # expired
     assert accounts.people() == [("anna", "owner", False, False, 0), ("marco", "owner", True, True, 10)]
-    assert accounts.owners() == 2
+    assert accounts.owners() == 1  # anna has not finished her setup: she cannot sign in, so she does not count
 
 
 def test_totp_and_recovery_codes_work_once(tmp_path):
@@ -352,7 +352,7 @@ def test_session_routes_need_the_cookie_and_changes_need_csrf_and_origin(web):
     _, base, config = web
     _, _, done, headers = set_up(base, config)
     cookie = jar(headers)
-    assert call(base + "/api/today", headers={"Cookie": cookie})[0] == 501  # signed in; the page comes in L1-5
+    assert call(base + "/api/today", headers={"Cookie": cookie})[0] == 200  # signed in (L1-5)
     assert call(base + "/api/today")[0] == 401
     assert call(base + "/api/logout", "POST", {}, {"Cookie": cookie})[0] == 403  # no CSRF token
     csrf = {"Cookie": cookie, "X-CSRF-Token": done["csrf"]}

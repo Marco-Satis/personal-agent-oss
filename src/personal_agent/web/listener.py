@@ -27,6 +27,7 @@ import secrets
 import stat
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -37,6 +38,8 @@ from .auth import (
     AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user, new_totp_secret,
     otpauth_uri, prepare, server_key, verify_password,
 )
+from ..audit import record_approval
+from ..roles import allowed
 from .routes import resolve
 from .webauthn import ALGORITHMS, WebAuthnError, b64url, unb64url, verify_assertion, verify_registration
 
@@ -410,6 +413,64 @@ class WebHandler(Handler):
         self.web.lockout.success(key, self._address())
         self.web.sessions.confirm(self.session_token or "")
         self._json(200, {"confirmed": True})
+
+    # --- today, approvals, system (L1-5) ---
+
+    def _role(self) -> str:
+        return str((self.web.accounts.get(self.user or "") or {}).get("role", ""))
+
+    def _web_today(self, params: dict, query: str, body: bytes) -> None:
+        inbox = self.agent.approvals
+        pending = len(inbox.pending()) if inbox is not None and self._may_approve() else 0
+        self._json(200, {"user": self.user, "role": self._role(), "approvals_pending": pending,
+                         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+
+    def _may_approve(self) -> bool:
+        role = self._role()
+        return allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
+
+    def _web_approvals(self, params: dict, query: str, body: bytes) -> None:
+        if not self._may_approve():
+            self._json(403, {"error": "forbidden"})
+            return
+        inbox, now = self.agent.approvals, time.time()
+        entries = inbox.pending() if inbox is not None else []
+        # the summary is model or tool text: the app shows it as plain text only (Masterplan 5.1)
+        self._json(200, {"approvals": [{"id": e.id, "number": e.sequence, "tool": e.tool_name, "level": e.level,
+                                        "summary": e.summary[:2000], "origin": e.origin, "context": e.context,
+                                        "expires_in": max(0, int(e.expires_at - now))} for e in entries]})
+
+    def _web_approval_decide(self, params: dict, query: str, body: bytes) -> None:
+        data = self._payload(body)
+        inbox = self.agent.approvals
+        if data is None or inbox is None:
+            self._json(400 if data is None else 404, {"error": "invalid request" if data is None else "not found"})
+            return
+        entry = inbox.get(params["id"])
+        decision = data.get("decision")
+        outcome = inbox.decide(params["id"], decision if isinstance(decision, str) else "", person=self.user or "",
+                               role=self._role(), owners=self.web.accounts.owners(),
+                               confirmed=self.web.sessions.confirmed(self.session_token))
+        answers = {"ok": (200, {"ok": True}), "invalid": (404, {"error": "not found"}),
+                   "bad_request": (400, {"error": "decision must be allow or deny"}),
+                   "forbidden": (403, {"error": "forbidden"}), "need_confirm": (403, {"error": "confirm required"}),
+                   "four_eyes": (403, {"error": "another owner has to approve this"})}
+        code, payload = answers.get(outcome, (400, {"error": "invalid request"}))
+        if outcome == "ok" and entry is not None:
+            try:  # who decided, with the person (B9 W2); the chat process adds its own line for the outcome
+                record_approval(self.agent.config.state_dir, scope="web", channel="web", tool=entry.tool_name,
+                                level=entry.level, allow=decision == "allow",
+                                reason="approved in the app" if decision == "allow" else "denied in the app",
+                                person=self.user)
+            except OSError as exc:
+                log.warning("approval audit failed: %s", type(exc).__name__)
+        self._json(code, payload)
+
+    def _web_system(self, params: dict, query: str, body: bytes) -> None:
+        config = self.agent.config
+        self._json(200, {"modules": list(config.modules), "access_mode": config.access_mode, "language": config.language,
+                         "approvals": self.agent.approvals is not None, "telegram": bool(config.telegram_token),
+                         "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time})
 
     # --- passkeys (L1-4) ---
 
