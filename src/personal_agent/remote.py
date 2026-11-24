@@ -43,6 +43,7 @@ from typing import Callable
 
 from . import __version__
 from .approval import CONFIRM_WORD, CONTEXT_HINT, LEVEL_LABELS, ApprovalRequest, Level, approval_header
+from .roles import allowed, may_approve_level3
 from .notify import DISCORD_MARKUP as _DISCORD_MARKUP  # noqa: F401 - kept for importers
 from .notify import discord_safe, render_approval_notice  # noqa: F401 - discord_safe kept for importers
 from .statefiles import read_private_json, remove_private, stat_key, write_private_json
@@ -400,6 +401,8 @@ class PendingApproval:
     pin_until: float | None = None  # level 3: Approve was pressed, the PIN is expected until then
     pin_message_id: int | None = None
     stop_requested: bool = False
+    initiator: str | None = None    # login id of the person whose turn asked (M4); None: not known yet
+    decided_by: str | None = None   # login id of the person who decided in the app (audit, B9 W2)
 
 
 class ApprovalInbox:
@@ -599,6 +602,63 @@ class ApprovalInbox:
         outcome = self._count_wrong_pin(approval_id, outcome)
         self._drain()
         return outcome
+
+    def pending(self) -> list[PendingApproval]:
+        """The entries that can still be decided, oldest first (the app's approval list)."""
+        now = self.clock()
+        with self._lock:
+            self._prune(now)
+            result = sorted((e for e in self._entries.values() if e.state == "pending"), key=lambda e: e.sequence)
+        self._drain()
+        return result
+
+    def decide(self, approval_id: str, decision: str, *, person: str, role: str, owners: int,
+               confirmed: bool = False, acting_for: str | None = None) -> str:
+        """A decision from the signed-in app (L1-5). ok | invalid | bad_request | forbidden | need_confirm | four_eyes.
+
+        Level 2: any role that may approve level 2 (an employee only for their own request).
+        Level 3: an owner with a fresh second factor (`confirmed`) instead of the PIN, and with more
+        than one owner never their own request (four-eyes rule, roles.may_approve_level3). MB334
+        (Marco 24.11.2026): a request the assistant started counts as one of the person it acts for
+        (`acting_for`); is that unknown while there are several owners, the approval is refused.
+        """
+        with self._lock:
+            outcome = self._decide(approval_id, decision, person, role, owners, confirmed, acting_for)
+        self._drain()
+        return outcome
+
+    def _decide(self, approval_id: str, decision: str, person: str, role: str, owners: int, confirmed: bool,
+                acting_for: str | None) -> str:
+        entry = self._entries.get(approval_id)
+        if entry is None:
+            return "invalid"
+        self._expire(entry, self.clock())
+        if entry.state != "pending":
+            return "invalid"
+        initiator = entry.initiator or acting_for
+        if decision not in ("allow", "deny"):
+            return "bad_request"
+        if not allowed(role, "approve.level2", own=initiator == person) and not allowed(role, "approve.level3"):
+            return "forbidden"
+        if decision == "deny":
+            entry.decided_by = person
+            self._finish(entry, "denied")
+            return "ok"
+        if entry.level >= Level.DANGER:
+            if not allowed(role, "approve.level3"):
+                return "forbidden"
+            if not confirmed:
+                return "need_confirm"
+            if (owners > 1 and initiator is None) or not may_approve_level3(person, initiator, role, owners):
+                return "four_eyes"
+            if self.lockout.disabled():
+                self._finish(entry, "denied")
+                return "invalid"
+        elif not allowed(role, "approve.level2", own=initiator == person):
+            return "forbidden"
+        entry.decided_by = person
+        self._finish(entry, "allowed")
+        return "ok"
 
     def _count_wrong_pin(self, approval_id: str, outcome: str) -> str:
         """Every wrong PIN counts toward the shared lockout (outside the inbox lock: it writes a file).
