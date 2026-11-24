@@ -38,7 +38,8 @@ from .auth import (
     AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user, new_totp_secret,
     otpauth_uri, prepare, server_key, verify_password,
 )
-from ..audit import record_approval
+from ..audit import record_approval, record_change
+from .. import settings as layers
 from ..roles import allowed
 from . import events as live
 from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
@@ -527,6 +528,55 @@ class WebHandler(Handler):
             pass  # the browser went away; it reconnects by itself
         finally:
             hub.close_stream()
+
+    # --- settings (L1-6, G2) ---
+
+    def _web_settings_get(self, params: dict, query: str, body: bytes) -> None:
+        if not allowed(self._role(), "settings.edit"):
+            self._json(403, {"error": "forbidden"})
+            return
+        state_dir = self.agent.config.state_dir
+        revision, _ = layers.read_settings(state_dir)
+        merged, locked = layers.merged_environ(state_dir), layers.operator_keys()
+        groups = [{"name": name, "confirm": confirm,
+                   "keys": [{"key": k, "value": merged.get(k), "locked": k in locked} for k in keys]}
+                  for name, keys, confirm in layers.GROUPS]
+        self._json(200, {"revision": revision, "groups": groups})
+
+    def _web_settings_put(self, params: dict, query: str, body: bytes) -> None:
+        """Save a change of the fixed list; marked groups need a fresh factor (G2); 409 when someone saved first."""
+        data = self._payload(body)
+        changes, revision = (data or {}).get("changes"), (data or {}).get("revision")
+        if not allowed(self._role(), "settings.edit"):
+            self._json(403, {"error": "forbidden"})
+            return
+        if not isinstance(changes, dict) or not changes or type(revision) is not int:
+            self._json(400, {"error": "send revision and changes"})
+            return
+        sensitive = [k for k in changes if layers.EDITABLE.get(k, ("", False))[1]]
+        if sensitive and not self.web.sessions.confirmed(self.session_token):
+            self._json(403, {"error": "confirm required"})
+            return
+        try:
+            new_revision = layers.save_settings(self.agent.config.state_dir, changes, revision)
+        except layers.RevisionConflict as exc:
+            self._json(409, {"error": str(exc)})
+            return
+        except layers.SettingsError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        for key in sorted(changes):  # who changed which key, never the value (B9 W3)
+            try:
+                record_change(self.agent.config.state_dir, person=self.user or "?", actor="person", area="settings",
+                              op="set", target=key)
+            except OSError as exc:
+                log.warning("settings audit failed: %s", type(exc).__name__)
+        self.web.events.publish("settings.changed", {"revision": new_revision, "keys": sorted(changes)})
+        if sensitive:
+            self._notice(f"web: {self.user} changed {', '.join(sorted(sensitive))} from {self._address()}")
+        # the running loops still read the start configuration: every change applies with the next start
+        self._json(200, {"revision": new_revision, "applies": "after restart",
+                         "restart_keys": sorted(set(changes) & layers.RESTART_KEYS)})
 
     # --- passkeys (L1-4) ---
 
