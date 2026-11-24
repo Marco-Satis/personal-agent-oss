@@ -23,6 +23,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import stat
 import sys
 import threading
@@ -37,6 +38,7 @@ from .auth import (
     otpauth_uri, prepare, server_key, verify_password,
 )
 from .routes import resolve
+from .webauthn import ALGORITHMS, WebAuthnError, b64url, unb64url, verify_assertion, verify_registration
 
 log = logging.getLogger(__name__)
 
@@ -131,6 +133,7 @@ class WebState:
         prepare()  # the dummy hash, so the first unknown account takes no longer (review N7)
         self.pending_login = Pending()           # password passed, second factor missing
         self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
+        self.pending_passkey = Pending()         # passkey challenges: one use, 5 minutes
 
 
 def static_file(dist: Path, rest: str) -> Path | None:
@@ -407,6 +410,88 @@ class WebHandler(Handler):
         self.web.lockout.success(key, self._address())
         self.web.sessions.confirm(self.session_token or "")
         self._json(200, {"confirmed": True})
+
+    # --- passkeys (L1-4) ---
+
+    def _rp_id(self) -> str:
+        return urllib.parse.urlsplit(self.agent.config.web_origin or "").hostname or ""
+
+    def _web_passkeys(self, params: dict, query: str, body: bytes) -> None:
+        keys = self.web.accounts.passkeys(self.user or "")
+        self._json(200, {"passkeys": [{"id": k.get("id"), "name": k.get("name"), "created": k.get("created")}
+                                      for k in keys]})
+
+    def _web_passkey_begin(self, params: dict, query: str, body: bytes) -> None:
+        user = self.user or ""
+        challenge = b64url(secrets.token_bytes(32))
+        self.web.pending_passkey.put(challenge, key="reg:" + (self.session_token or ""))
+        self._json(200, {"publicKey": {
+            "challenge": challenge, "rp": {"id": self._rp_id(), "name": "Personal Agent"},
+            "user": {"id": b64url(self.web.accounts.user_handle(user)), "name": user, "displayName": user},
+            "pubKeyCredParams": [{"type": "public-key", "alg": alg} for alg in ALGORITHMS],
+            "authenticatorSelection": {"residentKey": "required", "userVerification": "required"},
+            "attestation": "none", "timeout": 300000,
+            "excludeCredentials": [{"type": "public-key", "id": k.get("id")}
+                                   for k in self.web.accounts.passkeys(user)]}})
+
+    def _web_passkey_finish(self, params: dict, query: str, body: bytes) -> None:
+        data = self._payload(body)
+        challenge = self.web.pending_passkey.get("reg:" + (self.session_token or ""), take=True)
+        if data is None or challenge is None:
+            self._json(409, {"error": "start adding the passkey again"})
+            return
+        try:
+            new = verify_registration(unb64url(data.get("clientDataJSON")), unb64url(data.get("attestationObject")),
+                                      unb64url(challenge), self.agent.config.web_origin or "", self._rp_id())
+            self.web.accounts.add_passkey(self.user or "", new.credential_id, new.public_key, new.algorithm,
+                                          new.sign_count, str(data.get("name") or "passkey"))
+        except (WebAuthnError, AuthError) as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        self._notice(f"web: {self.user} added a passkey from {self._address()}")
+        self._json(200, {"ok": True})
+
+    def _web_passkey_delete(self, params: dict, query: str, body: bytes) -> None:
+        data = self._payload(body) or {}
+        cid = data.get("id")
+        if not isinstance(cid, str) or not self.web.accounts.remove_passkey(self.user or "", cid):
+            self._json(404, {"error": "no such passkey"})
+            return
+        self._notice(f"web: {self.user} removed a passkey")
+        self._json(200, {"ok": True})
+
+    def _web_login_passkey_begin(self, params: dict, query: str, body: bytes) -> None:
+        challenge = b64url(secrets.token_bytes(32))
+        self.web.pending_passkey.put("login", key="login:" + challenge)
+        self._json(200, {"publicKey": {"challenge": challenge, "rpId": self._rp_id(), "userVerification": "required",
+                                       "timeout": 300000, "allowCredentials": []}})
+
+    def _web_login_passkey_finish(self, params: dict, query: str, body: bytes) -> None:
+        """Passkey sign-in: no password, no lockout (a passkey cannot be guessed, G4), one challenge use."""
+        data = self._payload(body)
+        try:
+            if data is None:
+                raise WebAuthnError("malformed passkey response")
+            client = unb64url(data.get("clientDataJSON"), 4096)
+            sent = json.loads(client.decode("utf-8")).get("challenge")
+            if not isinstance(sent, str) or self.web.pending_passkey.get("login:" + sent, take=True) != "login":
+                raise WebAuthnError("the passkey challenge does not match")
+            credential_id = unb64url(data.get("id"), 1024)
+            found = self.web.accounts.find_passkey(credential_id)
+            if found is None:
+                raise WebAuthnError("unknown passkey")
+            user, stored = found
+            handle = data.get("userHandle")
+            if handle not in (None, "") and unb64url(handle, 64) != self.web.accounts.user_handle(user):
+                raise WebAuthnError("the passkey belongs to another account")
+            count = verify_assertion(client, unb64url(data.get("authenticatorData")), unb64url(data.get("signature"), 1024),
+                                     unb64url(sent), self.agent.config.web_origin or "", self._rp_id(),
+                                     unb64url(str(stored.get("cose", ""))), int(stored.get("count", 0)))
+        except (WebAuthnError, ValueError, UnicodeDecodeError, AttributeError, TypeError, RecursionError):
+            self._json(401, {"error": "sign-in failed"})
+            return
+        self.web.accounts.update_passkey_count(user, credential_id, count)
+        self._signed_in(user, "passkey")
 
     def _web_logout(self, params: dict, query: str, body: bytes) -> None:
         self.web.sessions.end(self.session_token or "")

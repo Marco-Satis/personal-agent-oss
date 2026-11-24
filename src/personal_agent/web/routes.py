@@ -78,7 +78,8 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/push/subscribe", "session", "push_subscribe"),
     Route("DELETE", "/api/push/subscribe", "session", "push_unsubscribe"),
     Route("GET", "/api/passkeys", "session", "passkeys"),
-    Route("POST", "/api/passkeys", "confirm", "passkey_add"),
+    Route("POST", "/api/passkeys/begin", "confirm", "passkey_begin"),    # registration is two steps (L1-4)
+    Route("POST", "/api/passkeys/finish", "confirm", "passkey_finish"),
     Route("DELETE", "/api/passkeys", "confirm", "passkey_delete"),
     Route("GET", "/api/totp", "session", "totp"),
     Route("POST", "/api/totp", "confirm", "totp_add"),

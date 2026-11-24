@@ -67,7 +67,8 @@ def test_route_table_is_exactly_design_gate_g6():
         ("POST", "/api/mail/test"), ("POST", "/api/mail/test-draft"),
         ("POST", "/api/telegram/pair"), ("POST", "/api/telegram/unpair"),
         ("POST", "/api/push/subscribe"), ("DELETE", "/api/push/subscribe"),
-        ("GET", "/api/passkeys"), ("POST", "/api/passkeys"), ("DELETE", "/api/passkeys"),
+        ("GET", "/api/passkeys"), ("POST", "/api/passkeys/begin"), ("POST", "/api/passkeys/finish"),
+        ("DELETE", "/api/passkeys"),
         ("GET", "/api/totp"), ("POST", "/api/totp"), ("DELETE", "/api/totp"),
         ("GET", "/api/events"), ("GET", "/app/*"),
         ("GET", "/approve/<id>"), ("POST", "/approve/<id>"), ("POST", "/twilio/voice"), ("POST", "/twilio/gather"),
@@ -110,7 +111,7 @@ def test_public_routes_unknown_paths_and_wrong_methods(web):
     assert call(base + "/healthz")[:3:2] == (200, '{"ok": true}')
     assert json.loads(call(base + "/api/session")[2]) == {"authenticated": False}
     assert call(base + "/api/login/password", "POST", b"{}")[0] == 403  # no Origin: never from another site
-    assert call(base + "/api/login/passkey/begin", "POST", b"{}", {"Origin": ORIGIN})[0] == 501  # passkeys: L1-4
+    assert call(base + "/api/login/passkey/begin", "POST", b"{}", {"Origin": ORIGIN})[0] == 200  # passkeys: L1-4
     assert call(base + "/nope")[0] == 404
     assert call(base + "/api")[0] == 404
     code, headers, _ = call(base + "/healthz", "DELETE")
@@ -160,8 +161,8 @@ def test_no_hsts_for_a_local_http_origin(tmp_path):
 def test_body_limits_per_route_family(web):
     _, base = web
     same = {"Origin": ORIGIN}
-    assert call(base + "/api/login/passkey/begin", "POST", b"x" * 9000, same)[0] == 501  # API: up to 64 KB
-    assert call(base + "/api/login/passkey/begin", "POST", b"x" * (MAX_API_BODY + 1), same)[0] == 413
+    assert call(base + "/api/login/password", "POST", b"x" * 9000, same)[0] == 400  # API: up to 64 KB, read
+    assert call(base + "/api/login/password", "POST", b"x" * (MAX_API_BODY + 1), same)[0] == 413
     assert call(base + "/chat", "POST", b"x" * 9000)[0] == 413  # existing routes keep 8 KB
 
 

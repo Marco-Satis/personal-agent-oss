@@ -61,6 +61,7 @@ MAX_SESSIONS_PER_USER = 20
 TOTP_STEP_S = 30
 TOTP_DIGITS = 6
 RECOVERY_CODES = 10
+MAX_PASSKEYS = 10
 FREE_FAILURES = 5
 MAX_WAIT_S = 3600
 ACCOUNT_FAILURES_PER_HOUR = 20   # beyond: one try a minute per account, a brake, never a lock-out
@@ -418,6 +419,78 @@ class Accounts:
             return None
 
         return self.file.update(change)  # type: ignore[return-value]
+
+    # --- passkeys (L1-4) ---
+
+    def user_handle(self, user: str) -> bytes:
+        """The WebAuthn user handle: 16 random bytes per account, never the login id (privacy)."""
+        def change(data: dict) -> str:
+            entry = self._users(data).get(user)
+            if not isinstance(entry, dict):
+                raise AuthError("no such account")
+            if not isinstance(entry.get("handle"), str):
+                entry["handle"] = _b64(secrets.token_bytes(16))
+            return entry["handle"]
+
+        return _unb64(str(self.file.update(change)))
+
+    def passkeys(self, user: str) -> list[dict]:
+        entry = self.get(user) or {}
+        keys = entry.get("passkeys")
+        return [k for k in keys if isinstance(k, dict)] if isinstance(keys, list) else []
+
+    def add_passkey(self, user: str, credential_id: bytes, public_key: bytes, algorithm: int, count: int,
+                    name: str) -> None:
+        cid = _b64(credential_id)
+        now = self.clock()
+
+        def change(data: dict) -> None:
+            entry = self._users(data).get(user)
+            if not isinstance(entry, dict):
+                raise AuthError("no such account")
+            for other in self._users(data).values():
+                if isinstance(other, dict) and any(isinstance(k, dict) and k.get("id") == cid
+                                                   for k in other.get("passkeys") or []):
+                    raise AuthError("this passkey is registered already")
+            keys = entry.setdefault("passkeys", [])
+            if len(keys) >= MAX_PASSKEYS:
+                raise AuthError(f"at most {MAX_PASSKEYS} passkeys per account")
+            keys.append({"id": cid, "cose": _b64(public_key), "alg": int(algorithm), "count": int(count),
+                         "created": now, "name": (name or "passkey")[:40]})
+
+        self.file.update(change)
+
+    def find_passkey(self, credential_id: bytes) -> tuple[str, dict] | None:
+        """(account, stored passkey) for a credential id, over all accounts (sign-in without a name)."""
+        cid = _b64(credential_id)
+        for user, entry in self._users(self.file.read()).items():
+            for key in (entry.get("passkeys") or []) if isinstance(entry, dict) else []:
+                if isinstance(key, dict) and key.get("id") == cid:
+                    return user, key
+        return None
+
+    def update_passkey_count(self, user: str, credential_id: bytes, count: int) -> None:
+        cid = _b64(credential_id)
+
+        def change(data: dict) -> None:
+            entry = self._users(data).get(user)
+            for key in (entry.get("passkeys") or []) if isinstance(entry, dict) else []:
+                if isinstance(key, dict) and key.get("id") == cid:
+                    key["count"] = int(count)
+
+        self.file.update(change)
+
+    def remove_passkey(self, user: str, credential_id: str) -> bool:
+        def change(data: dict) -> bool:
+            entry = self._users(data).get(user)
+            keys = entry.get("passkeys") if isinstance(entry, dict) else None
+            if not isinstance(keys, list):
+                return False
+            kept = [k for k in keys if not (isinstance(k, dict) and k.get("id") == credential_id)]
+            entry["passkeys"] = kept
+            return len(kept) != len(keys)
+
+        return bool(self.file.update(change))
 
 
 # --- sessions -------------------------------------------------------------------------------------------
