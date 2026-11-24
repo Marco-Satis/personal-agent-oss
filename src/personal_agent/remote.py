@@ -445,6 +445,8 @@ class ApprovalInbox:
         self._notices: list[float] = []
         self._finals: list[PendingApproval] = []
         self._sequence = 0
+        # live updates (web app, L1-5): called outside the lock with ("new" | "resolved", entry)
+        self.listeners: list[Callable[[str, PendingApproval], None]] = []
 
     def __repr__(self) -> str:
         return f"ApprovalInbox({len(self._entries)} entries)"
@@ -474,13 +476,21 @@ class ApprovalInbox:
         with self._lock:
             finals, self._finals = self._finals, []
         callback = self.on_final
-        if callback is None:
-            return
         for entry in finals:
+            self._emit("resolved", entry)
+            if callback is None:
+                continue
             try:
                 callback(entry)
             except Exception as exc:  # noqa: BLE001 - closing a prompt is best effort
                 log.warning("approval close hook failed: %s", type(exc).__name__)
+
+    def _emit(self, kind: str, entry: PendingApproval) -> None:
+        for listener in list(self.listeners):
+            try:
+                listener(kind, entry)
+            except Exception as exc:  # noqa: BLE001 - a live update never changes a decision
+                log.warning("approval listener failed: %s", type(exc).__name__)
 
     def _deliver_telegram(self, entry: PendingApproval) -> bool:
         if self.telegram is None:
@@ -578,6 +588,7 @@ class ApprovalInbox:
             return None
         log.info("approval %s level %s pending, %s sent", entry.id[:6], entry.level,
                  "notice" if via == "discord" else "prompt")
+        self._emit("new", entry)
         self._drain()
         return entry
 

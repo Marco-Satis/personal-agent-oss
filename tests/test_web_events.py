@@ -1,0 +1,107 @@
+"""L1-5: live updates over server-sent events (design gate G3)."""
+
+import http.client
+import threading
+import time
+
+from test_web_approvals import app  # noqa: F401 - fixture
+from test_web_auth import call, fast_scrypt  # noqa: F401 - fixtures
+
+from personal_agent.web import events as live
+from personal_agent.web.events import EventHub
+
+
+def test_ring_buffer_replays_and_signals_a_gap():
+    hub = EventHub(ring=3)
+    assert hub.since(0) == [] and hub.wait(0, 0.01) == []
+    for i in range(5):
+        hub.publish("approval.new", {"id": f"a{i}"})
+    assert [e[0] for e in hub.since(3)] == [4, 5]
+    assert hub.since(1) is None  # events 2 left the buffer: the app reloads
+    assert hub.since(5) == [] and hub.last_id == 5
+
+
+def test_waiting_wakes_up_on_a_new_event():
+    hub = EventHub()
+    threading.Timer(0.05, hub.publish, args=("approval.resolved", {"id": "x", "state": "allowed"})).start()
+    started = time.monotonic()
+    assert hub.wait(0, 2)[0][1] == "approval.resolved" and time.monotonic() - started < 1
+
+
+def test_streams_are_limited():
+    hub = EventHub(max_streams=1)
+    assert hub.open_stream() and not hub.open_stream()
+    hub.close_stream()
+    assert hub.open_stream()
+
+
+def _stream(base, session, last_id=None):
+    host, port = base[len("http://"):].split(":")
+    conn = http.client.HTTPConnection(host, int(port), timeout=5)
+    headers = {"Cookie": session["Cookie"]}
+    if last_id is not None:
+        headers["Last-Event-ID"] = str(last_id)
+    conn.request("GET", "/api/events", headers=headers)
+    return conn, conn.getresponse()
+
+
+def _read_until(response, marker, limit=60):
+    seen = []
+    for _ in range(limit):
+        line = response.fp.readline().decode()
+        seen.append(line)
+        if marker in line:
+            return seen
+    raise AssertionError(f"{marker!r} not seen in {seen!r}")
+
+
+def test_a_new_approval_arrives_live_without_its_text(app, monkeypatch):
+    server, base, _, inbox, session = app
+    monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
+    conn, response = _stream(base, session)
+    try:
+        assert response.status == 200 and response.getheader("Content-Type").startswith("text/event-stream")
+        assert response.getheader("Cache-Control") == "no-store"
+        _read_until(response, ": ping")  # heartbeat while nothing happens
+        entry = inbox.register("Write", 2, "secret summary text", 300)
+        lines = _read_until(response, "data:")
+        assert "event: approval.new\n" in lines and entry.id in lines[-1] and "secret" not in "".join(lines)
+        inbox.decide(entry.id, "deny", person="marco", role="owner", owners=1)
+        lines = _read_until(response, "data:")
+        assert "event: approval.resolved\n" in lines and '"state": "denied"' in lines[-1]
+    finally:
+        conn.close()
+
+
+def test_reconnect_with_last_event_id_replays_what_was_missed(app):
+    server, base, _, _, session = app
+    hub = server.RequestHandlerClass.web.events
+    first = hub.publish("approval.new", {"id": "a"})
+    hub.publish("approval.new", {"id": "b"})
+    conn, response = _stream(base, session, last_id=first)
+    try:
+        lines = _read_until(response, "data:")
+        assert f"id: {first + 1}\n" in lines and '"b"' in lines[-1]
+    finally:
+        conn.close()
+
+
+def test_events_need_a_session_and_have_a_limit(app):
+    server, base, _, _, session = app
+    assert call(base + "/api/events")[0] == 401
+    server.RequestHandlerClass.web.events = EventHub(max_streams=0)
+    code, headers, _ = call(base + "/api/events", headers={"Cookie": session["Cookie"]})
+    assert code == 503 and headers["Retry-After"] == "30"
+
+
+def test_a_stream_ends_after_its_maximum_time(app, monkeypatch):
+    _, base, _, _, session = app
+    monkeypatch.setattr(live, "HEARTBEAT_S", 0.05)
+    monkeypatch.setattr(live, "MAX_STREAM_S", 0.3)
+    conn, response = _stream(base, session)
+    try:
+        started = time.monotonic()
+        while response.fp.readline():
+            assert time.monotonic() - started < 3
+    finally:
+        conn.close()

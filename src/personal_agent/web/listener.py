@@ -40,6 +40,7 @@ from .auth import (
 )
 from ..audit import record_approval
 from ..roles import allowed
+from . import events as live
 from .routes import resolve
 from .webauthn import ALGORITHMS, WebAuthnError, b64url, unb64url, verify_assertion, verify_registration
 
@@ -137,6 +138,7 @@ class WebState:
         self.pending_login = Pending()           # password passed, second factor missing
         self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
         self.pending_passkey = Pending()         # passkey challenges: one use, 5 minutes
+        self.events = live.EventHub()
 
 
 def static_file(dist: Path, rest: str) -> Path | None:
@@ -472,6 +474,41 @@ class WebHandler(Handler):
                          "approvals": self.agent.approvals is not None, "telegram": bool(config.telegram_token),
                          "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time})
 
+    def _web_events(self, params: dict, query: str, body: bytes) -> None:
+        """Server-sent events (G3): ids and fixed words only; reconnect with Last-Event-ID."""
+        hub = self.web.events
+        if not hub.open_stream():
+            self._reply(503, {"error": "too many live connections"}, extra={"Retry-After": "30"})
+            return
+        try:
+            try:
+                last = int(self.headers.get("Last-Event-ID") or hub.last_id)
+            except ValueError:
+                last = hub.last_id
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            started = time.monotonic()
+            self.wfile.write(b"retry: 5000\n\n")
+            while time.monotonic() - started < live.MAX_STREAM_S:
+                batch = hub.wait(last, live.HEARTBEAT_S)
+                if batch is None:
+                    self.wfile.write(b"event: reset\ndata: {}\n\n")
+                    last = hub.last_id
+                elif batch:
+                    for event_id, kind, data in batch:
+                        self.wfile.write(f"id: {event_id}\nevent: {kind}\ndata: {json.dumps(data)}\n\n".encode())
+                        last = event_id
+                else:
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+        except OSError:
+            pass  # the browser went away; it reconnects by itself
+        finally:
+            hub.close_stream()
+
     # --- passkeys (L1-4) ---
 
     def _rp_id(self) -> str:
@@ -673,7 +710,10 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThreadingHTTPServer:
-    handler = type("BoundWebHandler", (WebHandler,), {"agent": agent, "web": WebState(agent.config.state_dir)})
+    state = WebState(agent.config.state_dir)
+    if agent.approvals is not None:
+        agent.approvals.listeners.append(state.events.approval_listener)
+    handler = type("BoundWebHandler", (WebHandler,), {"agent": agent, "web": state})
     return BoundedThreadingHTTPServer((agent.config.bind_host, agent.config.web_port), handler, max_threads)
 
 
