@@ -111,3 +111,23 @@ def test_system_names_states_never_secrets(app):
     code, _, body = call(base + "/api/system", headers=session)
     assert code == 200 and body["approvals"] is True and body["telegram"] is False
     assert "token" not in str(body).lower().replace("telegram", "")
+
+
+def test_a_second_session_of_the_same_person_is_still_the_same_person(app):
+    """Four-eyes is bound to the login id, not to the session: signing in again does not help."""
+    import time
+
+    _, base, config, inbox, _ = app
+    accounts = auth.Accounts(config.state_dir)
+    secret = auth.new_totp_secret()
+    accounts.finish_setup(accounts.start_setup("anna"), "another long password", secret,
+                          auth.totp_code(secret, auth.totp_step(time.time())))
+    entry = inbox.register("Bash", 3, "deploy", 300)
+    entry.initiator = "marco"
+    _, h, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": "correct horse battery"})
+    users = auth.Accounts(config.state_dir).get("marco")
+    code = auth.totp_code(users["totp"]["secret"], auth.totp_step(time.time()) + 1)
+    _, h2, body = call(base + "/api/login/totp", "POST", {"code": code}, {"Cookie": jar(h)})
+    second = {"Cookie": jar(h2), "X-CSRF-Token": body["csrf"]}
+    assert call(base + f"/api/approvals/{entry.id}", "POST", {"decision": "allow"}, second)[0] == 403
+    assert entry.state == "pending"
