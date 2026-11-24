@@ -20,6 +20,7 @@ import hmac
 import json
 import os
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -200,3 +201,113 @@ def send(subscription: dict, title: str, ref: str, keys: VapidKeys, subject: str
         return "gone" if exc.code in (404, 410) else "failed"
     except (urllib.error.URLError, OSError):
         return "failed"
+
+
+# --- subscriptions and sending (L1-7, part 2) -----------------------------------------------------------
+
+PUSH_FILE = "push.json"
+MAX_SUBSCRIPTIONS_PER_PERSON = 5
+TITLES = {"de": "Freigabe wartet", "en": "Approval waiting"}
+
+
+def check_subscription(data: object) -> dict:
+    """{endpoint, p256dh, auth} from the browser's PushSubscription JSON, or PushError."""
+    if not isinstance(data, dict):
+        raise PushError("malformed subscription")
+    keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+    endpoint = check_endpoint(data.get("endpoint"))
+    p256dh, auth_secret = keys.get("p256dh"), keys.get("auth")
+    if len(unb64url(p256dh)) != 65 or len(unb64url(auth_secret)) != 16:
+        raise PushError("malformed subscription keys")
+    return {"endpoint": endpoint, "p256dh": p256dh, "auth": auth_secret}
+
+
+class Subscriptions:
+    """push.json: per person at most MAX_SUBSCRIPTIONS_PER_PERSON browsers (0600, locked writes)."""
+
+    def __init__(self, state_dir: Path) -> None:
+        from .auth import _LockedFile  # one locking and last-good scheme for all web files
+
+        self.file = _LockedFile(state_dir, PUSH_FILE, lambda: {"version": 1, "people": {}})
+
+    def _people(self, data: dict) -> dict:
+        people = data.get("people")
+        if not isinstance(people, dict):
+            people = data["people"] = {}
+        return people
+
+    def add(self, person: str, subscription: dict) -> None:
+        def change(data: dict) -> None:
+            mine = [s for s in self._people(data).get(person, []) if isinstance(s, dict)
+                    and s.get("endpoint") != subscription["endpoint"]]
+            mine.append({**subscription, "created": int(time.time())})
+            self._people(data)[person] = mine[-MAX_SUBSCRIPTIONS_PER_PERSON:]
+
+        self.file.update(change)
+
+    def remove(self, person: str, endpoint: str) -> bool:
+        def change(data: dict) -> bool:
+            mine = self._people(data).get(person, [])
+            kept = [s for s in mine if isinstance(s, dict) and s.get("endpoint") != endpoint]
+            self._people(data)[person] = kept
+            return len(kept) != len(mine)
+
+        return bool(self.file.update(change))
+
+    def all(self) -> list[tuple[str, dict]]:
+        people = self._people(self.file.read())
+        return [(person, s) for person, subs in people.items() if isinstance(subs, list)
+                for s in subs if isinstance(s, dict)]
+
+
+class PushSender:
+    """One background thread posts notices, so a slow push service never delays an approval."""
+
+    def __init__(self, subscriptions: Subscriptions, keys: VapidKeys, subject: str, language: str = "en",
+                 may_receive=lambda person: True, opener=None) -> None:  # noqa: ANN001
+        import queue
+
+        self.subscriptions, self.keys, self.subject = subscriptions, keys, subject
+        self.title = TITLES.get(language, TITLES["en"])
+        self.may_receive = may_receive
+        self.opener = opener
+        self._queue: "queue.Queue[str]" = queue.Queue(maxsize=100)
+        self._thread: "threading.Thread | None" = None
+        self._lock = threading.Lock()
+
+    def approval_listener(self, kind: str, entry) -> None:  # noqa: ANN001 - remote.PendingApproval
+        if kind != "new":
+            return
+        try:
+            self._queue.put_nowait(entry.id)
+        except Exception:  # noqa: BLE001 - a full queue drops the notice, never the approval
+            return
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True, name="web-push")
+                self._thread.start()
+
+    def _run(self) -> None:
+        import queue
+
+        while True:
+            try:
+                ref = self._queue.get(timeout=30)
+            except queue.Empty:
+                return
+            self.deliver(ref)
+
+    def deliver(self, ref: str) -> int:
+        """Send one notice to every allowed subscription; drops the ones the service reports gone."""
+        sent = 0
+        for person, sub in self.subscriptions.all():
+            if not self.may_receive(person):
+                continue
+            try:
+                result = send(sub, self.title, ref, self.keys, self.subject, opener=self.opener)
+            except PushError:
+                result = "gone"  # a stored subscription that no longer passes the checks
+            if result == "gone":
+                self.subscriptions.remove(person, str(sub.get("endpoint")))
+            sent += result == "ok"
+        return sent

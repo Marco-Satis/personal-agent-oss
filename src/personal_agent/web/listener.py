@@ -41,6 +41,7 @@ from .auth import (
 from ..audit import record_approval
 from ..roles import allowed
 from . import events as live
+from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
 from .routes import resolve
 from .webauthn import ALGORITHMS, WebAuthnError, b64url, unb64url, verify_assertion, verify_registration
 
@@ -139,6 +140,7 @@ class WebState:
         self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
         self.pending_passkey = Pending()         # passkey challenges: one use, 5 minutes
         self.events = live.EventHub()
+        self.push: PushSender  # set by make_web_server (needs the configuration)
 
 
 def static_file(dist: Path, rest: str) -> Path | None:
@@ -472,7 +474,24 @@ class WebHandler(Handler):
         config = self.agent.config
         self._json(200, {"modules": list(config.modules), "access_mode": config.access_mode, "language": config.language,
                          "approvals": self.agent.approvals is not None, "telegram": bool(config.telegram_token),
-                         "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time})
+                         "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time,
+                         "push_key": self.web.push.keys.public_b64})  # the browser needs it to subscribe
+
+    def _web_push_subscribe(self, params: dict, query: str, body: bytes) -> None:
+        try:
+            subscription = check_subscription(self._payload(body))
+        except PushError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        self.web.push.subscriptions.add(self.user or "", subscription)
+        self._json(200, {"ok": True})
+
+    def _web_push_unsubscribe(self, params: dict, query: str, body: bytes) -> None:
+        endpoint = (self._payload(body) or {}).get("endpoint")
+        if not isinstance(endpoint, str) or not self.web.push.subscriptions.remove(self.user or "", endpoint):
+            self._json(404, {"error": "no such subscription"})
+            return
+        self._json(200, {"ok": True})
 
     def _web_events(self, params: dict, query: str, body: bytes) -> None:
         """Server-sent events (G3): ids and fixed words only; reconnect with Last-Event-ID."""
@@ -711,8 +730,16 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThreadingHTTPServer:
     state = WebState(agent.config.state_dir)
+
+    def may_receive(person: str) -> bool:  # approval notices only to people who may decide them
+        role = str((state.accounts.get(person) or {}).get("role", ""))
+        return allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
+
+    state.push = PushSender(Subscriptions(agent.config.state_dir), VapidKeys.load_or_create(agent.config.state_dir),
+                            agent.config.web_origin or "", agent.config.language, may_receive)
     if agent.approvals is not None:
         agent.approvals.listeners.append(state.events.approval_listener)
+        agent.approvals.listeners.append(state.push.approval_listener)
     handler = type("BoundWebHandler", (WebHandler,), {"agent": agent, "web": state})
     return BoundedThreadingHTTPServer((agent.config.bind_host, agent.config.web_port), handler, max_threads)
 

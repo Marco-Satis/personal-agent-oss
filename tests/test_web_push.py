@@ -162,3 +162,38 @@ def test_send_posts_encrypted_without_content_and_reports_gone(tmp_path):
 def test_redirects_are_never_followed():
     handler = push._NoRedirect()
     assert handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/") is None
+
+
+# --- subscriptions and sending over HTTP (L1-7, part 2) ---------------------------------------------------
+
+from test_web_approvals import app  # noqa: E402, F401 - fixture
+from test_web_auth import call, fast_scrypt  # noqa: E402, F401 - fixtures
+
+FCM = "https://fcm.googleapis.com/fcm/send/device-1"
+
+
+def test_subscribe_list_key_and_unsubscribe(app):
+    server, base, _, _, session = app
+    key = call(base + "/api/system", headers=session)[2]["push_key"]
+    assert len(unb64url(key)) == 65
+    body = {"endpoint": FCM, "keys": {"p256dh": UA_PUBLIC, "auth": AUTH}}
+    assert call(base + "/api/push/subscribe", "POST", body, session)[0] == 200
+    assert call(base + "/api/push/subscribe", "POST", {**body, "endpoint": "https://evil.example/x"}, session)[0] == 400
+    assert call(base + "/api/push/subscribe", "POST", {"endpoint": FCM, "keys": {}}, session)[0] == 400
+    subs = server.RequestHandlerClass.web.push.subscriptions
+    assert [s["endpoint"] for _, s in subs.all()] == [FCM]
+    assert call(base + "/api/push/subscribe", "DELETE", {"endpoint": FCM}, session)[0] == 200
+    assert subs.all() == [] and call(base + "/api/push/subscribe", "DELETE", {"endpoint": FCM}, session)[0] == 404
+
+
+def test_a_new_approval_is_pushed_and_gone_subscriptions_are_dropped(app):
+    server, base, _, inbox, session = app
+    call(base + "/api/push/subscribe", "POST", {"endpoint": FCM, "keys": {"p256dh": UA_PUBLIC, "auth": AUTH}}, session)
+    sender = server.RequestHandlerClass.web.push
+    sender.opener = FakeOpener()
+    entry = inbox.register("Write", 2, "secret summary", 300)
+    assert sender.deliver(entry.id) == 1
+    request = sender.opener.requests[-1]
+    assert json.loads(_decrypt(request.data, UA_PRIVATE, AUTH)) == {"title": "Approval waiting", "ref": entry.id}
+    sender.opener = FakeOpener(error=urllib.error.HTTPError(FCM, 410, "Gone", {}, None))
+    assert sender.deliver(entry.id) == 0 and sender.subscriptions.all() == []
