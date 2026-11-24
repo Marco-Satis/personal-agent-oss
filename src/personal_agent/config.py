@@ -6,11 +6,13 @@ file inside the repository. See `.env.example` for the full list.
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import math
 import os
 import re
 import urllib.parse
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,8 +26,13 @@ class ConfigError(ValueError):
     pass
 
 
+# The source `from_env` reads: os.environ, or the merged settings layers (settings.py) for one call.
+_ENVIRON: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar("pa_environ", default=None)
+
+
 def _env(name: str, default: str | None = None) -> str | None:
-    value = os.environ.get(name)
+    source = _ENVIRON.get()
+    value = (os.environ if source is None else source).get(name)
     if value is None or value.strip() == "":
         return default
     return value.strip()
@@ -414,7 +421,20 @@ class Config:
         return self.vault_path, config_dir
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "Config":
+        """The configuration from `environ` (default: os.environ), with every check below.
+
+        The settings layers (settings.py) pass `{**settings_json, **os.environ}` here, so a value
+        saved by the app goes through exactly the same validation as one set by the operator.
+        """
+        token = _ENVIRON.set(environ)
+        try:
+            return cls._from_env()
+        finally:
+            _ENVIRON.reset(token)
+
+    @classmethod
+    def _from_env(cls) -> "Config":
         state_dir = Path(_env("PA_STATE_DIR") or _default_state_dir()).expanduser()
         status_dir = Path(_env("PA_STATUS_DIR") or state_dir / "sessions").expanduser()
         provider = (_env("PA_PROVIDER", "fake") or "fake").lower()

@@ -860,7 +860,9 @@ def main(argv: list[str] | None = None) -> int:
 
     install_redaction()  # bot tokens never reach a log line, tracebacks included
     try:
-        config = Config.from_env()
+        from .settings import load_config
+
+        config = load_config()  # environment over the settings saved by the app (G2)
         install_redaction(config)
         return COMMANDS[args.command](config, args)
     except ConfigError as exc:

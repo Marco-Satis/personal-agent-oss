@@ -1,0 +1,198 @@
+"""Settings the app may change: defaults < state_dir/web/settings.json < environment (design gate G2).
+
+The environment always wins, so the operator can override anything; a key set there is shown as
+"set by the operator" and cannot be changed from the app. Only the keys of a fixed list can be
+stored here (EDITABLE); commands, paths, network, phone, access and models stay environment only.
+
+Saving takes a lock, checks the revision (an older revision means someone saved in between:
+RevisionConflict, the app reloads) and validates the whole merged state with the same
+`Config.from_env` and `validate_for_serve` as the start of `serve`. Only a state that passes is
+written; the previous file is kept as `settings.json.last-good` and read when the main file is
+damaged. Nothing here ever holds a secret: credentials get their own file (L1-6).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import re
+import threading
+from collections.abc import Mapping
+from pathlib import Path
+
+from .config import Config, ConfigError
+from .statefiles import read_private_json, write_private_json
+
+log = logging.getLogger(__name__)
+
+SETTINGS_SUBDIR = "web"
+SETTINGS_FILE = "settings.json"
+LAST_GOOD_FILE = "settings.json.last-good"
+LOCK_FILE = ".settings.lock"
+VERSION = 1
+MAX_FILE_BYTES = 64 * 1024
+MAX_VALUE_CHARS = 200
+_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+# (group, keys, needs a fresh second factor) - the fixed list of design gate G2
+GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+    ("day", ("PA_BRIEF_TIME", "PA_BRIEF_POLISH", "PA_BRIEF_TELEGRAM", "PA_RHYTHM_MIDDAY", "PA_RHYTHM_EVENING",
+             "PA_RHYTHM_WEEKLY", "PA_QUIET_HOURS"), False),
+    ("language", ("PA_LANGUAGE",), False),
+    ("mail", ("PA_MAIL_DAYS", "PA_MAIL_TELEGRAM"), False),
+    ("notices", ("PA_NOTIFY_TASK_DETAIL", "PA_TELEGRAM_MAX_TURNS_PER_HOUR"), False),
+    ("voice", ("PA_VOICE_MAX_S",), False),
+    ("modules", ("PA_MODULES",), True),
+    ("costs", ("PA_SPEND_CAP_DAY_USD", "PA_SPEND_CAP_MONTH_USD", "PA_QUOTA_STOP", "PA_TASK_QUOTA_STOP"), True),
+)
+EDITABLE: dict[str, tuple[str, bool]] = {key: (group, confirm) for group, keys, confirm in GROUPS for key in keys}
+RESTART_KEYS = frozenset({"PA_MODULES"})  # the Telegram token joins these with the credentials (L1-6)
+
+
+class SettingsError(ValueError):
+    """The change was not saved; the message is safe to show (never echoes a value)."""
+
+
+class RevisionConflict(SettingsError):
+    """Someone saved in between: reload and try again (409)."""
+
+
+def settings_dir(state_dir: Path) -> Path:
+    return Path(state_dir) / SETTINGS_SUBDIR
+
+
+def _valid_value(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= MAX_VALUE_CHARS and not _BAD_CHARS.search(value)
+
+
+def _read(directory: Path, name: str) -> tuple[int, dict[str, str]] | None:
+    data = read_private_json(directory, name, MAX_FILE_BYTES, VERSION)
+    if data is None:
+        return None
+    revision, values = data.get("revision"), data.get("values")
+    if type(revision) is not int or revision < 0 or not isinstance(values, dict):
+        return None
+    # Unknown keys and odd values are dropped, never applied: the file cannot widen the fixed list.
+    return revision, {k: v for k, v in values.items() if k in EDITABLE and _valid_value(v)}
+
+
+def read_settings(state_dir: Path) -> tuple[int, dict[str, str]]:
+    """(revision, values) of settings.json, else of the last good copy, else (0, {})."""
+    directory = settings_dir(state_dir)
+    return _read(directory, SETTINGS_FILE) or _read(directory, LAST_GOOD_FILE) or (0, {})
+
+
+def operator_keys(environ: Mapping[str, str] | None = None) -> frozenset[str]:
+    """Editable keys the environment already sets: the app shows them as locked."""
+    environ = os.environ if environ is None else environ
+    return frozenset(k for k in EDITABLE if (environ.get(k) or "").strip())
+
+
+def merged_environ(state_dir: Path, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The layers for `Config.from_env`: saved settings below the environment."""
+    environ = os.environ if environ is None else environ
+    _, values = read_settings(state_dir)
+    return {**values, **environ}
+
+
+def load_config(environ: Mapping[str, str] | None = None) -> Config:
+    """The configuration with the saved settings applied (what `personal-agent` starts with).
+
+    The state directory comes from the environment alone, so the settings file is always found.
+    Saved settings that no longer pass (the environment changed since) are ignored with a warning:
+    a bad file never keeps the agent from starting.
+    """
+    base = Config.from_env(environ)
+    _, values = read_settings(base.state_dir)
+    if not values:
+        return base
+    try:
+        return Config.from_env(merged_environ(base.state_dir, environ))
+    except ConfigError as exc:
+        log.warning("saved settings ignored, they no longer pass: %s", exc)
+        return base
+
+
+def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: int,
+                  environ: Mapping[str, str] | None = None) -> int:
+    """Apply `changes` (None removes a key) on top of revision `revision`; the new revision.
+
+    Raises RevisionConflict when the file moved on, SettingsError for a key outside the list, a key
+    the operator set, a malformed value or a merged state that does not pass validation.
+    """
+    environ = dict(os.environ if environ is None else environ)
+    locked = operator_keys(environ)
+    for key, value in changes.items():
+        if key not in EDITABLE:
+            raise SettingsError("this setting cannot be changed from the app")
+        if key in locked:
+            raise SettingsError(f"{key} is set by the operator")
+        if value is not None and not _valid_value(value):
+            raise SettingsError(f"{key} has an invalid value")
+    directory = settings_dir(state_dir)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = _read(directory, SETTINGS_FILE)
+        current_revision, values = current or read_settings(state_dir)
+        if revision != current_revision:
+            raise RevisionConflict("the settings changed in the meantime; reload")
+        merged = dict(values)
+        for key, value in changes.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        try:
+            config = Config.from_env({**merged, **environ})
+            config.validate_for_serve()
+        except ConfigError as exc:
+            raise SettingsError(str(exc)) from exc
+        if current is not None and not write_private_json(
+                directory, LAST_GOOD_FILE, {"version": VERSION, "revision": current_revision, "values": values}):
+            raise SettingsError("the settings could not be saved")
+        new_revision = current_revision + 1
+        if not write_private_json(directory, SETTINGS_FILE,
+                                  {"version": VERSION, "revision": new_revision, "values": merged}):
+            raise SettingsError("the settings could not be saved")
+        return new_revision
+    finally:
+        os.close(fd)
+
+
+def needs_restart(keys: set[str] | frozenset[str]) -> bool:
+    return bool(set(keys) & RESTART_KEYS)
+
+
+class ConfigHolder:
+    """The current configuration for long-running loops; `reload()` after a saved change.
+
+    Loops that should follow a change at once (brief, rhythm, spend guard) read `get()` on every
+    tick. A reload that fails keeps the running configuration; the state directory never changes.
+    """
+
+    def __init__(self, config: Config, environ: Mapping[str, str] | None = None) -> None:
+        self._config = config
+        self._environ = environ
+        self._lock = threading.Lock()
+
+    def get(self) -> Config:
+        with self._lock:
+            return self._config
+
+    def reload(self) -> bool:
+        current = self.get()
+        try:
+            fresh = Config.from_env(merged_environ(current.state_dir, self._environ))
+            fresh.validate_for_serve()
+        except ConfigError as exc:
+            log.warning("settings reload refused, keeping the running configuration: %s", exc)
+            return False
+        if fresh.state_dir != current.state_dir:
+            log.warning("settings reload refused: the state directory may not change")
+            return False
+        with self._lock:
+            self._config = fresh
+        return True

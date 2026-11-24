@@ -560,6 +560,12 @@ comes from `X-Forwarded-For` only when the request arrives from a proxy in `PA_T
 (default `127.0.0.1,::1`, which covers `tailscale serve` and a local Caddy), and then from its rightmost
 entry that is not a proxy.
 
+Settings the app will be able to change (brief and rhythm times, language, mail display, notices,
+voice length, modules, cost caps; never commands, paths, network, phone or access) are kept in
+`state_dir/web/settings.json` (0600). Your environment always wins: a key you set there is shown as
+locked. Every save is checked with the same validation as `serve` and refused as a whole if it would
+not start; the previous file stays as `settings.json.last-good`.
+
 ### Telegram
 
 A Telegram bot brings the agent to your phone: notices, approvals with buttons, and a chat with the same
