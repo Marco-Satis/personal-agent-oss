@@ -128,12 +128,14 @@ class DeviceStore:
             if name not in devices or devices[name].get("revoked"):
                 return False
             devices[name]["revoked"] = True
+            devices[name]["revoked_at"] = round(self.clock())
             self._save(devices)
         return True
 
-    def list(self) -> list[tuple[str, bool, int]]:
-        """(name, active, created) per device; never a token or hash."""
-        return [(name, not d.get("revoked"), int(d.get("created") or 0)) for name, d in sorted(self._load().items())]
+    def list(self) -> list[tuple[str, bool, int, int]]:
+        """(name, active, created, revoked_at) per device; revoked_at is 0 when unknown. Never a token or hash."""
+        return [(name, not d.get("revoked"), int(d.get("created") or 0), int(d.get("revoked_at") or 0))
+                for name, d in sorted(self._load().items())]
 
     def verify(self, token: str) -> str | None:
         """The device name for a token, or None. Compares against every active device."""

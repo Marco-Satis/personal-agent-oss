@@ -622,9 +622,16 @@ def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
     devices = store.list()
     if not devices:
         print("no devices")
-    for name, active, created in devices:
-        when = _dt.datetime.fromtimestamp(created).strftime("%Y-%m-%d") if created else "-"
-        print(f"{name:<32} {'active ' if active else 'revoked'} since {when}")
+    def day(stamp: int) -> str:
+        return _dt.datetime.fromtimestamp(stamp).strftime("%Y-%m-%d") if stamp else "-"
+
+    for name, active, created, revoked_at in devices:
+        if active:
+            print(f"{name:<32} active  since {day(created)}")
+        else:
+            # Devices revoked before revoked_at was kept show only when they were added.
+            when = f"since {day(revoked_at)}" if revoked_at else "(date not recorded)"
+            print(f"{name:<32} revoked {when}, added {day(created)}")
     return 0
 
 

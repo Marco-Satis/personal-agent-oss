@@ -259,6 +259,33 @@ def test_cli_devices(tmp_path, monkeypatch, capsys):
     assert main(["devices", "revoke", "iphone"]) == 1
 
 
+def test_list_names_the_revocation_day_not_the_day_the_device_was_added(tmp_path, monkeypatch, capsys):
+    import datetime as _dt
+    import json
+
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
+    added, revoked = 1_790_000_000, 1_790_000_000 + 9 * 86400
+    clock = iter([added, revoked])
+    store = DeviceStore(tmp_path / "state", clock=lambda: next(clock))
+    store.add("iphone")
+    store.revoke("iphone")
+    assert store.list() == [("iphone", False, added, revoked)]
+    capsys.readouterr()
+    assert main(["devices", "list"]) == 0
+    line = capsys.readouterr().out.strip()
+
+    def day(t):
+        return _dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d")
+
+    assert line.endswith(f"revoked since {day(revoked)}, added {day(added)}")
+    path = tmp_path / "state" / "devices.json"  # an entry revoked before revoked_at existed
+    data = json.loads(path.read_text())
+    del data["devices"]["iphone"]["revoked_at"]
+    path.write_text(json.dumps(data))
+    assert main(["devices", "list"]) == 0
+    assert capsys.readouterr().out.strip().endswith(f"revoked (date not recorded), added {day(added)}")
+
+
 def test_slow_reply_is_picked_up_later(server, monkeypatch):
     import time as _time
 
