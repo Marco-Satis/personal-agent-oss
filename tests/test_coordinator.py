@@ -257,10 +257,12 @@ def test_main_safety_stop_stops_running_helpers(env):
     task = env.board.add("slow", None, "chat")
     c = env.coordinator()
     c.start()
-    assert wait_for(lambda: c.running_count() == 1)
+    # Failed once under load in a full run (26.11.) and never again in 264 runs: the messages name the
+    # task state, so a next failure shows which step was late.
+    assert wait_for(lambda: c.running_count() == 1), ("never ran", env.board.get(task.id))
     env.latch.trip("a hook ran inside the assistant session")  # e.g. from the main session's router
-    assert wait_for(lambda: env.board.get(task.id).status == "failed")
-    assert env.sessions[task.id].aborted.is_set()
+    assert wait_for(lambda: env.board.get(task.id).status == "failed"), ("not failed", env.board.get(task.id))
+    assert env.sessions[task.id].aborted.is_set(), ("failed without abort", env.board.get(task.id))
 
 
 def test_paid_usage_fails_the_task_without_tripping_the_latch(env):
