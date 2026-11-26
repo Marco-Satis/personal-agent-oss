@@ -1,0 +1,2 @@
+# Public RFC 8291 appendix A test vector (auth secret), not a credential; see tests/test_web_push.py.
+18102a1a98c873516e08d8cf096e8d7e3206ef6e:tests/test_web_push.py:generic-api-key:26
