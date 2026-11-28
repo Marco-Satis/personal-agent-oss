@@ -158,7 +158,9 @@ def test_at_most_two_helpers_the_third_waits(env):
     for session in list(env.sessions.values()):
         session.release.set()
     assert wait_for(lambda: set(statuses(env.board).values()) == {"done"})
-    assert [e.status for e in env.events].count("done") == 3
+    # The board is written before the notice goes out (a notice never announces an unrecorded
+    # result), so the third notice can trail the third "done" on disk by a moment.
+    assert wait_for(lambda: [e.status for e in env.events].count("done") == 3), [e.status for e in env.events]
 
 
 def test_done_writes_the_result_file(env):
@@ -174,7 +176,8 @@ def test_done_writes_the_result_file(env):
     assert hashlib.sha256(text.encode()).hexdigest() == record.result_sha256
     assert text.startswith(f"# Task {task.id}\n") and text.count("\n## Request\n") == 1
     assert "result of summarise" in text and "\\## Request" in text
-    event = env.events[-1]
+    assert wait_for(lambda: any(e.task_id == task.id and e.status == "done" for e in env.events))
+    event = [e for e in env.events if e.task_id == task.id][-1]
     assert notice_line(event) == f"[task {task.id} done: outputs/tasks/{task.id}.md]"
     sent = env.sessions[task.id].sent[0]
     assert sent.startswith(f'<task id="{task.id}">\n<user-message>\nsummarise')
@@ -257,9 +260,9 @@ def test_main_safety_stop_stops_running_helpers(env):
     task = env.board.add("slow", None, "chat")
     c = env.coordinator()
     c.start()
-    # Failed once under load in a full run (26.11.) and never again in 264 runs: the messages name the
-    # task state, so a next failure shows which step was late.
-    assert wait_for(lambda: c.running_count() == 1), ("never ran", env.board.get(task.id))
+    # Wait until the helper is inside its turn. A stop that comes earlier ends the task before
+    # anything is sent and closes the session without abort() (failed once under load, 26.11.).
+    assert wait_for(lambda: task.id in env.sessions and env.sessions[task.id].sent), ("never sent", env.board.get(task.id))
     env.latch.trip("a hook ran inside the assistant session")  # e.g. from the main session's router
     assert wait_for(lambda: env.board.get(task.id).status == "failed"), ("not failed", env.board.get(task.id))
     assert env.sessions[task.id].aborted.is_set(), ("failed without abort", env.board.get(task.id))
@@ -279,13 +282,14 @@ def test_cancel_queued_and_running(env):
     running = env.board.add("run", None, "chat")
     c = env.coordinator(max_parallel=1)
     c.start()
-    assert wait_for(lambda: c.running_count() == 1)
+    assert wait_for(lambda: running.id in env.sessions and env.sessions[running.id].sent)  # inside its turn
     queued = env.board.add("queued", None, "chat")
     service = TaskService(env.board, c, env.latch, env.vault)
     assert service.cancel_text(queued.id) == f"task {queued.id} cancelled"
     assert service.cancel_text(running.id[:4]) == f"task {running.id}: stopping …"
     assert wait_for(lambda: env.board.get(running.id).status == "cancelled")
     assert env.sessions[running.id].aborted.is_set()
+    assert wait_for(lambda: any(e.task_id == running.id and e.status == "cancelled" for e in env.events))
     assert notice_line([e for e in env.events if e.task_id == running.id][-1]) == f"[task {running.id} cancelled]"
     assert queued.id not in env.sessions  # never started
 
