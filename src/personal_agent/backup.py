@@ -61,6 +61,7 @@ class BackupResult:
     files: int
     size: int
     removed: tuple[str, ...]
+    unreadable: int = 0  # files or folders that could not be read and are NOT in the archive
 
 
 @dataclass(frozen=True)
@@ -86,9 +87,16 @@ def _inside(path: Path, parent: Path) -> bool:
     return True
 
 
-def _walk(root: Path, skip: list[Path]):
-    """(path, relative name) of every regular file and folder under root; no symlinks, no skipped trees."""
-    for current, dirs, files in os.walk(root, followlinks=False):
+def _walk(root: Path, skip: list[Path], unreadable: list[str] | None = None):
+    """(path, relative name) of every regular file and folder under root; no symlinks, no skipped trees.
+
+    Folders that cannot be listed are noted in `unreadable` (audit F03): they are missing from the archive.
+    """
+    def onerror(exc: OSError) -> None:
+        if unreadable is not None and not isinstance(exc, FileNotFoundError):
+            unreadable.append(str(exc.filename or "?"))
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
         here = Path(current)
         keep = []
         for name in sorted(dirs):
@@ -155,11 +163,12 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
     tmp = target_dir / f".{final.name}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     files = 0
+    unreadable: list[str] = []
     try:
         with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
             for root_name, root in sources:
                 tar.add(root, arcname=root_name, recursive=False, filter=_filtered)
-                for path, rel in _walk(root, skip):
+                for path, rel in _walk(root, skip, unreadable):
                     arcname = f"{root_name}/{rel.as_posix()}"
                     try:
                         if path.suffix == ".db" and path.is_file():
@@ -168,8 +177,11 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
                             tar.add(path, arcname=arcname, recursive=False, filter=_filtered)
                     except sqlite3.Error as exc:
                         raise BackupError(f"could not copy the database {rel.as_posix()}: {exc}") from None
+                    except FileNotFoundError:
+                        continue  # vanished while packing: normal for temp files
                     except OSError:
-                        continue  # a file that vanished or became unreadable while packing
+                        unreadable.append(arcname)  # e.g. no read permission: missing from the archive
+                        continue
                     files += path.is_file()
             raw.flush()
             os.fsync(raw.fileno())
@@ -181,7 +193,7 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
             pass
         raise
     removed = _rotate(target_dir, keep)
-    return BackupResult(final, files, final.stat().st_size, removed)
+    return BackupResult(final, files, final.stat().st_size, removed, len(unreadable))
 
 
 def list_backups(target_dir: Path) -> list[Path]:

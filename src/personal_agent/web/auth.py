@@ -558,6 +558,13 @@ class Sessions:
                 pass
         return str(entry.get("user"))
 
+    def peek(self, token: object) -> str | None:
+        """Like user(), but never counts as activity: for long-lived streams that re-check their session."""
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+            return None
+        entry = self._sessions(self.file.read()).get(_sha256(token))
+        return str(entry.get("user")) if self._alive(entry, self.clock()) else None
+
     def confirmed(self, token: object) -> bool:
         """A second factor was given in this session within the last CONFIRM_TTL_S."""
         if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):

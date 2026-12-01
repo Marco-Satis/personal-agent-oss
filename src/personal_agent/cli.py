@@ -691,6 +691,10 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
               + (f"; removed {len(result.removed)} older" if result.removed else ""))
         print("check: ok" if check.ok else "check FAILED: " + "; ".join(check.problems))
         print("note: the Claude Code login is not in the backup; copy the archive off this machine")
+        if result.unreadable:
+            print(f"warning: {result.unreadable} files or folders could not be read and are NOT in the archive "
+                  "(check their owner and permissions)", file=sys.stderr)
+            return 1
         return 0 if check.ok else 1
     archives = list_backups(target)
     if args.backup_command == "probe":

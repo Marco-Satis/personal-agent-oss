@@ -17,6 +17,7 @@ files are kept byte-identical.
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -76,9 +77,18 @@ def main() -> None:
         "updated_at": now,
     }
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record), encoding="utf-8")
-    tmp.replace(target)
+    # A unique temp name: parallel PreToolUse hooks of one session must not share it (audit F15).
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix="." + target.stem + "-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(record))
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 if __name__ == "__main__":

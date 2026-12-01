@@ -42,6 +42,7 @@ VERSION = 1
 ALIVE_MAX_S = 300
 BACKUP_MAX_H = 30.0
 REMIND_S = 6 * 3600
+PROBE_MAX_DAYS = 8  # the restore probe runs weekly
 HTTP_TIMEOUT_S = 5.0
 ORDER = ("health", "web", "alive", "backup", "probe")
 
@@ -56,6 +57,7 @@ TEXTS = {
         "alive_never": "no sign of life yet",
         "backup": "newest backup is {hours} h old",
         "probe": "last restore test failed",
+        "probe_old": "last restore test is {days} days old",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
         "label_backup": "backup age", "label_probe": "restore test",
     },
@@ -69,6 +71,7 @@ TEXTS = {
         "alive_never": "noch kein Lebenszeichen",
         "backup": "neueste Sicherung ist {hours} h alt",
         "probe": "letzte Wiederherstellungsprobe fehlgeschlagen",
+        "probe_old": "letzte Wiederherstellungsprobe ist {days} Tage alt",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
         "label_backup": "Alter der Sicherung", "label_probe": "Wiederherstellungsprobe",
     },
@@ -145,8 +148,11 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
         if age_h > backup_max_h:
             found.append(Finding("backup", t["backup"].format(hours=int(age_h))))
     probe = read_probe(target)
-    if probe is not None and probe.get("ok") is False:
-        found.append(Finding("probe", t["probe"]))
+    if probe is not None:  # only once a probe job exists
+        if probe.get("ok") is False:
+            found.append(Finding("probe", t["probe"]))
+        elif now - probe["time"] > PROBE_MAX_DAYS * 86400:  # the weekly probe stopped running (audit F11)
+            found.append(Finding("probe", t["probe_old"].format(days=int((now - probe["time"]) // 86400))))
     return found
 
 

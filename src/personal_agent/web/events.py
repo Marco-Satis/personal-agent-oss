@@ -15,6 +15,7 @@ import threading
 
 RING = 200
 MAX_STREAMS = 8
+MAX_STREAMS_PER_PERSON = 2  # one person cannot take every live slot (audit F14)
 HEARTBEAT_S = 15.0
 MAX_STREAM_S = 30 * 60
 
@@ -25,6 +26,8 @@ class EventHub:
         self._next = 1
         self._changed = threading.Condition()
         self._streams = threading.BoundedSemaphore(max_streams)
+        self._per_person: dict[str, int] = {}
+        self._people = threading.Lock()
 
     def publish(self, kind: str, data: dict) -> int:
         with self._changed:
@@ -56,11 +59,23 @@ class EventHub:
             self._changed.wait_for(lambda: self._next - 1 > last_id, timeout=timeout_s)
             return self._since(last_id)
 
-    def open_stream(self) -> bool:
-        return self._streams.acquire(blocking=False)
+    def open_stream(self, person: str = "") -> bool:
+        with self._people:
+            if self._per_person.get(person, 0) >= MAX_STREAMS_PER_PERSON:
+                return False
+            if not self._streams.acquire(blocking=False):
+                return False
+            self._per_person[person] = self._per_person.get(person, 0) + 1
+            return True
 
-    def close_stream(self) -> None:
-        self._streams.release()
+    def close_stream(self, person: str = "") -> None:
+        with self._people:
+            left = self._per_person.get(person, 0) - 1
+            if left > 0:
+                self._per_person[person] = left
+            else:
+                self._per_person.pop(person, None)
+            self._streams.release()
 
     # --- adapters ---
 

@@ -8,6 +8,7 @@ a minimum interval between calls, a daily cap and optional quiet hours.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .status import clean_text
+
+log = logging.getLogger(__name__)
 
 SEVERITIES = ("info", "warning", "critical")
 
@@ -79,21 +82,35 @@ class EscalationPolicy:
         self._state = self._load()
 
     def _load(self) -> dict:
+        """The saved limits; broken entries are dropped one by one, an unreadable file starts fresh (logged)."""
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("calls", [])
-                data.setdefault("acknowledged", {})
-                return data
-        except (OSError, ValueError):
-            pass
-        return {"calls": [], "acknowledged": {}}
+        except FileNotFoundError:
+            return {"calls": [], "acknowledged": {}}
+        except (OSError, ValueError) as exc:
+            log.warning("escalation state unreadable (%s): call limits start fresh", type(exc).__name__)
+            return {"calls": [], "acknowledged": {}}
+        if not isinstance(data, dict):
+            log.warning("escalation state has an unexpected shape: call limits start fresh")
+            return {"calls": [], "acknowledged": {}}
+        calls = data.get("calls") if isinstance(data.get("calls"), list) else []
+        acknowledged = data.get("acknowledged") if isinstance(data.get("acknowledged"), dict) else {}
+        return {
+            "calls": [c for c in calls if isinstance(c, dict) and isinstance(c.get("key"), str)
+                      and isinstance(c.get("at"), (int, float)) and not isinstance(c.get("at"), bool)],
+            "acknowledged": {k: v for k, v in acknowledged.items()
+                             if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)},
+        }
 
-    def _save(self) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._state), encoding="utf-8")
-        tmp.replace(self.state_file)
+    def _save(self) -> bool:
+        """Atomic, 0600, fsync (statefiles). False when it could not be written."""
+        from .statefiles import write_private_json
+
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        return write_private_json(self.state_file.parent, self.state_file.name, self._state)
 
     def decide(self, event: Event, now: float | None = None) -> Decision:
         now = now or time.time()
@@ -116,10 +133,15 @@ class EscalationPolicy:
                 return Decision(False, "quiet hours")
 
             calls.append({"key": event.key, "at": now})
-            self._save()
+            if not self._save():
+                # Without a saved count the daily limit could not hold after a restart: no call
+                # (cost), but the caller still sends the alert notice (audit F02, 01.12.2026).
+                calls.pop()
+                return Decision(False, "call limits could not be saved")
             return Decision(True, "critical event within limits")
 
     def acknowledge(self, key: str, now: float | None = None) -> None:
         with self._lock:
             self._state["acknowledged"][key] = now or time.time()
-            self._save()
+            if not self._save():
+                log.warning("acknowledgement kept in memory only: the state could not be saved")

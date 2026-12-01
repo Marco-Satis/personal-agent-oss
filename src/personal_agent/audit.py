@@ -20,7 +20,6 @@ Item texts, list contents and settings values are never written, only ids and fi
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -78,22 +77,12 @@ def record_change(state_dir: Path | str, *, person: str, actor: str, area: str, 
 
 
 def _append(state_dir: Path | str, entry: dict) -> None:
+    from .statefiles import append_capped_line
+
     directory = Path(state_dir)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = directory / AUDIT_FILE
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, separators=(",", ":")) + "\n")
-    try:
-        if path.stat().st_size > MAX_BYTES:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_LINES:]
-            tmp = path.with_name(path.name + ".tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-            os.replace(tmp, path)
-    except OSError:
-        pass
+    # serve and a chat process both write here: append and trim under one lock (audit F04, 01.12.2026)
+    append_capped_line(directory / AUDIT_FILE, json.dumps(entry, separators=(",", ":")), MAX_BYTES, KEEP_LINES)
 
 
 def read_audit(state_dir: Path | str, last: int = 20) -> list[dict]:

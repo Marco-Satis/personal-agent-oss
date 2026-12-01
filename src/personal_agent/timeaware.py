@@ -15,7 +15,6 @@ is skipped.
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from collections import Counter
@@ -53,26 +52,11 @@ def record_event(state_dir: Path | str, kind: str, label: str | None = None, *, 
         if not _LABEL_RE.fullmatch(label):
             raise ValueError("event label must be a short lowercase word")
         entry["label"] = label
+    from .statefiles import append_capped_line
+
     directory = Path(state_dir)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = directory / EVENTS_FILE
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, separators=(",", ":")) + "\n")
-    try:
-        if path.stat().st_size > MAX_LOG_BYTES:
-            _trim(path)
-    except OSError:
-        pass
-
-
-def _trim(path: Path) -> None:
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_LINES:]
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, path)
+    append_capped_line(directory / EVENTS_FILE, json.dumps(entry, separators=(",", ":")), MAX_LOG_BYTES, KEEP_LINES)
 
 
 def read_events(state_dir: Path | str, since: float) -> list[dict]:

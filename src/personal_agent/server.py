@@ -148,7 +148,11 @@ class Agent:
         )
 
     def escalate(self, event: Event) -> dict:
-        result = self._decide_and_call(event)
+        try:
+            result = self._decide_and_call(event)
+        except Exception as exc:  # noqa: BLE001 - a broken policy must not swallow the alert (audit F02)
+            log.error("escalation policy failed: %s", type(exc).__name__)
+            result = {"called": False, "reason": "policy error"}
         self._alert(event, result)
         return result
 
@@ -187,14 +191,17 @@ class Agent:
             return
         for status in self.statuses():
             if status.state == "waiting" and status.age_minutes() >= limit:
-                self.escalate(
-                    Event(
-                        key=f"waiting:{status.session_id}",
-                        severity="critical",
-                        summary=f"{status.project} waits for input since {status.age_minutes()} minutes.",
-                        source="session watch",
+                try:  # one broken session never stops the round for the others
+                    self.escalate(
+                        Event(
+                            key=f"waiting:{status.session_id}",
+                            severity="critical",
+                            summary=f"{status.project} waits for input since {status.age_minutes()} minutes.",
+                            source="session watch",
+                        )
                     )
-                )
+                except Exception as exc:  # noqa: BLE001
+                    log.error("session watch: escalating one session failed: %s", type(exc).__name__)
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -8,6 +8,8 @@ Every failure is reported as "missing", never as an exception.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -72,6 +74,56 @@ def read_private_json(directory: Path, name: str, cap: int, version: int | tuple
     if not isinstance(data, dict) or data.get("version") not in versions or isinstance(data.get("version"), bool):
         return None
     return data
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """An exclusive flock on <path>.lock (0600) for writers in several processes."""
+    path = Path(path)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def append_capped_line(path: Path, line: str, max_bytes: int, keep_lines: int) -> None:
+    """Append one line; above max_bytes keep the newest keep_lines. Both under one lock.
+
+    Several processes write these logs (serve and a chat process). Without the lock a line appended
+    between reading and replacing would be lost, and two trims would share one temp file.
+    Append errors propagate; a failed trim only logs (the line itself is written).
+    """
+    path = Path(path)
+    with file_lock(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        tmp: str | None = None
+        try:
+            if path.stat().st_size <= max_bytes:
+                return
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-keep_lines:]
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write("\n".join(lines) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            tmp = None
+        except OSError as exc:
+            log.warning("could not trim %s: %s", path.name, type(exc).__name__)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
 def stat_key(directory: Path, name: str) -> tuple[int, int, int] | None:

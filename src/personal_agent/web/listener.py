@@ -497,7 +497,8 @@ class WebHandler(Handler):
     def _web_events(self, params: dict, query: str, body: bytes) -> None:
         """Server-sent events (G3): ids and fixed words only; reconnect with Last-Event-ID."""
         hub = self.web.events
-        if not hub.open_stream():
+        person = self.user or ""
+        if not hub.open_stream(person):
             self._reply(503, {"error": "too many live connections"}, extra={"Retry-After": "30"})
             return
         try:
@@ -514,6 +515,8 @@ class WebHandler(Handler):
             self.wfile.write(b"retry: 5000\n\n")
             while time.monotonic() - started < live.MAX_STREAM_S:
                 batch = hub.wait(last, live.HEARTBEAT_S)
+                if self.web.sessions.peek(self.session_token) != self.user:
+                    break  # signed out (here or everywhere): end the stream within one heartbeat (audit F14)
                 if batch is None:
                     self.wfile.write(b"event: reset\ndata: {}\n\n")
                     last = hub.last_id
@@ -527,7 +530,7 @@ class WebHandler(Handler):
         except OSError:
             pass  # the browser went away; it reconnects by itself
         finally:
-            hub.close_stream()
+            hub.close_stream(person)
 
     # --- settings (L1-6, G2) ---
 
