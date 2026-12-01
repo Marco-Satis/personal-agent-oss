@@ -498,6 +498,9 @@ class WebHandler(Handler):
         """Server-sent events (G3): ids and fixed words only; reconnect with Last-Event-ID."""
         hub = self.web.events
         person = self.user or ""
+        role = self._role()
+        # approval ids open /approve/<id>: only people who may decide approvals get them (Tiefen-Audit T-02)
+        sees_approvals = allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
         if not hub.open_stream(person):
             self._reply(503, {"error": "too many live connections"}, extra={"Retry-After": "30"})
             return
@@ -522,8 +525,10 @@ class WebHandler(Handler):
                     last = hub.last_id
                 elif batch:
                     for event_id, kind, data in batch:
-                        self.wfile.write(f"id: {event_id}\nevent: {kind}\ndata: {json.dumps(data)}\n\n".encode())
                         last = event_id
+                        if kind.startswith("approval.") and not sees_approvals:
+                            continue
+                        self.wfile.write(f"id: {event_id}\nevent: {kind}\ndata: {json.dumps(data)}\n\n".encode())
                 else:
                     self.wfile.write(b": ping\n\n")
                 self.wfile.flush()
