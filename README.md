@@ -3,8 +3,9 @@
 > Working title. A self-hosted personal agent for **Claude Code** that **calls you on the phone** when
 > something important happens — and lets you ask what your sessions are doing.
 
-**Status: v0.1, early.** The phone call and the session status work. Session control, e-mail and a
-dashboard are on the [roadmap](docs/CONCEPT.md#roadmap).
+**Status: early (v0.x).** The phone call, session status, approvals, the morning brief, the mail module
+(read and draft only), backups and the watcher work. The browser app is in progress; see the
+[roadmap](docs/CONCEPT.md#roadmap).
 
 ## What v0.1 does
 
@@ -27,7 +28,8 @@ English and German voice prompts are included.
 
 There are voice assistants and there are session managers, but nothing that **rings your phone when your
 agents need you** and lets you check on them from there. This project tries to do that with very little
-code: v0.1 uses only the Python standard library.
+code: the core uses only the Python standard library; the web app adds one optional dependency
+(`cryptography`, for passkeys and web push).
 
 ## Quick start (no phone, no cost)
 
@@ -489,7 +491,7 @@ limited to ten per ten minutes and the same event key to one per hour; info noti
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO` | default rule above | `telegram`, `discord`, a comma list of both, or `none`; `PA_NOTIFY_APPROVAL` takes one value |
+| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (never `ntfy`) |
 | `PA_NOTIFY_TASK_DETAIL` | `counts` | `title` adds task id, status and cleaned title to task notices |
 | `PA_TELEGRAM_TOKEN` | – | Telegram bot token (a secret, never logged or shown); needed by any `telegram` route |
 
@@ -545,8 +547,9 @@ Step-by-step shortcut: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
 ### Web app (in progress)
 
 The browser app gets its own listener, so the internal routes (`/escalate`, `/internal/`) simply do not
-exist on the port a proxy can reach. Off by default; for now it serves health, sign-in, the approval
-page, the Twilio webhooks and `/chat`; the pages behind the sign-in follow.
+exist on the port a proxy can reach. Off by default. It serves health, the approval page, the Twilio
+webhooks and `/chat`, sign-in, and behind the sign-in an API for today, approvals, system, settings, live
+updates (server-sent events) and web push subscriptions; the screens of the app follow.
 
 Accounts come only from the command line; there is no open sign-up page:
 
@@ -558,11 +561,12 @@ personal-agent web reset marco     # clears password, authenticator and recovery
 
 The link sets a password (at least 12 characters, stored with scrypt) and an authenticator app (TOTP,
 every code works once) and shows ten recovery codes once. Sign-in is password plus authenticator code
-(or one recovery code); passkeys follow. The session lives in a `__Host-` cookie (HttpOnly, Secure,
+(or one recovery code), or a passkey. The session lives in a `__Host-` cookie (HttpOnly, Secure,
 SameSite=Strict, 12 hours idle, 7 days at most) and the server keeps only its hash. Every change needs
 the session's CSRF token and an `Origin` equal to `PA_WEB_ORIGIN`. After five wrong tries the wait grows
 (1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Each sign-in
-sends you a notice.
+sends you a notice of the kind `info`; route it somewhere (e.g. `PA_NOTIFY_INFO=ntfy`), it has no
+default channel.
 
 ```
 pip install 'personal-agent[web]'                 # cryptography, for passkeys and web push later
