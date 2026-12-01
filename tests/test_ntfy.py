@@ -67,12 +67,19 @@ def test_token_shape_routes_and_no_approvals(env):
         Config.from_env()
 
 
-def test_ntfy_is_opt_in_and_the_default_rule_is_unchanged(env, tmp_path):
+def test_ntfy_is_the_default_alert_channel_and_opt_in_for_everything_else(env, tmp_path):
     env.setenv("PA_NTFY_URL", URL)
     config = Config.from_env()
     for kind in notify.KINDS:
-        assert "ntfy" not in resolve_route(config, kind, telegram_ready=False)
-        assert "ntfy" not in resolve_route(config, kind, telegram_ready=True)
+        assert "ntfy" not in resolve_route(config, kind, telegram_ready=True)  # a paired bot still wins
+        if kind != "alert":
+            assert "ntfy" not in resolve_route(config, kind, telegram_ready=False)
+    assert resolve_route(config, "alert", telegram_ready=False) == ("ntfy",)
+    env.setenv("PA_NOTIFY_ALERT", "none")  # an explicit route always wins
+    assert resolve_route(Config.from_env(), "alert", telegram_ready=False) == ()
+    env.delenv("PA_NOTIFY_ALERT")
+    env.delenv("PA_NTFY_URL")
+    assert resolve_route(Config.from_env(), "alert", telegram_ready=False) == ()  # no ntfy: nowhere, as before
 
 
 def test_secrets_never_reach_the_claude_process():

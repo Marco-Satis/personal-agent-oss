@@ -471,7 +471,8 @@ Without `PA_NOTIFY_<KIND>`, a kind goes to Telegram when a paired Telegram bot i
 | `brief` | Discord when `PA_DISCORD_WEBHOOK` is set |
 | `approval` | Discord when `PA_DISCORD_WEBHOOK` and `PA_PUBLIC_APPROVAL_URL` are set |
 | `task_done` | Discord only with `PA_TASK_DISCORD=counts` |
-| `alert`, `info` | nowhere (opt-in on Discord with `PA_NOTIFY_ALERT=discord`, `PA_NOTIFY_INFO=discord`) |
+| `alert` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere (opt-in on Discord with `PA_NOTIFY_ALERT=discord`) |
+| `info` | nowhere (opt-in, e.g. `PA_NOTIFY_INFO=ntfy` or `discord`) |
 
 So nothing changes for an existing Discord setup. Telegram is ready once a bot is [paired](#telegram);
 until then `telegram` routes are skipped with a log line. `personal-agent telegram status` prints the
@@ -496,7 +497,8 @@ limited to ten per ten minutes and the same event key to one per hour; info noti
 
 Set `PA_NTFY_URL` to the full topic URL of your own ntfy server (`https://host/topic`; plain `http` only
 on this machine) and, with access control, `PA_NTFY_TOKEN` (`tk_…`). Both are secrets and never logged.
-ntfy is opt-in per kind: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_ALERT=ntfy`, `PA_NOTIFY_INFO=ntfy`,
+Alerts go to ntfy by default once `PA_NTFY_URL` is set (unless a paired Telegram bot is ready or
+`PA_NOTIFY_ALERT` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
 `PA_NOTIFY_TASK_DONE=ntfy` (or combined, e.g. `telegram,ntfy`). Approvals never go to ntfy: it has no
 approval buttons, use Telegram or the approval page. Messages are plain text (no markdown, links
 defanged), split at 3800 bytes, at most three per notice. The brief on ntfy follows `PA_BRIEF_TELEGRAM`.

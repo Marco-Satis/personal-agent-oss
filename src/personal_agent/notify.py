@@ -451,7 +451,9 @@ def resolve_route(config: "Config", kind: str, telegram_ready: bool) -> tuple[st
         return ("discord",) if config.discord_webhook and config.public_approval_url else ()
     if kind == "task_done":
         return ("discord",) if config.task_discord == "counts" and config.discord_webhook else ()
-    return ()  # alert, info: opt-in on Discord
+    if kind == "alert":  # your own ntfy server is the alert channel once it is set up (Discord stays opt-in)
+        return ("ntfy",) if config.ntfy_url else ()
+    return ()  # info: opt-in
 
 
 # --- the notifier --------------------------------------------------------------

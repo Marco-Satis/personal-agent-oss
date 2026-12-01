@@ -445,7 +445,8 @@ Every notice that leaves the machine goes through `notify.py`. Kinds: `brief`, `
 `task_done`, `info`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, both or `none`. Without a
 route a kind goes to a paired Telegram bot when one is ready, else to Discord exactly as before (brief with
 a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts
-and info notices are opt-in on Discord, so an existing Discord setup gets no new posts. An explicit
+go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like info
+notices, so an existing Discord setup gets no new posts. An explicit
 channel that is not ready is skipped and logged, never replaced by another one.
 
 - **Privacy by construction.** Callers cannot hand a channel free text: they pass a renderer from
