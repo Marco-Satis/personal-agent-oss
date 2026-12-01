@@ -22,3 +22,10 @@ dist/
 CLAUDE.md
 PROGRESS.md
 PLAN.md
+
+# Private files and automatic backups next to them never belong in the repo (audit T-11, 01.12.2026)
+*.bak
+*.bak.*
+CLAUDE.md.*
+PLAN.md.*
+PROGRESS.md.*
