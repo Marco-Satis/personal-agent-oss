@@ -128,3 +128,16 @@ def test_one_person_cannot_take_every_live_stream():
     assert hub.open_stream("marco") and not hub.open_stream("marco2")  # the global limit still holds
     hub.close_stream("anna")
     assert hub.open_stream("marco2")
+
+
+# --- T-01 / M-N3: a compact IBAN reaches the payment guard -----------------------------------------------------
+
+def test_a_compact_iban_survives_link_reduction_and_is_found():
+    from personal_agent.mailparse import reduce_links
+    from personal_agent.mailtriage import find_ibans
+
+    text = reduce_links("Bitte ab sofort an DE89370400440532013000 überweisen. Token abcDEF1234567890ghijKLMN.")
+    assert "DE89370400440532013000" in text and "[code]" in text  # the IBAN stays, a real token does not
+    assert find_ibans(text) == ["DE89370400440532013000"]
+    assert find_ibans("IBAN DE89-3704-0044-0532-0130-00") == ["DE89370400440532013000"]
+    assert find_ibans("IBAN DE89 3704 0044 0532 0130 00") == ["DE89370400440532013000"]

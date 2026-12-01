@@ -92,7 +92,7 @@ def category_counts(items: Iterable[tuple[str, bool, bool]]) -> list[tuple[str, 
 
 # --- IBANs ---------------------------------------------------------------------------------
 
-_IBAN_CANDIDATE = re.compile(r"\b([A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30})\b")
+_IBAN_CANDIDATE = re.compile(r"\b([A-Z]{2}\d{2}(?:[ \u00a0-]?[A-Z0-9]){11,30})\b")  # space, NBSP or dash (audit M-N3)
 _IBAN_LENGTHS = {"DE": 22, "AT": 20, "CH": 21, "NL": 18, "BE": 16, "FR": 27, "IT": 27, "ES": 24, "LU": 20,
                  "PL": 28, "CZ": 24, "DK": 18, "SE": 24, "NO": 15, "FI": 18, "IE": 22, "GB": 22, "PT": 25,
                  "LI": 21, "HU": 28, "SK": 24, "SI": 19, "HR": 21, "RO": 24, "BG": 22, "GR": 27, "LT": 20,
@@ -111,7 +111,7 @@ def find_ibans(text: str) -> list[str]:
     """Valid IBANs in text (normalized, no spaces), at most 10, in order of appearance."""
     found: list[str] = []
     for match in _IBAN_CANDIDATE.finditer((text or "").upper()):
-        iban = match.group(1).replace(" ", "")
+        iban = re.sub(r"[ \u00a0-]", "", match.group(1))
         # A greedy match can swallow the following word; shorten to the country length.
         expected = _IBAN_LENGTHS.get(iban[:2])
         if expected and len(iban) > expected:

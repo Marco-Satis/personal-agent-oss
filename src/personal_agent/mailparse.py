@@ -88,6 +88,7 @@ _URL_BARE = re.compile(
 )
 _TOKEN = re.compile(r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{20,}(?![A-Za-z0-9_+/=-])")
 _PLACEHOLDER = re.compile("\x00(\\d+)\x00")
+_IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
 _CODE_KEYWORDS = re.compile(
     r"code|verification|verify|otp|tan\b|pin\b|passcode|password|kennwort|bestätigungscode|sicherheitscode"
     r"|einmal|anmeldecode|sicherheits",
@@ -226,7 +227,9 @@ def reduce_links(text: str) -> str:
     text = _URL_SCHEME.sub(lambda m: keep(_host_marker(m.group())), text)
     text = _URL_WWW.sub(lambda m: keep(_host_marker(m.group())), text)
     text = _URL_BARE.sub(lambda m: keep(_host_marker(m.group())), text)
-    text = _TOKEN.sub(lambda m: "[code]" if any(ch.isdigit() for ch in m.group()) else m.group(), text)
+    # IBAN-shaped runs stay: the payment guard must see them (audit T-01); they are no secret token.
+    text = _TOKEN.sub(lambda m: m.group() if _IBAN_SHAPE.fullmatch(m.group())
+                      else ("[code]" if any(ch.isdigit() for ch in m.group()) else m.group()), text)
     return _PLACEHOLDER.sub(lambda m: saved[int(m.group(1))], text)
 
 
