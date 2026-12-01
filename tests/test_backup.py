@@ -192,3 +192,102 @@ def test_cli_extract(tmp_path, monkeypatch, capsys):
     assert main(["backup", "extract", str(tmp_path / "copy")]) == 0
     assert "unpacked" in capsys.readouterr().out and (tmp_path / "copy" / "state" / "wiki" / "note.md").exists()
     assert main(["backup", "extract", str(tmp_path / "copy")]) == 1  # not empty any more
+
+
+# --- restore probe (AOS-PA-06) -------------------------------------------------------------------------
+
+import json  # noqa: E402
+import sqlite3  # noqa: E402
+
+from personal_agent.backup import probe_backup, read_probe, record_probe  # noqa: E402
+
+
+def _state_with_db(state):
+    fill(state)
+    (state / "web").mkdir()
+    (state / "web" / "users.json").write_text(json.dumps({"users": {}}))
+    conn = sqlite3.connect(state / "focus.db")
+    conn.execute("create table t (x)")
+    conn.execute("insert into t values (1)")
+    conn.commit()
+    conn.close()
+
+
+def test_probe_of_a_fresh_archive_checks_everything_and_leaves_nothing(tmp_path):
+    state = tmp_path / "state"
+    _state_with_db(state)
+    result = create_backup(state, tmp_path / "none", now=NOW)
+    probe = probe_backup(result.path, now=NOW + 3600)
+    assert probe.ok, probe.problems
+    assert probe.files == result.files and probe.databases == 1 and probe.json_files == 2  # escalation + users
+    assert round(probe.age_h) == 1
+    assert [p.name for p in result.path.parent.iterdir() if p.name.startswith(".probe-")] == []
+
+
+def test_probe_fails_an_old_archive(tmp_path):
+    state = tmp_path / "state"
+    fill(state)
+    result = create_backup(state, tmp_path / "none", now=NOW)
+    probe = probe_backup(result.path, now=NOW + 31 * 3600)
+    assert not probe.ok and "31 h old" in probe.problems[0]
+    assert probe_backup(result.path, now=NOW + 31 * 3600, max_age_h=48).ok
+
+
+def test_probe_fails_a_broken_archive_and_names_damaged_files_without_contents(tmp_path):
+    broken = tmp_path / "pa-backup-20261114-090000.tar.gz"
+    broken.write_bytes(b"\x1f\x8b not really gzip")
+    assert not probe_backup(broken, now=NOW).ok
+    bad = tmp_path / "bad.tar.gz"
+    with tarfile.open(bad, "w:gz") as tar:
+        for name, data in (("state/users.json", b'{"secret": '), ("state/focus.db", b"not a database at all"),
+                           ("state/claude-config/.credentials.json", b"{}")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    os.utime(bad, (NOW, NOW))
+    probe = probe_backup(bad, now=NOW)
+    text = " ".join(probe.problems)
+    assert not probe.ok and "state/users.json" in text and "state/focus.db" in text and "claude-config" in text
+    assert "secret" not in text
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".probe-")] == []
+
+
+def test_probe_removes_stale_scratch_folders(tmp_path):
+    state = tmp_path / "state"
+    fill(state)
+    result = create_backup(state, tmp_path / "none", now=NOW)
+    stale = result.path.parent / ".probe-old"
+    stale.mkdir()
+    (stale / "left.json").write_text("{}")
+    os.utime(stale, (NOW - 7200, NOW - 7200))
+    assert probe_backup(result.path, now=NOW).ok and not stale.exists()
+
+
+def test_probe_record_is_private_and_readable(tmp_path):
+    record_probe(tmp_path, None, now=NOW, reason="no backup found")
+    assert read_probe(tmp_path) == {"version": 1, "time": round(NOW), "archive": None, "ok": False,
+                                    "problems": ["no backup found"]}
+    assert stat.S_IMODE(os.stat(tmp_path / "probe.json").st_mode) == 0o600
+    (tmp_path / "probe.json").write_text("{broken")
+    assert read_probe(tmp_path) is None
+
+
+def test_cli_probe(tmp_path, monkeypatch, capsys):
+    state = tmp_path / "state"
+    _state_with_db(state)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(state))
+    monkeypatch.delenv("PA_VAULT_DIR", raising=False)
+    assert main(["backup", "probe"]) == 1  # nothing to probe yet
+    assert read_probe(state / "backups")["ok"] is False
+    capsys.readouterr()
+    assert main(["backup", "create"]) == 0
+    capsys.readouterr()
+    assert main(["backup", "probe"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("probe ok: pa-backup-") and "1 databases" in out
+    assert read_probe(state / "backups")["ok"] is True
+    newest = list_backups(state / "backups")[-1]
+    newest.write_bytes(b"\x1f\x8b broken")
+    assert main(["backup", "probe", "--archive", str(newest)]) == 1
+    assert "probe FAILED" in capsys.readouterr().out and read_probe(state / "backups")["ok"] is False

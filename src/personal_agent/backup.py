@@ -21,12 +21,19 @@ the disk: copy the archives off the machine yourself.
 
 `verify_backup` opens an archive and reads every member: only regular files and folders,
 only relative names under state/ or vault/, nothing outside. Restoring is not automated yet.
+
+`probe_backup` is the regular restore test: it unpacks an archive into a fresh folder next to it,
+checks what came back (file count, 0600, every SQLite database, every JSON file of the state, no
+Claude login) and always removes the folder again. `record_probe` keeps the last outcome in
+<backup dir>/probe.json for the watcher; it never holds file contents.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -264,5 +271,127 @@ def extract_backup(path: Path, dest: Path) -> int:
     return files
 
 
-__all__ = ["BackupError", "BackupResult", "VerifyResult", "backup_dir", "create_backup", "extract_backup",
-           "list_backups", "verify_backup"]
+PROBE_FILE = "probe.json"
+DEFAULT_MAX_AGE_H = 30.0
+JSON_DIRS = ("state", "state/web")  # the state files the agent reads on start
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    archive: str
+    age_h: float | None
+    files: int
+    databases: int
+    json_files: int
+    problems: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def archive_time(path: Path) -> float:
+    """When an archive was made: from its own name (pa-backup-YYYYmmdd-HHMMSS), else its mtime."""
+    path = Path(path)
+    if NAME_RE.fullmatch(path.name):
+        try:
+            return time.mktime(time.strptime(path.name[len("pa-backup-"):-len(".tar.gz")], "%Y%m%d-%H%M%S"))
+        except ValueError:
+            pass
+    return path.stat().st_mtime
+
+
+def _short(name: str) -> str:
+    return name[:80]
+
+
+def probe_backup(path: Path, *, now: float | None = None, max_age_h: float = DEFAULT_MAX_AGE_H) -> ProbeResult:
+    """Restore an archive into a scratch folder beside it, check the result, remove the folder.
+
+    Problems name files, never their contents. The live state is never touched.
+    """
+    path = Path(path)
+    now = time.time() if now is None else now
+    problems: list[str] = []
+    try:
+        age_h: float | None = max(0.0, (now - archive_time(path)) / 3600)
+    except OSError:
+        return ProbeResult(path.name, None, 0, 0, 0, ("the archive cannot be read",))
+    if age_h > max_age_h:
+        problems.append(f"the archive is {age_h:.0f} h old (limit {max_age_h:.0f} h)")
+    check = verify_backup(path)
+    if not check.ok:
+        return ProbeResult(path.name, age_h, check.files, 0, 0, tuple(problems) + check.problems)
+    for stale in path.parent.glob(".probe-*"):  # left by a probe that was killed; holds private data
+        try:
+            if stale.is_dir() and not stale.is_symlink() and now - stale.stat().st_mtime > 3600:
+                shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            pass
+    work = Path(tempfile.mkdtemp(prefix=".probe-", dir=path.parent))  # 0700, same disk: no copy in /tmp
+    databases = json_files = 0
+    try:
+        try:
+            files = extract_backup(path, work)
+        except (BackupError, OSError) as exc:
+            return ProbeResult(path.name, age_h, 0, 0, 0, tuple(problems) + (f"extract failed: {exc}",))
+        restored = [p for p in work.rglob("*") if p.is_file()]
+        if files != check.files or len(restored) != check.files:
+            problems.append(f"{len(restored)} files came back, the archive lists {check.files}")
+        loose = [p for p in restored if stat.S_IMODE(p.stat().st_mode) != 0o600]
+        if loose:
+            problems.append(f"{len(loose)} restored files are not 0600")
+        if (work / "state" / "claude-config").exists():
+            problems.append("the archive holds the Claude Code login (claude-config/)")
+        for db in sorted(p for p in restored if p.suffix == ".db"):
+            databases += 1
+            name = _short(db.relative_to(work).as_posix())
+            try:
+                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    verdict = conn.execute("PRAGMA integrity_check").fetchone()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                verdict = None
+            if not verdict or verdict[0] != "ok":
+                problems.append(f"database damaged: {name}")
+        for folder in JSON_DIRS:
+            for item in sorted((work / folder).glob("*.json")):
+                json_files += 1
+                try:
+                    json.loads(item.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    problems.append(f"not readable as JSON: {_short(item.relative_to(work).as_posix())}")
+        return ProbeResult(path.name, age_h, files, databases, json_files, tuple(problems))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def record_probe(target_dir: Path, result: ProbeResult | None, *, now: float | None = None,
+                 reason: str | None = None) -> None:
+    """Keep the last probe outcome for the watcher (0600, atomic). None: no archive to probe."""
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = {"version": 1, "time": round(time.time() if now is None else now),
+            "archive": result.archive if result else None, "ok": bool(result and result.ok),
+            "problems": list(result.problems if result else (reason or "no backup found",))[:10]}
+    tmp = target_dir / f".{PROBE_FILE}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump(data, out)
+    os.replace(tmp, target_dir / PROBE_FILE)
+
+
+def read_probe(target_dir: Path) -> dict | None:
+    """The last recorded probe, or None if there is none or it cannot be read."""
+    try:
+        data = json.loads((Path(target_dir) / PROBE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("time"), int) else None
+
+
+__all__ = ["BackupError", "BackupResult", "ProbeResult", "VerifyResult", "archive_time", "backup_dir",
+           "create_backup", "extract_backup", "list_backups", "probe_backup", "read_probe", "record_probe",
+           "verify_backup"]

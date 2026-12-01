@@ -419,8 +419,17 @@ def rhythm_notice(title: str, lines: list[str]) -> Callable[[Target], str]:
     return build
 
 
+def watch_notice(text: str) -> Callable[[Target], str]:
+    """The outside watcher (watch.py): fixed sentences with numbers, made inert per channel anyway."""
+    def build(target: Target) -> str:
+        inert = getattr(target, "inert", None)
+        return inert(text, 500) if inert else text[:500]
+
+    return build
+
+
 NOTICE_FACTORIES = ("alert_notice", "info_notice", "task_counts_notice", "task_detail_notice", "spend_notice",
-                    "rhythm_notice")
+                    "rhythm_notice", "watch_notice")
 
 
 # --- routes --------------------------------------------------------------------

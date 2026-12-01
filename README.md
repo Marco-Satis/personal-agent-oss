@@ -740,6 +740,7 @@ personal-agent backup create            # pack state + vault, check the archive,
 personal-agent backup list
 personal-agent backup verify [ARCHIVE]  # read every file of an archive (default: the newest)
 personal-agent backup extract NEW_DIR [ARCHIVE]  # unpack into a new or empty folder
+personal-agent backup probe [--archive ARCHIVE] [--max-age-h 30]  # restore test, see below
 ```
 
 Archives go to `$PA_STATE_DIR/backups` (or `--dir`), 0600 in a 0700 folder. They hold the state
@@ -749,6 +750,29 @@ private data, and a copy on the same disk does not survive the disk: copy them o
 To restore, `personal-agent backup extract <new-folder> [ARCHIVE]` unpacks a checked archive into a new or
 empty folder only (never over live data); then stop the agent, point `PA_STATE_DIR` at the `state/` folder
 in there and run `claude setup-token`.
+
+`backup probe` is the regular restore test (run it weekly): it unpacks the newest archive into a
+scratch folder beside it, checks the file count, 0600 on every file, every SQLite database
+(`PRAGMA integrity_check`), every JSON file of the state and that no Claude Code login is inside,
+and removes the folder again. It fails when the archive is older than `--max-age-h`. The outcome
+(never file contents) is kept in `backups/probe.json` for the watcher.
+
+### Watcher
+
+`serve` writes a sign of life to `state/run/alive.json` once a minute from its session-watch loop.
+A service cannot report its own death, so a second process checks it from outside:
+
+```bash
+personal-agent watch check   # one round; run it every 5 minutes from cron or a systemd timer
+```
+
+It checks `/healthz` on the local port (and the web port when `PA_WEB=on`), that the sign of life is
+at most 5 minutes old, that the newest backup is at most 30 hours old (once backups exist) and that
+the last restore probe passed. It sends an **alert** notice only when the state changes, plus one
+reminder every 6 hours while the trouble lasts; the texts are fixed sentences without paths or
+contents. When no alert channel is ready or delivery fails it prints the notice and exits 2, and the
+next round tries again. A watcher on the same machine cannot notice that the machine itself is down:
+check from a second place for that.
 
 ## Connect your Claude Code sessions
 

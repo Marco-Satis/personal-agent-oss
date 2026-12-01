@@ -595,6 +595,16 @@ def _cmd_audit(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_watch(config: Config, args: argparse.Namespace) -> int:
+    """One round of the outside watcher (cron/timer every 5 min); prints only when a notice is due."""
+    from .watch import run_check
+
+    code, text = run_check(config, alive_max_s=args.alive_max_s, backup_max_h=args.backup_max_h)
+    if text is not None:
+        print(text if code == 0 else f"watch: notice NOT delivered (no ready alert channel or delivery failed): {text}")
+    return code
+
+
 def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
     """Device tokens for phone shortcuts (POST /chat, PA_CHAT_DEVICES=on)."""
     import datetime as _dt
@@ -665,7 +675,7 @@ def _cmd_web(config: Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
-    """Pack, list or check backups of the state directory and the vault (never restores)."""
+    """Pack, list, check or probe backups of the state directory and the vault (never over live data)."""
     from .backup import BackupError, backup_dir, create_backup, extract_backup, list_backups, verify_backup
 
     target = backup_dir(config.state_dir, args.dir)
@@ -683,6 +693,26 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
         print("note: the Claude Code login is not in the backup; copy the archive off this machine")
         return 0 if check.ok else 1
     archives = list_backups(target)
+    if args.backup_command == "probe":
+        from .backup import probe_backup, record_probe
+
+        path = Path(args.path) if args.path else (archives[-1] if archives else None)
+        if path is None:
+            record_probe(target, None, reason="no backup found")
+            print(f"probe FAILED: no backups in {target}", file=sys.stderr)
+            return 1
+        result = probe_backup(path, max_age_h=args.max_age_h)
+        try:
+            record_probe(target, result)
+        except OSError as exc:
+            print(f"note: the probe result could not be recorded ({type(exc).__name__})", file=sys.stderr)
+        age = "-" if result.age_h is None else f"{result.age_h:.1f} h old"
+        if result.ok:
+            print(f"probe ok: {result.archive}, {age}, {result.files} files, {result.databases} databases, "
+                  f"{result.json_files} JSON files")
+            return 0
+        print(f"probe FAILED: {result.archive}, {age}: " + "; ".join(result.problems))
+        return 1
     if args.backup_command == "list":
         if not archives:
             print(f"no backups in {target}")
@@ -838,7 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit = sub.add_parser("audit", help="the newest approval decisions and list changes (never inputs or texts)")
     audit.add_argument("--last", type=int, default=20, help="how many lines (1-1000, default 20)")
 
-    backup = sub.add_parser("backup", help="back up the state directory and the vault (never restores)")
+    backup = sub.add_parser("backup", help="back up the state directory and the vault (never writes over live data)")
     backup.add_argument("--dir", type=Path, default=None, help="backup folder (default: <state dir>/backups)")
     backup_sub = backup.add_subparsers(dest="backup_command", required=True)
     create = backup_sub.add_parser("create", help="pack a new archive, check it, keep the newest N")
@@ -849,6 +879,15 @@ def build_parser() -> argparse.ArgumentParser:
     extract = backup_sub.add_parser("extract", help="unpack an archive into a NEW or empty folder (never over live data)")
     extract.add_argument("target", type=Path, help="new or empty folder")
     extract.add_argument("path", nargs="?", help="archive (default: the newest)")
+    probe = backup_sub.add_parser("probe", help="restore test: unpack beside the archive, check, remove again")
+    probe.add_argument("--archive", dest="path", default=None, help="archive to probe (default: the newest)")
+    probe.add_argument("--max-age-h", type=float, default=30.0, help="fail if the archive is older (default 30)")
+
+    watch = sub.add_parser("watch", help="outside watcher: health, sign of life, backup age; alerts on change")
+    watch_sub = watch.add_subparsers(dest="watch_command", required=True)
+    watch_check = watch_sub.add_parser("check", help="one round (run every 5 min from cron or a timer)")
+    watch_check.add_argument("--alive-max-s", type=int, default=300, help="sign of life older than this is trouble")
+    watch_check.add_argument("--backup-max-h", type=float, default=30.0, help="newest backup older than this is trouble")
 
     devices = sub.add_parser("devices", help="device tokens for phone shortcuts (POST /chat, tailnet only)")
     devices_sub = devices.add_subparsers(dest="devices_command", required=True)
@@ -890,6 +929,7 @@ COMMANDS = {
     "modules": _cmd_modules,
     "mail": _cmd_mail,
     "backup": _cmd_backup,
+    "watch": _cmd_watch,
     "audit": _cmd_audit,
     "devices": _cmd_devices,
     "web": _cmd_web,

@@ -549,11 +549,20 @@ def make_server(agent: Agent) -> ThreadingHTTPServer:
 
 
 def _watch_loop(agent: Agent, stop: threading.Event, interval_s: int = 60) -> None:
+    """Check waiting sessions once a minute and write the sign of life after every round.
+
+    The beat comes from this loop on purpose: if a round hangs, alive.json goes stale and
+    `personal-agent watch check` reports it, even while /healthz still answers.
+    """
+    from .watch import beat
+
+    beat(agent.config.state_dir)
     while not stop.wait(interval_s):
         try:
             agent.check_waiting_sessions()
         except Exception as exc:  # keep watching even if one round fails
             log.error("session watch failed: %s", type(exc).__name__)
+        beat(agent.config.state_dir)
 
 
 def _brief_loop(scheduler: "BriefScheduler", stop: threading.Event, interval_s: float = 30) -> None:
