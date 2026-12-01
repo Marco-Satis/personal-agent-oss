@@ -141,3 +141,25 @@ def test_a_compact_iban_survives_link_reduction_and_is_found():
     assert find_ibans(text) == ["DE89370400440532013000"]
     assert find_ibans("IBAN DE89-3704-0044-0532-0130-00") == ["DE89370400440532013000"]
     assert find_ibans("IBAN DE89 3704 0044 0532 0130 00") == ["DE89370400440532013000"]
+
+
+# --- T-04: remote channels cannot clear the quota guard --------------------------------------------------------
+
+def test_quota_reset_is_refused_outside_the_terminal():
+    from personal_agent.router import Router, RouterConfig
+
+    class Guard:
+        resets = 0
+
+        def reset(self):
+            Guard.resets += 1
+
+        def describe(self):
+            return "quota ok"
+
+    for channel, expected in (("ntfy", 0), ("device", 0), ("telegram", 0), ("console", 1)):
+        Guard.resets = 0
+        router = Router(None, None, Guard(), RouterConfig(), statuses=lambda: [], channel=channel)
+        text = router._fixed("quota_reset")
+        assert Guard.resets == expected, channel
+        assert ("only in the terminal" in text) == (expected == 0)

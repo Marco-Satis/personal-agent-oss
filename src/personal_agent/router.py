@@ -657,6 +657,8 @@ class Router:
                 return "no session status"
             return "\n".join(format_status_line(s) for s in statuses)
         if command == "quota_reset":
+            if self.channel != "console":  # ntfy, device chat, Telegram: a remote sender must not clear the guard (T-04)
+                return "quota reset works only in the terminal (personal-agent chat)."
             self.guard.reset()
             return "quota data cleared; the next turn refreshes it. " + self.guard.describe()
         return self.guard.describe()
