@@ -668,7 +668,12 @@ def serve(config: Config) -> None:
     if config.web_enabled:
         from .web.listener import start_web_listener
 
-        web_server, _ = start_web_listener(agent)
+        try:
+            web_server, _ = start_web_listener(agent)
+        except Exception as exc:  # noqa: BLE001 - a broken web state (e.g. vapid.json) must not stop the agent (T-32)
+            log.error("web app not started: %s; the agent runs without it", type(exc).__name__)
+            agent.escalate(Event(key="web-start-failed", severity="warning",
+                                 summary="The web app did not start; the agent runs without it.", source="serve"))
 
     def on_sigterm(_signum: int, _frame: object) -> None:
         # serve_forever runs in this (main) thread: shutdown() must come from another one.
