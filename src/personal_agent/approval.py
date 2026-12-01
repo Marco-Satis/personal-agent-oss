@@ -69,7 +69,7 @@ from .approval_server import (
 from .audit import record_approval
 from .bridge import DELEGATE_TOOL, FOCUS_TOOL
 from .status import clean_text
-from .textsafe import strip_invisible
+from .textsafe import strip_invisible, strip_leading
 from .timeaware import record_event
 from .vault import TASK_ID_RE, Vault, valid_domain
 
@@ -299,7 +299,6 @@ def reads_helper_data(tool_name: str, tool_input: dict, workdir: Path) -> bool:
 
 def delegate_input_problem(tool_input: object) -> str | None:
     """Why a delegate_task input is refused without asking, or None."""
-    from .router import strip_leading  # router is not needed at import time
 
     if not isinstance(tool_input, dict) or not set(tool_input) <= {"text", "domain"}:
         return "invalid delegation request"

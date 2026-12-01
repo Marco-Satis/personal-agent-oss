@@ -56,3 +56,19 @@ def strip_invisible(text: str, keep: str = "") -> str:
         return ch if ch in keep or not is_unsafe(ch) else ""
 
     return _SUSPECT.sub(replace, text)
+
+
+# The Router's force prefix; strip_leading lives here so the approval broker needs no router (audit F09).
+FORCE_PREFIX = "!"
+
+
+def strip_leading(body: str) -> str:
+    """body without leading whitespace, control and invisible characters and "!" marks.
+
+    "!" is skipped too, so a doubled force prefix ("!!/config") is still seen as a
+    slash command.
+    """
+    index = 0
+    while index < len(body) and (body[index].isspace() or body[index] == FORCE_PREFIX or is_unsafe(body[index])):
+        index += 1
+    return body[index:]

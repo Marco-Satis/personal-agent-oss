@@ -42,7 +42,7 @@ from .mail import NOT_CONFIGURED, MailCommand, parse_mail_command
 from .quota import API_KEY_SOURCE, RESET_COMMAND, SUBSCRIPTION_KEY_SOURCE, QuotaGuard, is_overage
 from .statefiles import read_private_json, remove_private, write_private_json
 from .status import SessionStatus, clean_text, format_status_line, render_sessions, views_from_statuses
-from .textsafe import is_unsafe
+from .textsafe import FORCE_PREFIX, is_unsafe, strip_leading  # noqa: F401 - re-exported
 from .tasks import Command, parse_command
 from .vault import Vault, VaultError, render_context
 
@@ -55,7 +55,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-FORCE_PREFIX = "!"
 LOCAL_ONLY = "Only in the terminal: session lists stay on this machine."
 FIXED_COMMANDS = {
     "help": ("help", "/help", "?", "hilfe"),
@@ -247,16 +246,6 @@ def prefix_command(text: str) -> tuple[str, str] | None:
     return None
 
 
-def strip_leading(body: str) -> str:
-    """body without leading whitespace, control and invisible characters and "!" marks.
-
-    "!" is skipped too, so a doubled force prefix ("!!/config") is still seen as a
-    slash command.
-    """
-    index = 0
-    while index < len(body) and (body[index].isspace() or body[index] == FORCE_PREFIX or is_unsafe(body[index])):
-        index += 1
-    return body[index:]
 
 
 def slash_problem(body: str, allowed: frozenset[str]) -> str | None:

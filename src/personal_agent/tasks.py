@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from .bridge import MAX_PROMPT_CHARS
 from .plugins import prepare_state_dir
 from .status import clean_text
-from .textsafe import is_unsafe, strip_invisible
+from .textsafe import is_unsafe, strip_invisible, strip_leading
 from .vault import TASK_ID_RE, escape_markup, valid_domain
 
 if TYPE_CHECKING:
@@ -483,7 +483,6 @@ class TaskBoard:
     def add(self, text: str, domain: str | None, origin: str,
             id_taken: Callable[[str], bool] | None = None) -> Task:
         """Queue a task. Refused past max_open open tasks."""
-        from .router import strip_leading  # router imports this module
 
         if origin not in ORIGINS:
             raise TaskError("invalid task origin")
