@@ -47,6 +47,7 @@ from pathlib import Path, PurePosixPath
 BACKUP_DIR_NAME = "backups"
 DEFAULT_KEEP = 7
 MAX_KEEP = 90
+MAX_BAD = 3  # incomplete archives kept while no good run comes (review 02.12.2026)
 NAME_RE = re.compile(r"pa-backup-\d{8}-\d{6}\.tar\.gz")
 SKIP_DIRS = frozenset({"run", BACKUP_DIR_NAME})
 SKIP_SUFFIXES = (".lock", ".tmp", ".db-journal", ".db-wal", ".db-shm")
@@ -65,10 +66,11 @@ class BackupResult:
     removed: tuple[str, ...]
     unreadable: int = 0  # files or folders that could not be read and are NOT in the archive
     check: "VerifyResult | None" = None  # the check of the new archive; older ones are removed only if it passed
+    recorded: bool = True  # created.json was written (the watcher reads it)
 
     @property
     def ok(self) -> bool:
-        return self.check is not None and self.check.ok and not self.unreadable
+        return self.check is not None and self.check.ok and not self.unreadable and self.recorded
 
 
 @dataclass(frozen=True)
@@ -205,9 +207,14 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
         raise
     check = verify_backup(final)
     good = check.ok and not unreadable
-    removed = _rotate(target_dir, keep) if good else ()
-    record_created(target_dir, final.name, good, len(unreadable), check.problems, now=now)
-    return BackupResult(final, files, final.stat().st_size, removed, len(unreadable), check)
+    previous = read_created(target_dir) or {}
+    bad = {n for n in previous.get("bad", []) if isinstance(n, str)} if isinstance(previous.get("bad"), list) else set()
+    if not good:
+        bad.add(final.name)
+    removed = _rotate(target_dir, keep, bad, good)
+    bad = {n for n in bad if n not in removed and (target_dir / n).exists()}
+    recorded = record_created(target_dir, final.name, good, len(unreadable), check.problems, now=now, bad=bad)
+    return BackupResult(final, files, final.stat().st_size, removed, len(unreadable), check, recorded)
 
 
 def list_backups(target_dir: Path) -> list[Path]:
@@ -218,9 +225,20 @@ def list_backups(target_dir: Path) -> list[Path]:
         return []
 
 
-def _rotate(target_dir: Path, keep: int) -> tuple[str, ...]:
+def _rotate(target_dir: Path, keep: int, bad: set[str] | None = None, good_run: bool = True) -> tuple[str, ...]:
+    """keep counts complete archives only (review 02.12.2026 on T-22). A good run removes every incomplete
+    archive and the complete ones beyond keep; a bad run removes no complete archive and keeps at most
+    MAX_BAD incomplete ones, so a file that stays unreadable cannot fill the disk."""
+    bad = bad or set()
+    archives = list_backups(target_dir)
+    complete = [a for a in archives if a.name not in bad]
+    incomplete = [a for a in archives if a.name in bad]
+    if good_run:
+        doomed = complete[:-keep] + incomplete
+    else:
+        doomed = incomplete[:-MAX_BAD] if len(incomplete) > MAX_BAD else []
     removed = []
-    for old in list_backups(target_dir)[:-keep]:
+    for old in doomed:
         try:
             old.unlink()
             removed.append(old.name)
@@ -411,12 +429,13 @@ def record_probe(target_dir: Path, result: ProbeResult | None, *, now: float | N
 
 
 def record_created(target_dir: Path, archive: str, ok: bool, unreadable: int, problems: tuple[str, ...], *,
-                   now: float | None = None) -> bool:
-    """Keep the outcome of the last backup run for the watcher (0600, atomic). False if not written."""
+                   now: float | None = None, bad: set[str] | None = None) -> bool:
+    """Keep the outcome of the last backup run for the watcher (0600, atomic), with the names of the
+    incomplete archives still on disk (the rotation counts them apart). False if not written."""
     from .statefiles import write_private_json
 
     data = {"version": 1, "time": round(time.time() if now is None else now), "archive": archive, "ok": bool(ok),
-            "unreadable": int(unreadable), "problems": list(problems)[:10]}
+            "unreadable": int(unreadable), "problems": list(problems)[:10], "bad": sorted(bad or ())[:MAX_BAD + 1]}
     return write_private_json(Path(target_dir), CREATED_FILE, data)
 
 

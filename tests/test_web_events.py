@@ -79,10 +79,10 @@ def test_reconnect_with_last_event_id_replays_what_was_missed(app):
     hub = server.RequestHandlerClass.web.events
     first = hub.publish("approval.new", {"id": "a"})
     hub.publish("approval.new", {"id": "b"})
-    conn, response = _stream(base, session, last_id=first)
+    conn, response = _stream(base, session, last_id=f"{hub.boot}-{first}")
     try:
         lines = _read_until(response, "data:")
-        assert f"id: {first + 1}\n" in lines and '"b"' in lines[-1]
+        assert f"id: {hub.boot}-{first + 1}\n" in lines and '"b"' in lines[-1]
     finally:
         conn.close()
 

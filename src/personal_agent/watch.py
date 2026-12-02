@@ -44,7 +44,7 @@ BACKUP_MAX_H = 30.0
 REMIND_S = 6 * 3600
 PROBE_MAX_DAYS = 8  # the restore probe runs weekly
 HTTP_TIMEOUT_S = 5.0
-HEALTH_RETRY_S = 10.0  # a port that does not answer is asked once more (restart ~4 s; unit limit 60 s)
+HEALTH_RETRY_S = 10.0  # silent ports are asked once more after one shared wait (restart ~4 s; unit limit 60 s)
 ORDER = ("health", "web", "alive", "backup", "probe")
 
 TEXTS = {
@@ -58,6 +58,7 @@ TEXTS = {
         "alive_never": "no sign of life yet",
         "backup": "newest backup is {hours} h old",
         "backup_bad": "last backup is incomplete or failed its check",
+        "backup_unknown": "newest backup has no recorded check",
         "probe": "last restore test failed",
         "probe_old": "last restore test is {days} days old",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
@@ -73,6 +74,7 @@ TEXTS = {
         "alive_never": "noch kein Lebenszeichen",
         "backup": "neueste Sicherung ist {hours} h alt",
         "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
+        "backup_unknown": "neueste Sicherung hat kein Prüfergebnis",
         "probe": "letzte Wiederherstellungsprobe fehlgeschlagen",
         "probe_old": "letzte Wiederherstellungsprobe ist {days} Tage alt",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
@@ -124,16 +126,6 @@ class Finding:
     text: str
 
 
-def _answers(url: str, fetch: Callable[[str], bool], sleep: Callable[[float], None]) -> bool:
-    """One retry after HEALTH_RETRY_S, so a restart that falls on a round is no alarm (02.12.2026)."""
-    if fetch(url):
-        return True
-    if HEALTH_RETRY_S <= 0:
-        return False
-    sleep(HEALTH_RETRY_S)
-    return fetch(url)
-
-
 def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = http_ok,
              alive_max_s: int = ALIVE_MAX_S, backup_max_h: float = BACKUP_MAX_H,
              sleep: Callable[[float], None] = time.sleep) -> list[Finding]:
@@ -143,10 +135,16 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
     t = TEXTS.get(config.language, TEXTS["en"])
     found: list[Finding] = []
     host = _loopback(config.bind_host)
-    if not _answers(f"http://{host}:{config.port}/healthz", fetch, sleep):
-        found.append(Finding("health", t["health"]))
-    if config.web_enabled and not _answers(f"http://127.0.0.1:{config.web_port}/healthz", fetch, sleep):
-        found.append(Finding("web", t["web"]))
+    ports = [("health", f"http://{host}:{config.port}/healthz")]
+    if config.web_enabled:
+        ports.append(("web", f"http://127.0.0.1:{config.web_port}/healthz"))
+    silent = [(key, url) for key, url in ports if not fetch(url)]
+    if silent and HEALTH_RETRY_S > 0:
+        # one shared wait, then only the silent ports again: a restart that falls on a round is no alarm,
+        # and two hanging ports stay within 2 x 5 s + 10 s + 2 x 5 s under the unit's 60 s (review 02.12.)
+        sleep(HEALTH_RETRY_S)
+        silent = [(key, url) for key, url in silent if not fetch(url)]
+    found.extend(Finding(key, t[key]) for key, _ in silent)
     alive = read_alive(config.state_dir)
     if alive is None:
         found.append(Finding("alive", t["alive_never"]))
@@ -157,6 +155,8 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
     created = read_created(target)
     if created is not None and created.get("ok") is False:  # a bad archive is no fresh backup (T-22)
         found.append(Finding("backup", t["backup_bad"]))
+    elif created is not None and archives and created.get("archive") != archives[-1].name:
+        found.append(Finding("backup", t["backup_unknown"]))  # created.json was not written for it (review 02.12.)
     elif archives:  # only once a backup job exists; a fresh install without one is not "in trouble"
         try:
             age_h = (now - archive_time(archives[-1])) / 3600
@@ -175,13 +175,15 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
 
 def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier | None" = None,
               fetch: Callable[[str], bool] = http_ok, alive_max_s: int = ALIVE_MAX_S,
-              backup_max_h: float = BACKUP_MAX_H) -> tuple[int, str | None]:
+              backup_max_h: float = BACKUP_MAX_H,
+              sleep: Callable[[float], None] = time.sleep) -> tuple[int, str | None]:
     """One round: (exit code, the line that was sent or None). Exit 2: a due notice did not go out."""
     from .notify import Notifier, watch_notice
 
     now = time.time() if now is None else now
     t = TEXTS.get(config.language, TEXTS["en"])
-    current = findings(config, now=now, fetch=fetch, alive_max_s=alive_max_s, backup_max_h=backup_max_h)
+    current = findings(config, now=now, fetch=fetch, alive_max_s=alive_max_s, backup_max_h=backup_max_h,
+                       sleep=sleep)
     keys = [f.key for f in current]
     state_dir = Path(config.state_dir)
     saved = read_private_json(state_dir, WATCH_FILE, 16 * 1024, VERSION) or {}

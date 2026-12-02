@@ -52,7 +52,7 @@ from .approval import CONFIRM_WORD
 from .notify import Notifier, alert_notice, alert_outcome, resolve_route
 from .remote import ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, render_message, render_page
 from .status import read_statuses
-from .telephony import CallProvider, FakeProvider, TwilioProvider, render_twiml, valid_twilio_signature
+from .telephony import CallProvider, CallRefused, FakeProvider, TwilioProvider, render_twiml, valid_twilio_signature
 
 if TYPE_CHECKING:
     from .brief import BriefScheduler
@@ -169,9 +169,13 @@ class Agent:
         assert self.config.call_to
         try:
             self.provider.place_call(self.config.call_to, call.call_id)
-        except Exception as exc:  # provider errors must not crash the server
-            log.error("placing the call failed: %s", type(exc).__name__)
+        except CallRefused as exc:  # certainly no call: it leaves the daily limit (T-24)
+            log.error("the provider refused the call: %s", exc)
             self.policy.call_failed(event.key)
+            return {"called": False, "reason": "provider error"}
+        except Exception as exc:  # provider errors must not crash the server
+            # unclear whether the call went out (e.g. a timeout after sending): it keeps counting
+            log.error("placing the call failed: %s", type(exc).__name__)
             return {"called": False, "reason": "provider error"}
         return {"called": True, "reason": decision.reason}
 

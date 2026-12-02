@@ -7,6 +7,7 @@ import threading
 
 import pytest
 from test_server import running  # noqa: F401 - fixture
+from test_web_approvals import app  # noqa: F401 - fixture
 from test_web_auth import fast_scrypt, web  # noqa: F401 - fixtures
 
 from personal_agent.backup import create_backup, record_probe
@@ -143,6 +144,9 @@ def test_a_compact_iban_survives_link_reduction_and_is_found():
     assert find_ibans(text) == ["DE89370400440532013000"]
     assert find_ibans("IBAN DE89-3704-0044-0532-0130-00") == ["DE89370400440532013000"]
     assert find_ibans("IBAN DE89 3704 0044 0532 0130 00") == ["DE89370400440532013000"]
+    # review 02.12.: only a valid check sum stays; an IBAN-shaped voucher or recovery code is still masked
+    assert reduce_links("Gutschein AB12CDEF3456GHIJ7KLMN, falsch DE89370400440532013001") == \
+        "Gutschein [code], falsch [code]"
 
 
 # --- T-04: remote channels cannot clear the quota guard --------------------------------------------------------
@@ -180,15 +184,43 @@ def _keyed_notifier(tmp_path, run_thread):
 
 
 def test_a_failed_notice_frees_its_key_for_the_next_try(tmp_path):
-    from personal_agent.notify import watch_notice
+    from personal_agent.notify import KEY_RETRY_S, watch_notice
 
     notifier, hook, clock = _keyed_notifier(tmp_path, run_thread=False)
     assert not notifier.send_now("alert", watch_notice("server down"), key="watch")
     clock.now += 60
+    assert notifier.send_now("alert", watch_notice("server down"), key="watch")  # held back, no minute-by-minute retry
+    assert len(hook.posts) == 1
+    clock.now += KEY_RETRY_S
     assert notifier.send_now("alert", watch_notice("server down"), key="watch")  # the retry goes out
     clock.now += 60
     assert notifier.send_now("alert", watch_notice("server down"), key="watch")  # delivered: the key holds again
     assert len(hook.posts) == 2
+
+
+def test_a_notice_one_channel_took_is_not_repeated_every_minute(tmp_path):
+    """Review 02.12.2026 on T-18: the session watch sends its alert every minute."""
+    from test_notify import HOOK, Clock, Hook, cfg, routes
+
+    from personal_agent.notify import DiscordTarget, Notifier, alert_notice
+    from personal_agent.escalation import Event as AlertEvent
+
+    good, broken = Hook(), Hook(fail=lambda text, n: True)
+
+    class Second(DiscordTarget):
+        name = "ntfy"
+
+    config = cfg(tmp_path, discord_webhook=HOOK, notify_routes=routes(alert="discord,ntfy"))
+    clock = Clock()
+    notifier = Notifier(config, {"discord": DiscordTarget(good), "ntfy": Second(broken)}, clock=clock, run_thread=False)
+    event = AlertEvent("waiting:s1", "critical", "shop waits")
+    for _ in range(5):
+        notifier.send("alert", alert_notice(event, "no call"), key=event.key)
+        clock.now += 60
+    assert len(good.posts) == 1 and len(broken.posts) == 1  # held for the hour, no flood
+    for i in range(9):  # the rate limit still has room for other alerts
+        notifier.send("alert", alert_notice(AlertEvent(f"k{i}", "warning", "x"), "no call"), key=f"k{i}")
+    assert len(good.posts) == 10
 
 
 def test_a_queued_notice_that_fails_frees_its_key(tmp_path):
@@ -196,11 +228,15 @@ def test_a_queued_notice_that_fails_frees_its_key(tmp_path):
 
     from personal_agent.notify import watch_notice
 
-    notifier, hook, _ = _keyed_notifier(tmp_path, run_thread=True)
+    from personal_agent.notify import KEY_RETRY_S, KEY_WINDOW_S
+
+    notifier, hook, clock = _keyed_notifier(tmp_path, run_thread=True)
     notifier.send("alert", watch_notice("server down"), key="watch")
     deadline = time.monotonic() + 5
-    while (not hook.posts or ("alert", "watch") in notifier._keys) and time.monotonic() < deadline:
+    while notifier._keys.get(("alert", "watch")) != clock.now - KEY_WINDOW_S + KEY_RETRY_S \
+            and time.monotonic() < deadline:  # the failed delivery shortened the key's block
         time.sleep(0.01)
+    clock.now += KEY_RETRY_S
     notifier.send("alert", watch_notice("server down"), key="watch")
     notifier.close(5.0)
     assert len(hook.posts) == 2
@@ -354,15 +390,24 @@ def test_a_refused_call_leaves_the_daily_limit_and_retries_after_ten_minutes(tmp
 
     from personal_agent.escalation import RETRY_FAILED_S
 
+    from personal_agent.telephony import CallRefused
+
     class Refusing:
         def place_call(self, to, call_id):
-            raise ConnectionError("provider down")
+            raise CallRefused("HTTPError")
+
+    class Slow:
+        def place_call(self, to, call_id):
+            raise TimeoutError("no answer after sending")  # the call may be out: it must keep counting
 
     agent = Agent(server_config(tmp_path), provider=Refusing())
     assert agent.escalate(CRITICAL)["reason"] == "provider error"
     assert agent.policy._state["calls"][0]["failed"] is True
     saved = json.loads((tmp_path / "state" / "escalation.json").read_text())
     assert saved["calls"][0]["failed"] is True
+    slow = Agent(server_config(tmp_path / "slow"), provider=Slow())
+    assert slow.escalate(CRITICAL)["reason"] == "provider error"
+    assert "failed" not in slow.policy._state["calls"][0]  # review 02.12.: unclear calls stay on the limit
 
     policy = EscalationPolicy(tmp_path / "limits.json", 1, 0, None)
     assert policy.decide(CRITICAL, now=1000.0).call
@@ -386,6 +431,11 @@ def test_a_last_event_id_from_before_a_restart_means_reset():
     assert fresh.since(old.last_id) is None
     started = time.monotonic()
     assert fresh.wait(old.last_id, 2.0) is None and time.monotonic() - started < 1
+    assert fresh.wait(-5, 2.0) is None and fresh.since(-1) is None  # a negative id: reset, no busy loop
+    fresh.publish("approval.new", {"id": "x"})
+    assert fresh.parse_last_id(f"{old.boot}-1") == -1  # the same number from the old run: reset
+    assert fresh.parse_last_id(f"{fresh.boot}-1") == 1 and fresh.parse_last_id(None) == fresh.last_id
+    assert fresh.parse_last_id("garbage") == -1 and fresh.parse_last_id(f"{fresh.boot}-") == -1
 
 
 # --- T-27: phone commands match whole words only ----------------------------------------------------------------
@@ -612,3 +662,106 @@ def test_the_passkey_counter_only_grows(tmp_path):
     assert accounts.get("marco")["passkeys"][0]["count"] == 7
     accounts.update_passkey_count("marco", bytes([1, 2, 3]), 9)
     assert accounts.get("marco")["passkeys"][0]["count"] == 9
+
+
+
+def test_twilio_raises_call_refused_only_when_no_call_was_created(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    from personal_agent.config import TwilioConfig
+    from personal_agent.telephony import CallRefused, TwilioProvider
+
+    provider = TwilioProvider(TwilioConfig("ACx", "secret-auth", "+447700900000"), "https://agent.example")
+    for error in (urllib.error.HTTPError("u", 400, "Bad Request", {}, io.BytesIO(b"{}")),
+                  urllib.error.URLError(ConnectionRefusedError())):
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, error=error, **k: (_ for _ in ()).throw(error))
+        with pytest.raises(CallRefused):
+            provider.place_call("+447700900123", "c" * 16)
+
+    class Late:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Late())
+    with pytest.raises(TimeoutError):  # not CallRefused: Twilio may have created the call
+        provider.place_call("+447700900123", "c" * 16)
+
+
+
+# --- review 02.12. on T-02: an employee sees only the approvals they could decide -------------------------------
+
+def test_an_employee_sees_only_their_own_level_2_approvals(app, monkeypatch):
+    from test_web_auth import call, jar, set_up
+    from test_web_events import _read_until, _stream
+    from personal_agent.roles import may_see_approval
+    from personal_agent.web import auth
+    from personal_agent.web import events as live
+
+    server, base, config, inbox, owner = app
+    monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
+    _, _, done, headers = set_up(base, config, user="anna")
+    auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["anna"].update(role="employee"))
+    anna = {"Cookie": jar(headers), "X-CSRF-Token": done["csrf"]}
+    conn, stream = _stream(base, anna)
+    try:
+        _read_until(stream, ": ping")
+        other = inbox.register("Write", 2, "x", 300)
+        other.initiator = "marco"
+        mine = inbox.register("Write", 2, "y", 300)
+        mine.initiator = "anna"
+        big = inbox.register("Bash", 3, "z", 300)
+        big.initiator = "anna"
+        server.RequestHandlerClass.web.events.publish("approval.new", {"id": mine.id, "number": 9, "level": 2})
+        seen = "".join(_read_until(stream, mine.id))
+    finally:
+        conn.close()
+    assert other.id not in seen and big.id not in seen
+    code, _, body = call(base + "/api/approvals", headers=anna)
+    assert code == 200 and [a["id"] for a in body["approvals"]] == [mine.id]
+    assert call(base + "/api/today", headers=anna)[2]["approvals_pending"] == 1
+    assert len(call(base + "/api/approvals", headers=owner)[2]["approvals"]) == 3  # the owner sees all
+    assert may_see_approval("office", "x", 2, "marco") and not may_see_approval("office", "x", 3, "marco")
+    assert not may_see_approval("employee", "anna", 2, None)  # unknown initiator: not shown
+
+
+
+# --- review 02.12. on T-22: rotation counts complete archives, incomplete ones are bounded ----------------------
+
+@root
+def test_rotation_counts_complete_archives_and_bounds_incomplete_ones(tmp_path, monkeypatch):
+    from personal_agent import backup as backup_mod
+    from personal_agent.backup import MAX_BAD, list_backups, read_created
+
+    config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "sessions", port=8787)
+    state = config.state_dir
+    state.mkdir()
+    (state / "notes.json").write_text("{}")
+    target, now = state / "backups", 2_000_000_000.0
+    first = [create_backup(state, tmp_path / "v", keep=2, now=now + i) for i in range(2)]
+    assert all(r.ok for r in first)
+    (state / "locked.json").write_text("{}")
+    (state / "locked.json").chmod(0)
+    try:
+        for i in range(6):  # a file that stays unreadable must not fill the disk
+            assert not create_backup(state, tmp_path / "v", keep=2, now=now + 10 + i).ok
+    finally:
+        (state / "locked.json").chmod(0o600)
+    assert len(list_backups(target)) == 2 + MAX_BAD and len(read_created(target)["bad"]) == MAX_BAD
+    good = create_backup(state, tmp_path / "v", keep=2, now=now + 100)
+    assert good.ok and len(list_backups(target)) == 2 and read_created(target)["bad"] == []
+    assert [a.name for a in list_backups(target)] == [first[1].path.name, good.path.name]  # the older good one stays
+
+    monkeypatch.setattr(backup_mod, "record_created", lambda *a, **k: False)
+    unrecorded = create_backup(state, tmp_path / "v", keep=2, now=now + 200)
+    assert not unrecorded.ok and not unrecorded.recorded
+    beat(state, now=now + 200)
+    assert [f.text for f in findings(config, now=now + 200, fetch=lambda url: True)] == [
+        "newest backup has no recorded check"]

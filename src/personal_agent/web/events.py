@@ -6,11 +6,15 @@ RING events, so a browser that reconnects with `Last-Event-ID` gets what it miss
 than the buffer, it gets `reset` and reloads. At most MAX_STREAMS streams at once, a comment every
 HEARTBEAT_S seconds keeps proxies and the 15 s socket timeout happy, and a stream ends after
 MAX_STREAM_S so a browser reconnects instead of holding a thread forever.
+
+Event ids are "<boot>-<n>": `boot` is random per start of serve, so a browser that reconnects after a
+restart with an id of the old run gets `reset` instead of a silently wrong replay (review 02.12.2026).
 """
 
 from __future__ import annotations
 
 import collections
+import secrets
 import threading
 
 RING = 200
@@ -24,10 +28,18 @@ class EventHub:
     def __init__(self, ring: int = RING, max_streams: int = MAX_STREAMS) -> None:
         self._events: collections.deque[tuple[int, str, dict]] = collections.deque(maxlen=ring)
         self._next = 1
+        self.boot = secrets.token_hex(4)  # this run's id prefix
         self._changed = threading.Condition()
         self._streams = threading.BoundedSemaphore(max_streams)
         self._per_person: dict[str, int] = {}
         self._people = threading.Lock()
+
+    def parse_last_id(self, header: str | None) -> int:
+        """The number of a Last-Event-ID of this run; no header: now; anything else: -1 (reset)."""
+        if not header:
+            return self.last_id
+        boot, _, number = header.partition("-")
+        return int(number) if boot == self.boot and number.isdigit() and len(number) < 12 else -1
 
     def publish(self, kind: str, data: dict) -> int:
         with self._changed:
@@ -48,8 +60,8 @@ class EventHub:
             return self._since(last_id)
 
     def _since(self, last_id: int) -> list[tuple[int, str, dict]] | None:
-        if last_id > self._next - 1:
-            return None  # an id from before a restart: the app reloads instead of waiting forever (T-26)
+        if last_id < 0 or last_id > self._next - 1:
+            return None  # an id from another run or a negative one: the app reloads (T-26, review 02.12.)
         if last_id == self._next - 1:
             return []
         if self._events and last_id < self._events[0][0] - 1:

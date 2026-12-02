@@ -177,3 +177,16 @@ def test_a_port_that_answers_on_the_second_try_is_no_alarm(tmp_path, monkeypatch
     assert findings(config, now=NOW, fetch=lambda url: next(answers), sleep=waits.append) == []
     assert waits == [10.0]
     assert [f.key for f in findings(config, now=NOW, fetch=lambda url: False, sleep=waits.append)] == ["health"]
+
+
+def test_two_silent_ports_share_one_wait(tmp_path, monkeypatch):
+    """Review 02.12.2026: both ports first, one wait, then only the silent ones again (unit limit 60 s)."""
+    monkeypatch.setattr(watch, "HEALTH_RETRY_S", 10.0)
+    config = make_config(tmp_path, web_enabled=True, web_port=8788, web_origin="https://agent.example")
+    beat(config.state_dir, now=NOW)
+    asked, waits = [], []
+    found = findings(config, now=NOW, fetch=lambda url: asked.append(url) or False, sleep=waits.append)
+    assert waits == [10.0] and len(asked) == 4 and [f.key for f in found] == ["health", "web"]
+    asked.clear()
+    found = findings(config, now=NOW, fetch=lambda url: asked.append(url) or "8788" not in url, sleep=waits.append)
+    assert [f.key for f in found] == ["web"] and len(asked) == 3  # the answering port is not asked again

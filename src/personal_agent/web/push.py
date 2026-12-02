@@ -266,7 +266,7 @@ class PushSender:
     """One background thread posts notices, so a slow push service never delays an approval."""
 
     def __init__(self, subscriptions: Subscriptions, keys: VapidKeys, subject: str, language: str = "en",
-                 may_receive=lambda person: True, opener=None) -> None:  # noqa: ANN001
+                 may_receive=lambda person, ref="": True, opener=None) -> None:  # noqa: ANN001
         import queue
 
         self.subscriptions, self.keys, self.subject = subscriptions, keys, subject
@@ -303,7 +303,7 @@ class PushSender:
         """Send one notice to every allowed subscription; drops the ones the service reports gone."""
         sent = 0
         for person, sub in self.subscriptions.all():
-            if not self.may_receive(person):
+            if not self.may_receive(person, ref):
                 continue
             try:
                 result = send(sub, self.title, ref, self.keys, self.subject, opener=self.opener)

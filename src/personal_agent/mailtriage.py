@@ -99,7 +99,8 @@ _IBAN_LENGTHS = {"DE": 22, "AT": 20, "CH": 21, "NL": 18, "BE": 16, "FR": 27, "IT
                  "LV": 21, "EE": 20, "MT": 31, "CY": 28, "IS": 26}
 
 
-def _iban_ok(iban: str) -> bool:
+def iban_ok(iban: str) -> bool:
+    """Length per country (where known) and the mod-97 check sum."""
     if _IBAN_LENGTHS.get(iban[:2], 0) not in (0, len(iban)) or not 15 <= len(iban) <= 34:
         return False
     rearranged = iban[4:] + iban[:4]
@@ -116,7 +117,7 @@ def find_ibans(text: str) -> list[str]:
         expected = _IBAN_LENGTHS.get(iban[:2])
         if expected and len(iban) > expected:
             iban = iban[:expected]
-        if _iban_ok(iban) and iban not in found:
+        if iban_ok(iban) and iban not in found:
             found.append(iban)
         if len(found) >= 10:
             break

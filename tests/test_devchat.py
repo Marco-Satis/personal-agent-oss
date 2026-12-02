@@ -123,7 +123,8 @@ def test_pins_are_never_handled(chat):
         assert chat.submit("iphone", dictated) == (200, {"reply": chat.t["pin"]}), dictated  # Android F1
     run(chat)
     assert "r" not in chat.runtime  # nothing reached the assistant
-    for text in ("Termin am 12.03. um 14 Uhr", "Code Review morgen", "Rechnung 2024 über 499 Euro"):
+    for text in ("Termin am 12.03. um 14 Uhr", "Code Review für PR 1234", "Passwort-Manager 2026?",
+                 "Rechnung 2024 über 499 Euro"):
         assert chat.submit("ipad", text)[0] == 202, text  # ordinary numbers still go through
 
 

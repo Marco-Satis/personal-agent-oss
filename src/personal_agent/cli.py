@@ -699,6 +699,9 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
         if result.unreadable:
             print(f"warning: {result.unreadable} files or folders could not be read and are NOT in the archive "
                   "(check their owner and permissions)", file=sys.stderr)
+        if not result.recorded:
+            print("warning: backups/created.json could not be written; the watcher does not know this run",
+                  file=sys.stderr)
         if not result.ok:
             print("older archives were kept: this one is not complete", file=sys.stderr)
             return 1

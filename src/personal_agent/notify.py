@@ -61,6 +61,7 @@ QUEUE_SIZE = 50
 RATE_WINDOW_S = 10 * 60       # alert and info: at most RATE_LIMIT per window ...
 RATE_LIMIT = 10
 KEY_WINDOW_S = 60 * 60        # ... and the same key at most once per hour
+KEY_RETRY_S = 10 * 60         # a key whose notice reached no channel may try again after this (T-18)
 REASON_LOG_EVERY_S = 10 * 60
 OVERFLOW_NOTE = "\n… (cut)"
 
@@ -572,35 +573,39 @@ class Notifier:
         return True
 
     def _release(self, kind: str, key: str | None) -> None:
-        """A notice that did not go out must not block its key for an hour (Tiefen-Audit T-18).
-        The rate-limit slot stays used: a flapping channel cannot turn retries into a flood."""
+        """A notice that reached no channel must not block its key for an hour (Tiefen-Audit T-18), but
+        neither may the session watch, which repeats its alert every minute, retry every minute (review
+        02.12.2026): the key is blocked for KEY_RETRY_S instead. The rate-limit slot stays used."""
         if key is None:
             return
         with self._lock:
-            self._keys.pop((kind, key), None)
+            if (kind, key) in self._keys:
+                self._keys[(kind, key)] = self.clock() - KEY_WINDOW_S + KEY_RETRY_S
 
     def _deliver_keyed(self, kind: str, build: Callable[[Target], str], targets: list[Target],
                        key: str | None) -> bool:
-        """Deliver and free the key on failure; a retry may repeat the notice on a channel that took it."""
+        """Deliver; the key stays for an hour once at least one channel took the notice, else for
+        KEY_RETRY_S. True only when every channel took it."""
         try:
-            ok = self._deliver(kind, build, targets)
+            delivered, total = self._deliver_count(kind, build, targets)
         except BaseException:
             self._release(kind, key)
             raise
-        if not ok:
+        if total and not delivered:
             self._release(kind, key)
-        return ok
+        return delivered == total
 
     # --- delivery ---
 
-    def _deliver(self, kind: str, build: Callable[[Target], str], targets: list[Target]) -> bool:
-        ok = True
+    def _deliver_count(self, kind: str, build: Callable[[Target], str],
+                       targets: list[Target]) -> tuple[int, int]:
+        """(channels that took every chunk, channels tried)."""
+        delivered = 0
         for target in targets:
             try:
                 text = build(target)
             except Exception as exc:  # noqa: BLE001 - a broken notice never stops the caller
                 log.warning("notify %s via %s: render failed (%s)", kind, target.name, type(exc).__name__)
-                ok = False
                 continue
             chunks = split_message(text, target.limit, target.max_chunks, target.measure, OVERFLOW_NOTE)
             sent = 0
@@ -612,10 +617,10 @@ class Notifier:
                 sent += 1
             if sent == len(chunks):
                 log.info("notify %s via %s: sent", kind, target.name)
+                delivered += 1
             else:
                 log.warning("notify %s via %s: failed", kind, target.name)
-                ok = False
-        return ok
+        return delivered, len(targets)
 
     def send_now(self, kind: str, build: Callable[[Target], str], *, key: str | None = None,
                  exclude: tuple[str, ...] = ()) -> bool:

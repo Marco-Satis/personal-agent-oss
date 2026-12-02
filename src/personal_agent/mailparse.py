@@ -232,8 +232,11 @@ def reduce_links(text: str) -> str:
     text = _URL_SCHEME.sub(lambda m: keep(_host_marker(m.group())), text)
     text = _URL_WWW.sub(lambda m: keep(_host_marker(m.group())), text)
     text = _URL_BARE.sub(lambda m: keep(_host_marker(m.group())), text)
-    # IBAN-shaped runs stay: the payment guard must see them (audit T-01); they are no secret token.
-    text = _TOKEN.sub(lambda m: m.group() if _IBAN_SHAPE.fullmatch(m.group())
+    # Valid IBANs stay: the payment guard must see them (audit T-01). Only with a valid check sum, so a
+    # voucher or recovery code that merely looks like one is still masked (review 02.12.2026).
+    from .mailtriage import iban_ok  # late: mailtriage is the IBAN authority, no import cycle
+
+    text = _TOKEN.sub(lambda m: m.group() if _IBAN_SHAPE.fullmatch(m.group()) and iban_ok(m.group())
                       else ("[code]" if any(ch.isdigit() for ch in m.group()) else m.group()), text)
     return _PLACEHOLDER.sub(lambda m: saved[int(m.group(1))], text)
 

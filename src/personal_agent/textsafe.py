@@ -77,17 +77,25 @@ def strip_leading(body: str) -> str:
 # --- PIN-shaped input on remote channels --------------------------------------------------------------------
 
 _PIN_DIGITS = re.compile(r"[0-9]{6,32}")
+_DATE = re.compile(r"\d{1,2}\.\d{1,2}\.(?:\d{2}|\d{4})")
+_YEAR = re.compile(r"(?:19|20)\d{2}")
 # Dictation splits numbers ("123 456", "1 2 3 4 5 6", "123-456"): groups joined by one separator count as one
-# number (Android report F1, 01.12.2026). The rules never depend on the stored PIN, so a refusal tells nothing
-# about it: no oracle for whoever can send messages.
-_DIGIT_RUN = re.compile(r"\d+(?:[ .\-/]\d+)*")
-_PIN_WORDS = re.compile(r"\b(?:pin|code|passcode|tan|geheimzahl|kennwort|passwort|password)\b", re.IGNORECASE)
+# number (Android report F1, 01.12.2026). A word like PIN counts only right before the number ("PIN ist 1234",
+# "Code: 48 29 13"), not "Code Review für PR 1234" (review 02.12.2026). The rules never depend on the stored
+# PIN (at least 6 digits, config.validate_pin), so a refusal tells nothing about it.
+_PIN_AFTER_WORD = re.compile(
+    r"\b(?:pin|code|passcode|tan|geheimzahl|kennwort|passwort|password)\b\s*(?:ist|lautet|is|:|=)?\s*"
+    r"(\d+(?:[ .\-/]\d+)*)", re.IGNORECASE)
 
 
 def looks_like_pin(text: str) -> bool:
-    """A number of 6+ digits alone (also dictated in groups), or 4+ digits next to a word like PIN or code."""
-    if _PIN_DIGITS.fullmatch(re.sub(r"[ .\-/]", "", text)):
+    """A number of 6+ digits alone (also dictated in groups; a date is none), or 4+ digits right after a
+    word like PIN or code (a year is none)."""
+    stripped = text.strip()
+    if not _DATE.fullmatch(stripped) and _PIN_DIGITS.fullmatch(re.sub(r"[ .\-/]", "", stripped)):
         return True
-    if _PIN_WORDS.search(text):
-        return any(len(re.sub(r"\D", "", run)) >= 4 for run in _DIGIT_RUN.findall(text))
+    for match in _PIN_AFTER_WORD.finditer(text):
+        digits = re.sub(r"\D", "", match.group(1))
+        if len(digits) >= 4 and not _YEAR.fullmatch(digits):
+            return True
     return False

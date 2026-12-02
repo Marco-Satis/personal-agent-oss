@@ -65,6 +65,14 @@ def needs_passkey(action: str) -> bool:
     return action in PASSKEY_ACTIONS
 
 
+def may_see_approval(role: Role | str, person: str, level: int, initiator: str | None) -> bool:
+    """Whether a person may see one pending approval (its id opens /approve/<id>): only what they could
+    decide. An employee sees only their own level-2 requests, an office account no level 3 (review 02.12.2026)."""
+    if allowed(role, "approve.level3"):
+        return True
+    return level < 3 and allowed(role, "approve.level2", own=bool(initiator) and initiator == person)
+
+
 def may_approve_level3(approver: str, initiator: str | None, approver_role: Role | str, owners: int) -> bool:
     """Four-eyes rule: an owner approves level 3; with more than one owner never their own action."""
     if not allowed(approver_role, "approve.level3"):
@@ -74,4 +82,5 @@ def may_approve_level3(approver: str, initiator: str | None, approver_role: Role
     return True
 
 
-__all__ = ["OWN_ONLY", "PASSKEY_ACTIONS", "PERMISSIONS", "Role", "allowed", "may_approve_level3", "needs_passkey"]
+__all__ = ["OWN_ONLY", "PASSKEY_ACTIONS", "PERMISSIONS", "Role", "allowed", "may_approve_level3", "may_see_approval",
+           "needs_passkey"]

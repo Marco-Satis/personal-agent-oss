@@ -35,12 +35,12 @@ from pathlib import Path
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
     DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_MAX_FAILS, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
-    USER_RE, Accounts, AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user, new_totp_secret,
-    otpauth_uri, prepare, server_key, verify_password,
+    USER_RE, Accounts, AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user,
+    new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
 from .. import settings as layers
-from ..roles import allowed
+from ..roles import allowed, may_see_approval
 from . import events as live
 from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
 from .routes import resolve
@@ -429,7 +429,7 @@ class WebHandler(Handler):
 
     def _web_today(self, params: dict, query: str, body: bytes) -> None:
         inbox = self.agent.approvals
-        pending = len(inbox.pending()) if inbox is not None and self._may_approve() else 0
+        pending = len(self._visible(inbox.pending())) if inbox is not None and self._may_approve() else 0
         self._json(200, {"user": self.user, "role": self._role(), "approvals_pending": pending,
                          "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
 
@@ -437,12 +437,26 @@ class WebHandler(Handler):
         role = self._role()
         return allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
 
+    def _visible(self, entries: list) -> list:
+        """Only the approvals this person could decide (an employee: their own level 2)."""
+        role, person = self._role(), self.user or ""
+        return [e for e in entries if may_see_approval(role, person, e.level, e.initiator)]
+
+    def _may_see_event(self, data: dict) -> bool:
+        """An approval event goes out only if its entry is visible to this person. An owner sees every id;
+        anybody else needs the entry, and one already decided or gone is skipped (fail closed)."""
+        if allowed(self._role(), "approve.level3"):
+            return True
+        inbox = self.agent.approvals
+        entry = inbox.get(str(data.get("id", ""))) if inbox is not None else None
+        return entry is not None and bool(self._visible([entry]))
+
     def _web_approvals(self, params: dict, query: str, body: bytes) -> None:
         if not self._may_approve():
             self._json(403, {"error": "forbidden"})
             return
         inbox, now = self.agent.approvals, time.time()
-        entries = inbox.pending() if inbox is not None else []
+        entries = self._visible(inbox.pending()) if inbox is not None else []
         # the summary is model or tool text: the app shows it as plain text only (Masterplan 5.1)
         self._json(200, {"approvals": [{"id": e.id, "number": e.sequence, "tool": e.tool_name, "level": e.level,
                                         "summary": e.summary[:2000], "origin": e.origin, "context": e.context,
@@ -508,10 +522,7 @@ class WebHandler(Handler):
             self._reply(503, {"error": "too many live connections"}, extra={"Retry-After": "30"})
             return
         try:
-            try:
-                last = int(self.headers.get("Last-Event-ID") or hub.last_id)
-            except ValueError:
-                last = hub.last_id
+            last = hub.parse_last_id(self.headers.get("Last-Event-ID"))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -529,9 +540,10 @@ class WebHandler(Handler):
                 elif batch:
                     for event_id, kind, data in batch:
                         last = event_id
-                        if kind.startswith("approval.") and not sees_approvals:
+                        if kind.startswith("approval.") and not (sees_approvals and self._may_see_event(data)):
                             continue
-                        self.wfile.write(f"id: {event_id}\nevent: {kind}\ndata: {json.dumps(data)}\n\n".encode())
+                        line = f"id: {hub.boot}-{event_id}\nevent: {kind}\ndata: {json.dumps(data)}\n\n"
+                        self.wfile.write(line.encode())
                 else:
                     self.wfile.write(b": ping\n\n")
                 self.wfile.flush()
@@ -792,9 +804,12 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThreadingHTTPServer:
     state = WebState(agent.config.state_dir)
 
-    def may_receive(person: str) -> bool:  # approval notices only to people who may decide them
+    def may_receive(person: str, ref: str = "") -> bool:  # approval notices only to people who may decide them
         role = str((state.accounts.get(person) or {}).get("role", ""))
-        return allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
+        if allowed(role, "approve.level3"):
+            return True
+        entry = agent.approvals.get(ref) if agent.approvals is not None and ref else None
+        return entry is not None and may_see_approval(role, person, entry.level, entry.initiator)
 
     state.push = PushSender(Subscriptions(agent.config.state_dir), VapidKeys.load_or_create(agent.config.state_dir),
                             agent.config.web_origin or "", agent.config.language, may_receive)

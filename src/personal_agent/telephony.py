@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import logging
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Protocol
@@ -29,6 +30,11 @@ def mask_number(number: str | None) -> str:
     if not number:
         return "<none>"
     return number[:3] + "*" * max(len(number) - 7, 0) + number[-4:]
+
+
+class CallRefused(Exception):
+    """The provider certainly placed no call: the request never reached it, or it answered with an error.
+    Anything else (a timeout while waiting for the answer, an unreadable answer) may have placed one."""
 
 
 class CallProvider(Protocol):
@@ -73,8 +79,14 @@ class TwilioProvider:
         credentials = f"{self.config.account_sid}:{self.config.auth_token}".encode()
         request.add_header("Authorization", "Basic " + base64.b64encode(credentials).decode())
         request.add_header("Content-Type", "application/x-www-form-urlencoded")
-        with urllib.request.urlopen(request, timeout=self.timeout_s) as response:  # noqa: S310 (fixed https URL)
-            data = json.loads(response.read().decode())
+        try:
+            response = urllib.request.urlopen(request, timeout=self.timeout_s)  # noqa: S310 (fixed https URL)
+        except urllib.error.URLError as exc:
+            # HTTPError: Twilio answered with an error, no call. URLError: raised only while connecting
+            # or sending, before any answer. Both mean no call (review 02.12.2026 on T-24).
+            raise CallRefused(type(exc).__name__) from None
+        with response:
+            data = json.loads(response.read().decode())  # a timeout or bad JSON here: the call may be out
         log.info("twilio: calling %s (call %s)", mask_number(to), call_id[:6])
         return str(data.get("sid", "unknown"))
 
