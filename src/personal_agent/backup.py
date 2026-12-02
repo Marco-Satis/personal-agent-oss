@@ -198,6 +198,9 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
                     files += path.is_file()
             raw.flush()
             os.fsync(raw.fileno())
+        # checked before it gets its final name, so the watcher never sees a newest archive without its
+        # record while the check runs (review 2, A5)
+        check = verify_backup(tmp)
         os.replace(tmp, final)
     except BaseException:
         try:
@@ -205,7 +208,6 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
         except OSError:
             pass
         raise
-    check = verify_backup(final)
     good = check.ok and not unreadable
     previous = read_created(target_dir) or {}
     bad = {n for n in previous.get("bad", []) if isinstance(n, str)} if isinstance(previous.get("bad"), list) else set()
@@ -215,6 +217,20 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
     bad = {n for n in bad if n not in removed and (target_dir / n).exists()}
     recorded = record_created(target_dir, final.name, good, len(unreadable), check.problems, now=now, bad=bad)
     return BackupResult(final, files, final.stat().st_size, removed, len(unreadable), check, recorded)
+
+
+def newest_complete(target_dir: Path) -> Path | None:
+    """The newest archive not recorded as incomplete in created.json (review 2, A6): what verify, extract
+    and probe take without an ARCHIVE."""
+    bad = incomplete_names(target_dir)
+    complete = [a for a in list_backups(target_dir) if a.name not in bad]
+    return complete[-1] if complete else None
+
+
+def incomplete_names(target_dir: Path) -> set[str]:
+    """Archives recorded as incomplete in created.json."""
+    bad = (read_created(target_dir) or {}).get("bad")
+    return {n for n in bad if isinstance(n, str)} if isinstance(bad, list) else set()
 
 
 def list_backups(target_dir: Path) -> list[Path]:
@@ -459,4 +475,4 @@ def read_probe(target_dir: Path) -> dict | None:
 
 __all__ = ["BackupError", "BackupResult", "ProbeResult", "VerifyResult", "archive_time", "backup_dir",
            "create_backup", "extract_backup", "list_backups", "probe_backup", "read_created", "read_probe",
-           "record_created", "record_probe", "verify_backup"]
+           "incomplete_names", "newest_complete", "record_created", "record_probe", "verify_backup"]

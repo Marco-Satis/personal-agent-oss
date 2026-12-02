@@ -679,6 +679,10 @@ def test_twilio_raises_call_refused_only_when_no_call_was_created(monkeypatch):
         monkeypatch.setattr(urllib.request, "urlopen", lambda *a, error=error, **k: (_ for _ in ()).throw(error))
         with pytest.raises(CallRefused):
             provider.place_call("+447700900123", "c" * 16)
+    gateway = urllib.error.HTTPError("u", 503, "Unavailable", {}, io.BytesIO(b"{}"))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(gateway))
+    with pytest.raises(urllib.error.HTTPError):  # 5xx: the call may exist, it keeps counting (review 2, A9)
+        provider.place_call("+447700900123", "c" * 16)
 
     class Late:
         def __enter__(self):
@@ -765,3 +769,86 @@ def test_rotation_counts_complete_archives_and_bounds_incomplete_ones(tmp_path, 
     beat(state, now=now + 200)
     assert [f.text for f in findings(config, now=now + 200, fetch=lambda url: True)] == [
         "newest backup has no recorded check"]
+
+
+
+# --- review 2 (02.12.2026) on 4fbb20e ----------------------------------------------------------------------------
+
+def test_review2_pin_shapes_and_dashed_ibans():
+    from personal_agent.mailparse import reduce_links
+    from personal_agent.mailtriage import find_ibans
+    from personal_agent.textsafe import looks_like_pin
+
+    for text in ("Meine PIN lautet: 482913", "PIN ist: 482 913", "die PIN der Karte ist 482913",
+                 "Passwort für die Tür 482913", "01.01.90", "12.34.56"):
+        assert looks_like_pin(text), text  # A1
+    for text in ("Code Review für PR 1234", "Termin am 12.03.2026", "Passwort-Manager 2026?", "12.03.2026"):
+        assert not looks_like_pin(text), text
+    assert find_ibans(reduce_links("IBAN DE89-3704-0044-0532-0130-00 bitte")) == ["DE89370400440532013000"]  # A3
+    assert reduce_links("Code AB12-CDEF-3456-GHIJ-7KLM") == "Code [code]"
+
+
+def test_review2_resolved_events_reach_office_and_ids_move_on(app, monkeypatch):
+    from test_web_auth import jar, set_up
+    from test_web_events import _read_until, _stream
+    from personal_agent.web import auth
+    from personal_agent.web import events as live
+
+    server, base, config, inbox, owner = app
+    monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
+    hub = server.RequestHandlerClass.web.events
+    _, _, done, headers = set_up(base, config, user="buero")
+    auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["buero"].update(role="office"))
+    office = {"Cookie": jar(headers)}
+    conn, stream = _stream(base, office)
+    try:
+        _read_until(stream, ": ping")
+        hidden = inbox.register("Bash", 3, "z", 300)  # office sees no level 3: only an id line goes out (A8)
+        entry = inbox.register("Write", 2, "x", 300)
+        lines = _read_until(stream, "data:")
+        assert f"id: {hub.boot}-1\n" in lines and hidden.id not in "".join(lines) and entry.id in lines[-1]
+        inbox.decide(entry.id, "deny", person="marco", role="owner", owners=1)
+        lines = _read_until(stream, "data:")
+        assert "event: approval.resolved\n" in lines and entry.id in lines[-1]  # A4
+    finally:
+        conn.close()
+    conn, stream = _stream(base, office, last_id="oldrun-7")
+    try:
+        lines = _read_until(stream, "event: reset")
+        assert f"id: {hub.boot}-{hub.last_id}\n" in lines  # A8: the reset carries an id of this run
+    finally:
+        conn.close()
+
+
+@root
+def test_review2_backups_checked_before_naming_and_defaults_skip_incomplete(tmp_path, monkeypatch, capsys):
+    from personal_agent import backup as backup_mod
+    from personal_agent.backup import incomplete_names, list_backups, newest_complete
+    from personal_agent.cli import main
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "notes.json").write_text("{}")
+    target, now = state / "backups", 2_000_000_000.0
+    checked = []
+    real_verify = backup_mod.verify_backup
+    monkeypatch.setattr(backup_mod, "verify_backup", lambda path: checked.append(path.name) or real_verify(path))
+    good = create_backup(state, tmp_path / "v", keep=5, now=now)
+    assert checked == ["." + good.path.name + ".tmp"]  # A5: the final name appears with its record
+    (state / "locked.json").write_text("{}")
+    (state / "locked.json").chmod(0)
+    try:
+        bad = create_backup(state, tmp_path / "v", keep=5, now=now + 60)
+    finally:
+        (state / "locked.json").chmod(0o600)
+    assert incomplete_names(target) == {bad.path.name} and newest_complete(target) == good.path  # A6
+    monkeypatch.setenv("PA_STATE_DIR", str(state))
+    assert main(["backup", "list"]) == 0
+    out = capsys.readouterr().out
+    assert f"{bad.path.name}" in out and "incomplete" in out.split(bad.path.name)[1].splitlines()[0]
+    assert main(["backup", "verify"]) == 0 and good.path.name in capsys.readouterr().out
+    monkeypatch.setattr(backup_mod, "record_created", lambda *a, **k: False)
+    assert main(["backup", "create"]) == 1
+    err = capsys.readouterr().err
+    assert "created.json could not be written" in err and "not complete" not in err  # A7
+    assert len(list_backups(target)) >= 2

@@ -44,6 +44,10 @@ so the token does not travel with the shortcut.
 The agent waits up to 25 seconds. If the answer takes longer, the reply has no `reply` but an `id`.
 Add an **If** after step 3: when there is no `reply`, call **Get Contents of URL** again with
 `GET https://<machine>.<tailnet>.ts.net:8787/chat/<id>?wait=25` and the same `Authorization` header.
+A reply can be fetched once and is kept for 10 minutes.
+
+If the answer has neither `reply` nor `id`, show its `error` field: at most 10 messages a minute per
+phone, and too many open replies or a full queue answer the same way.
 
 ## Safety
 
@@ -51,5 +55,6 @@ Add an **If** after step 3: when there is no `reply`, call **Get Contents of URL
   the answer says where to approve (chat, Telegram or the approval page).
 - Lost the phone? `personal-agent devices revoke iphone` and the token stops working at once.
 - Never use Tailscale Funnel for `/chat`: without the tailnet identity header the agent answers 404.
+- Never dictate a PIN: text that looks like one is not handled, and the answer says so.
 - Not yet verified on a real iPhone: running while the phone is locked, when dictation stops, and the
   longest wait the shortcut accepts. Test these once before relying on it.

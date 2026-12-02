@@ -81,9 +81,13 @@ class TwilioProvider:
         request.add_header("Content-Type", "application/x-www-form-urlencoded")
         try:
             response = urllib.request.urlopen(request, timeout=self.timeout_s)  # noqa: S310 (fixed https URL)
+        except urllib.error.HTTPError as exc:
+            # 4xx: Twilio refused the request, no call. 5xx (also from a gateway): unclear, it keeps counting.
+            if 400 <= exc.code < 500:
+                raise CallRefused(f"HTTP {exc.code}") from None
+            raise
         except urllib.error.URLError as exc:
-            # HTTPError: Twilio answered with an error, no call. URLError: raised only while connecting
-            # or sending, before any answer. Both mean no call (review 02.12.2026 on T-24).
+            # raised only while connecting or sending, before any answer: no call (review 02.12.2026 on T-24)
             raise CallRefused(type(exc).__name__) from None
         with response:
             data = json.loads(response.read().decode())  # a timeout or bad JSON here: the call may be out

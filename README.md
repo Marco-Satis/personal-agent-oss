@@ -18,7 +18,8 @@
   - **3** – acknowledge (no more calls about it today)
   - **9 / "goodbye"** – hang up
 - Built-in limits keep it quiet: only critical events call, one call per key per hour, minimum interval,
-  daily cap, quiet hours.
+  daily cap, quiet hours. A call the provider certainly refused does not count and may be tried again
+  after 10 minutes; a call that may have gone out (e.g. a timeout after sending) still counts.
 - Optional [Telegram bot](#telegram): notices, approvals with buttons and a chat with the assistant from
   your phone, bound to your account only.
 
@@ -463,7 +464,7 @@ All notices go through one notification layer. There are five kinds: `brief` (th
 `alert` (an escalation sent to `serve`, and whether it calls you), `approval` (the remote approval
 notice), `task_done` (background task counts) and `info` (fixed operational notices, e.g. "the morning
 brief gave up for today"). `PA_NOTIFY_<KIND>` picks the channels for a kind: a comma list of `telegram`,
-`discord`, or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
+`discord`, `ntfy` (never for approvals), or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
 silently falls back to another channel.
 
 Without `PA_NOTIFY_<KIND>`, a kind goes to Telegram when a paired Telegram bot is ready, and otherwise:
@@ -487,7 +488,9 @@ characters), never results, errors, domains or paths. Info notices are fixed tex
 status files or events is made inert for the channel (no markup, no mentions, links shown as `https[:]//`).
 Each channel has its own size limit (Discord 1900 characters, Telegram 4000 UTF-16 units per message);
 longer notices are split at line boundaries into at most five messages and cut with a note. Alerts are
-limited to ten per ten minutes and the same event key to one per hour; info notices likewise.
+limited to ten per ten minutes and the same event key to one per hour; info notices likewise. A notice
+that reached no channel may try again after 10 minutes; once any channel took it, the key holds for the
+hour (a channel that failed then gets no second try).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -538,8 +541,10 @@ personal-agent devices list | revoke iphone
    The token is plain text inside the shortcut: add it as an import question, so sharing the shortcut
    does not share the token.
 3. **Chat only.** Approvals never happen over the shortcut: a level-2/3 request is denied and the reply
-   says where to approve. Your own focus lists work without an approval. Text that looks like a PIN is
-   never handled; at most 10 messages a minute per phone, model turns share the hourly cap
+   says where to approve. Your own focus lists work without an approval. A message that is just a number
+   of 6 or more digits (also dictated in groups; a date is none), that has such a number next to a word
+   like PIN, code or password (or 4 digits right after it), or that equals one of your PINs is not
+   handled; the reply says so. At most 10 messages a minute per phone, model turns share the hourly cap
    (`PA_TELEGRAM_MAX_TURNS_PER_HOUR`).
 
 Step-by-step shortcut: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
@@ -549,7 +554,10 @@ Step-by-step shortcut: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
 The browser app gets its own listener, so the internal routes (`/escalate`, `/internal/`) simply do not
 exist on the port a proxy can reach. Off by default. It serves health, the approval page, the Twilio
 webhooks and `/chat`, sign-in, and behind the sign-in an API for today, approvals, system, settings, live
-updates (server-sent events) and web push subscriptions; the screens of the app follow.
+updates (server-sent events) and web push subscriptions; the screens of the app follow. Each person sees
+only the approvals they could decide, in the list, the count, live updates and push: owners all, office
+accounts no level 3, employees only their own level-2 requests (once requests carry who asked, stage M4).
+Live event ids are `<run>-<n>`; after a restart of `serve` the app gets `reset` and reloads.
 
 Accounts come only from the command line; there is no open sign-up page:
 
@@ -702,6 +710,10 @@ over implicit TLS only, with `EXAMINE` and `BODY.PEEK` so nothing changes on the
 | `mail trust <id> [<last 4>]` | confirm the bank account in this mail after you checked it; with several, name the one by its last 4 characters |
 | `mail draft <id>` | puts the reply in `outputs/drafts/<id>.md` (the assistant writes it there, with your approval) into the account's drafts folder; you send it yourself from your mail program |
 
+Over remote channels (Telegram, ntfy, the phone shortcut) `PA_MAIL_TELEGRAM` limits what is shown: `off`,
+`counts` (default), `subjects` or `full`; `mail show`, `draft` and `trust` need `full`, and one-time codes in
+subjects and bodies are masked there.
+
 Sorting uses fixed rules, not a model, so a mail can never talk its way into another category. Mailbox
 health shows up in `mail` and in the morning brief: a failed login (often a changed app password), a check
 that is hours old, or several working days without any new mail. A dead login must never look like a quiet
@@ -756,11 +768,14 @@ private data, and a copy on the same disk does not survive the disk: copy them o
 Only an archive that is complete and passes its check removes older ones, and `--keep` counts complete
 archives only; when files could not be read or the check fails, `backup create` exits 1, keeps every
 complete archive (and at most 3 incomplete ones) and notes the outcome in `backups/created.json` for the
-watcher. To restore, `personal-agent backup extract <new-folder> [ARCHIVE]` unpacks a checked archive into a new or
+watcher. Without ARCHIVE, `verify`, `extract` and `probe` take the newest complete archive, and `backup list` marks
+incomplete ones. `backup create` also exits 1 when `backups/created.json` cannot be written; the watcher
+then reports that the newest backup has no recorded check. To restore,
+`personal-agent backup extract <new-folder> [ARCHIVE]` unpacks a checked archive into a new or
 empty folder only (never over live data); then stop the agent, point `PA_STATE_DIR` at the `state/` folder
 in there and run `claude setup-token`.
 
-`backup probe` is the regular restore test (run it weekly): it unpacks the newest archive into a
+`backup probe` is the regular restore test (run it weekly): it unpacks the newest complete archive into a
 scratch folder beside it, checks the file count, 0600 on every file, every SQLite database
 (`PRAGMA integrity_check`), every JSON file of the state and that no Claude Code login is inside,
 and removes the folder again. It fails when the archive is older than `--max-age-h`. The outcome
@@ -776,12 +791,14 @@ personal-agent watch check   # one round; run it every 5 minutes from cron or a 
 ```
 
 It checks `/healthz` on the local port (and the web port when `PA_WEB=on`), that the sign of life is
-at most 5 minutes old, that the newest backup is at most 30 hours old and the last one was complete
-(once backups exist) and that the last restore probe passed. A port that does not answer is asked once
-more after 10 seconds, so a restart that falls on a round raises no alarm. It sends an **alert** notice only when the state changes, plus one
-reminder every 6 hours while the trouble lasts; the texts are fixed sentences without paths or
-contents. When no alert channel is ready or delivery fails it prints the notice and exits 2, and the
-next round tries again. A watcher on the same machine cannot notice that the machine itself is down:
+at most 5 minutes old, that the newest backup is at most 30 hours old, that the last run was complete
+and recorded its check in `backups/created.json` (once backups exist), and that the last restore probe
+passed and is at most 8 days old. Both ports are asked first; after one shared 10-second wait only the
+silent ones are asked again, so a restart that falls on a round raises no alarm. It sends an **alert**
+notice only when the state changes, plus one reminder every 6 hours while the trouble lasts; the texts
+are fixed sentences without paths or contents. When no alert channel is ready or any channel fails, it
+prints the notice and exits 2; the next round sends it again to every channel of the route (one that
+already took it may get it twice). A watcher on the same machine cannot notice that the machine itself is down:
 check from a second place for that.
 
 ## Connect your Claude Code sessions

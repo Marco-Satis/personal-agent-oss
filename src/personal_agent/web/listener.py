@@ -442,11 +442,12 @@ class WebHandler(Handler):
         role, person = self._role(), self.user or ""
         return [e for e in entries if may_see_approval(role, person, e.level, e.initiator)]
 
-    def _may_see_event(self, data: dict) -> bool:
-        """An approval event goes out only if its entry is visible to this person. An owner sees every id;
-        anybody else needs the entry, and one already decided or gone is skipped (fail closed)."""
-        if allowed(self._role(), "approve.level3"):
-            return True
+    def _may_see_event(self, kind: str, data: dict) -> bool:
+        """An approval event goes out only if its entry is visible to this person. An owner sees every id, and
+        everybody who sees approvals gets `approval.resolved`, so their list empties; a new entry that is gone
+        or not theirs is skipped (fail closed)."""
+        if allowed(self._role(), "approve.level3") or kind == "approval.resolved":
+            return True  # owners see all; a decided id opens nothing any more (review 2, A4)
         inbox = self.agent.approvals
         entry = inbox.get(str(data.get("id", ""))) if inbox is not None else None
         return entry is not None and bool(self._visible([entry]))
@@ -535,12 +536,14 @@ class WebHandler(Handler):
                 if self.web.sessions.peek(self.session_token) != self.user:
                     break  # signed out (here or everywhere): end the stream within one heartbeat (audit F14)
                 if batch is None:
-                    self.wfile.write(b"event: reset\ndata: {}\n\n")
-                    last = hub.last_id
+                    last = hub.last_id  # with an id of this run, so the next reconnect does not reset again
+                    self.wfile.write(f"id: {hub.boot}-{last}\nevent: reset\ndata: {{}}\n\n".encode())
                 elif batch:
                     for event_id, kind, data in batch:
                         last = event_id
-                        if kind.startswith("approval.") and not (sees_approvals and self._may_see_event(data)):
+                        if kind.startswith("approval.") and not (sees_approvals and self._may_see_event(kind, data)):
+                            # an id line alone moves the browser's Last-Event-ID without an event (SSE spec)
+                            self.wfile.write(f"id: {hub.boot}-{event_id}\n\n".encode())
                             continue
                         line = f"id: {hub.boot}-{event_id}\nevent: {kind}\ndata: {json.dumps(data)}\n\n"
                         self.wfile.write(line.encode())

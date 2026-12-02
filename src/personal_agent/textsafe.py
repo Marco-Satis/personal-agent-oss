@@ -77,25 +77,37 @@ def strip_leading(body: str) -> str:
 # --- PIN-shaped input on remote channels --------------------------------------------------------------------
 
 _PIN_DIGITS = re.compile(r"[0-9]{6,32}")
-_DATE = re.compile(r"\d{1,2}\.\d{1,2}\.(?:\d{2}|\d{4})")
+# a plausible date with a four-digit year is no PIN ("12.03.2026"); "01.01.90" or "12.34.56" may be one
+_DATE = re.compile(r"(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d{2}")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
+_DIGIT_RUN = re.compile(r"\d+(?:[ .\-/]\d+)*")
+_PIN_WORD = re.compile(r"\b(?:pin|code|passcode|tan|geheimzahl|kennwort|passwort|password)\b", re.IGNORECASE)
 # Dictation splits numbers ("123 456", "1 2 3 4 5 6", "123-456"): groups joined by one separator count as one
-# number (Android report F1, 01.12.2026). A word like PIN counts only right before the number ("PIN ist 1234",
-# "Code: 48 29 13"), not "Code Review für PR 1234" (review 02.12.2026). The rules never depend on the stored
-# PIN (at least 6 digits, config.validate_pin), so a refusal tells nothing about it.
+# number (Android report F1, 01.12.2026). With a word like PIN anywhere, a number of 6+ digits is refused
+# (PINs have at least 6 digits, config.validate_pin); right after the word ("PIN lautet: 4711") already 4+.
+# "Code Review für PR 1234" goes through (reviews 02.12.2026). The rules never depend on the stored PIN.
 _PIN_AFTER_WORD = re.compile(
-    r"\b(?:pin|code|passcode|tan|geheimzahl|kennwort|passwort|password)\b\s*(?:ist|lautet|is|:|=)?\s*"
-    r"(\d+(?:[ .\-/]\d+)*)", re.IGNORECASE)
+    r"\b(?:pin|code|passcode|tan|geheimzahl|kennwort|passwort|password)\b(?:\s*(?:ist|lautet|is|war)\b)?"
+    r"\s*[:=]?\s*(\d+(?:[ .\-/]\d+)*)", re.IGNORECASE)
+
+
+def _digits(run: str) -> str:
+    return re.sub(r"\D", "", run)
 
 
 def looks_like_pin(text: str) -> bool:
-    """A number of 6+ digits alone (also dictated in groups; a date is none), or 4+ digits right after a
-    word like PIN or code (a year is none)."""
+    """A number of 6+ digits alone (also dictated in groups; a date is none), a number of 6+ digits anywhere
+    in a text with a word like PIN or code, or 4+ digits right after such a word (a year is none)."""
     stripped = text.strip()
     if not _DATE.fullmatch(stripped) and _PIN_DIGITS.fullmatch(re.sub(r"[ .\-/]", "", stripped)):
         return True
+    if not _PIN_WORD.search(text):
+        return False
+    for run in _DIGIT_RUN.findall(text):
+        if not _DATE.fullmatch(run) and len(_digits(run)) >= 6:
+            return True
     for match in _PIN_AFTER_WORD.finditer(text):
-        digits = re.sub(r"\D", "", match.group(1))
+        digits = _digits(match.group(1))
         if len(digits) >= 4 and not _YEAR.fullmatch(digits):
             return True
     return False

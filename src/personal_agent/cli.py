@@ -681,7 +681,8 @@ def _cmd_web(config: Config, args: argparse.Namespace) -> int:
 
 def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     """Pack, list, check or probe backups of the state directory and the vault (never over live data)."""
-    from .backup import BackupError, backup_dir, create_backup, extract_backup, list_backups, verify_backup
+    from .backup import (BackupError, backup_dir, create_backup, extract_backup, incomplete_names, list_backups,
+                         newest_complete, verify_backup)
 
     target = backup_dir(config.state_dir, args.dir)
     if args.backup_command == "create":
@@ -702,15 +703,15 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
         if not result.recorded:
             print("warning: backups/created.json could not be written; the watcher does not know this run",
                   file=sys.stderr)
-        if not result.ok:
-            print("older archives were kept: this one is not complete", file=sys.stderr)
-            return 1
-        return 0
+        if check.ok and not result.unreadable:
+            return 0 if result.recorded else 1
+        print("older complete archives were kept: this one is not complete", file=sys.stderr)
+        return 1
     archives = list_backups(target)
     if args.backup_command == "probe":
         from .backup import probe_backup, record_probe
 
-        path = Path(args.path) if args.path else (archives[-1] if archives else None)
+        path = Path(args.path) if args.path else newest_complete(target)
         if path is None:
             record_probe(target, None, reason="no backup found")
             print(f"probe FAILED: no backups in {target}", file=sys.stderr)
@@ -730,10 +731,12 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     if args.backup_command == "list":
         if not archives:
             print(f"no backups in {target}")
+        incomplete = incomplete_names(target)
         for path in archives:
-            print(f"{path.name}  {path.stat().st_size // 1024} KB")
+            flag = "  incomplete" if path.name in incomplete else ""
+            print(f"{path.name}  {path.stat().st_size // 1024} KB{flag}")
         return 0
-    path = Path(args.path) if args.path else (archives[-1] if archives else None)
+    path = Path(args.path) if args.path else newest_complete(target)
     if path is None:
         print(f"no backups in {target}", file=sys.stderr)
         return 1

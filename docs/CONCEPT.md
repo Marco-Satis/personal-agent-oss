@@ -442,7 +442,8 @@ only **reads** about them:
 ### 3f. Notifications
 
 Every notice that leaves the machine goes through `notify.py`. Kinds: `brief`, `alert`, `approval`,
-`task_done`, `info`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, both or `none`. Without a
+`task_done`, `info`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (never for approvals), a comma list of
+them, or `none`. Without a
 route a kind goes to a paired Telegram bot when one is ready, else to Discord exactly as before (brief with
 a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts
 go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like info
@@ -459,7 +460,9 @@ channel that is not ready is skipped and logged, never replaced by another one.
 - **Limits.** Each channel declares its message limit (Discord 1900 characters, Telegram 4000 UTF-16
   units) and at most five messages per notice; longer text is split at line boundaries, never inside a
   character, and cut with a note. Alerts and info notices: at most ten per ten minutes and one per key
-  per hour (the session watch escalates the same key every minute). Alert, info and task notices are
+  per hour (the session watch escalates the same key every minute). A notice that reached no channel
+  blocks its key for 10 minutes only, so that watch retries at most every 10 minutes; once any channel
+  took it, the key holds for the hour. Alert, info and task notices are
   queued (at most 50) for one sender thread, so `/escalate` never waits for a channel; a full queue drops
   with one log line. Logs name the kind, the channel and the outcome, never the text.
 - **Telegram** is the owner's default channel (3g); `telegram` routes are skipped until a bot is
@@ -570,8 +573,10 @@ only.
 ### 7. Cost and noise limits
 
 Calls cost money and attention. Only `critical` events call; the same key calls at most once per hour;
-there is a minimum interval between calls, a daily cap and optional quiet hours. Limits survive a
-restart.
+there is a minimum interval between calls, a daily cap and optional quiet hours. A call the provider
+certainly refused (an error answer or no connection) does not count and its key may call again after
+10 minutes; a call that may have gone out (a timeout after sending, a server error) still counts.
+Limits survive a restart.
 
 The assistant uses only the subscription, never paid usage. Before each chat turn the quota guard
 checks the last `rate_limit_event` Claude Code reported. It refuses the turn without starting any

@@ -236,7 +236,11 @@ def reduce_links(text: str) -> str:
     # voucher or recovery code that merely looks like one is still masked (review 02.12.2026).
     from .mailtriage import iban_ok  # late: mailtriage is the IBAN authority, no import cycle
 
-    text = _TOKEN.sub(lambda m: m.group() if _IBAN_SHAPE.fullmatch(m.group()) and iban_ok(m.group())
+    def keep_iban(run: str) -> bool:  # "DE89-3704-…" too: _TOKEN takes dashes into the run (review 2, A3)
+        compact = run.replace("-", "").upper()
+        return bool(_IBAN_SHAPE.fullmatch(compact)) and iban_ok(compact)
+
+    text = _TOKEN.sub(lambda m: m.group() if keep_iban(m.group())
                       else ("[code]" if any(ch.isdigit() for ch in m.group()) else m.group()), text)
     return _PLACEHOLDER.sub(lambda m: saved[int(m.group(1))], text)
 
