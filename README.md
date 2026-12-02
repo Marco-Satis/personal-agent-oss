@@ -753,7 +753,9 @@ Archives go to `$PA_STATE_DIR/backups` (or `--dir`), 0600 in a 0700 folder. They
 directory and the vault, but not the Claude Code login (`claude-config`), runtime files (`run/`,
 locks, sockets) or symlinks; after a restore, run `claude setup-token` again. The archives contain
 private data, and a copy on the same disk does not survive the disk: copy them off the machine.
-To restore, `personal-agent backup extract <new-folder> [ARCHIVE]` unpacks a checked archive into a new or
+Only an archive that is complete and passes its check removes older ones; when files could not be read
+or the check fails, `backup create` exits 1, keeps every older archive and notes the outcome in
+`backups/created.json` for the watcher. To restore, `personal-agent backup extract <new-folder> [ARCHIVE]` unpacks a checked archive into a new or
 empty folder only (never over live data); then stop the agent, point `PA_STATE_DIR` at the `state/` folder
 in there and run `claude setup-token`.
 
@@ -773,8 +775,8 @@ personal-agent watch check   # one round; run it every 5 minutes from cron or a 
 ```
 
 It checks `/healthz` on the local port (and the web port when `PA_WEB=on`), that the sign of life is
-at most 5 minutes old, that the newest backup is at most 30 hours old (once backups exist) and that
-the last restore probe passed. It sends an **alert** notice only when the state changes, plus one
+at most 5 minutes old, that the newest backup is at most 30 hours old and the last one was complete
+(once backups exist) and that the last restore probe passed. It sends an **alert** notice only when the state changes, plus one
 reminder every 6 hours while the trouble lasts; the texts are fixed sentences without paths or
 contents. When no alert channel is ready or delivery fails it prints the notice and exits 2, and the
 next round tries again. A watcher on the same machine cannot notice that the machine itself is down:

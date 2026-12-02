@@ -91,11 +91,17 @@ def operator_keys(environ: Mapping[str, str] | None = None) -> frozenset[str]:
     return frozenset(k for k in EDITABLE if (environ.get(k) or "").strip())
 
 
+def _layered(values: Mapping[str, str], environ: Mapping[str, str]) -> dict[str, str]:
+    """Saved values below the environment. An editable key set but empty in the environment counts as
+    not set (as in operator_keys), so it does not hide the saved value (Tiefen-Audit T-21)."""
+    return {**values, **{k: v for k, v in environ.items() if k not in EDITABLE or (v or "").strip()}}
+
+
 def merged_environ(state_dir: Path, environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The layers for `Config.from_env`: saved settings below the environment."""
     environ = os.environ if environ is None else environ
     _, values = read_settings(state_dir)
-    return {**values, **environ}
+    return _layered(values, environ)
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
@@ -148,7 +154,7 @@ def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: 
             else:
                 merged[key] = value
         try:
-            config = Config.from_env({**merged, **environ})
+            config = Config.from_env(_layered(merged, environ))
             config.validate_for_serve()
         except ConfigError as exc:
             # name the keys, never echo a value (some checks quote the input, e.g. module names; review N10)

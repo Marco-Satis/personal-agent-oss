@@ -393,3 +393,33 @@ def test_phone_commands_need_whole_words():
     assert call._parse_command(None, "Ok, danke") == "ack"
     assert call._parse_command(None, "Ende") == "bye"
     assert call._parse_command(None, "noch mal bitte") == "repeat"
+
+
+# --- T-22: an incomplete archive neither pushes good ones out nor counts as fresh -------------------------------
+
+@root
+def test_an_incomplete_backup_keeps_the_older_archives_and_the_watcher_sees_it(tmp_path):
+    from personal_agent.backup import list_backups, read_created
+
+    config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "sessions", port=8787)
+    state = config.state_dir
+    state.mkdir()
+    (state / "notes.json").write_text("{}")
+    target = state / "backups"
+    now = 2_000_000_000.0
+    first = create_backup(state, tmp_path / "no-vault", keep=1, now=now - 7200)
+    assert first.ok and read_created(target)["ok"] is True
+    (state / "secret.json").write_text("{}")
+    (state / "secret.json").chmod(0)
+    try:
+        bad = create_backup(state, tmp_path / "no-vault", keep=1, now=now - 3600)
+    finally:
+        (state / "secret.json").chmod(0o600)
+    assert not bad.ok and bad.removed == () and len(list_backups(target)) == 2  # the good one stays
+    assert read_created(target)["ok"] is False and read_created(target)["unreadable"] == 1
+    beat(state, now=now)
+    assert [f.text for f in findings(config, now=now, fetch=lambda url: True)] == [
+        "last backup is incomplete or failed its check"]
+    good = create_backup(state, tmp_path / "no-vault", keep=1, now=now)
+    assert good.ok and len(good.removed) == 2 and len(list_backups(target)) == 1
+    assert findings(config, now=now, fetch=lambda url: True) == []

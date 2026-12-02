@@ -2,8 +2,10 @@
 
 `create_backup` packs the state directory and the vault (if it lives elsewhere) into
 <backup dir>/pa-backup-YYYYmmdd-HHMMSS.tar.gz, written 0600 through a temporary file and
-os.replace. It keeps the newest `keep` archives and removes older ones of its own name
-pattern, nothing else.
+os.replace, then checks it. Only a complete archive that passes the check removes older ones
+(the newest `keep` of its own name pattern stay, nothing else is touched); the outcome goes to
+<backup dir>/created.json for the watcher, so a broken or incomplete archive never pushes good
+ones out and never counts as a fresh backup (Tiefen-Audit T-22).
 
 Left out on purpose:
 - the backup directory itself (no backup inside the next backup),
@@ -62,6 +64,11 @@ class BackupResult:
     size: int
     removed: tuple[str, ...]
     unreadable: int = 0  # files or folders that could not be read and are NOT in the archive
+    check: "VerifyResult | None" = None  # the check of the new archive; older ones are removed only if it passed
+
+    @property
+    def ok(self) -> bool:
+        return self.check is not None and self.check.ok and not self.unreadable
 
 
 @dataclass(frozen=True)
@@ -112,8 +119,12 @@ def _walk(root: Path, skip: list[Path], unreadable: list[str] | None = None):
                 continue
             try:
                 mode = os.lstat(path).st_mode
-            except OSError:
+            except FileNotFoundError:
                 continue  # gone meanwhile
+            except OSError:
+                if unreadable is not None:
+                    unreadable.append(str(path))  # counted, not silently left out (T-22)
+                continue
             if stat.S_ISREG(mode):
                 yield path, path.relative_to(root)
 
@@ -192,8 +203,11 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
         except OSError:
             pass
         raise
-    removed = _rotate(target_dir, keep)
-    return BackupResult(final, files, final.stat().st_size, removed, len(unreadable))
+    check = verify_backup(final)
+    good = check.ok and not unreadable
+    removed = _rotate(target_dir, keep) if good else ()
+    record_created(target_dir, final.name, good, len(unreadable), check.problems, now=now)
+    return BackupResult(final, files, final.stat().st_size, removed, len(unreadable), check)
 
 
 def list_backups(target_dir: Path) -> list[Path]:
@@ -284,6 +298,7 @@ def extract_backup(path: Path, dest: Path) -> int:
 
 
 PROBE_FILE = "probe.json"
+CREATED_FILE = "created.json"  # outcome of the last backup run (T-22)
 DEFAULT_MAX_AGE_H = 30.0
 JSON_DIRS = ("state", "state/web")  # the state files the agent reads on start
 
@@ -395,6 +410,25 @@ def record_probe(target_dir: Path, result: ProbeResult | None, *, now: float | N
     os.replace(tmp, target_dir / PROBE_FILE)
 
 
+def record_created(target_dir: Path, archive: str, ok: bool, unreadable: int, problems: tuple[str, ...], *,
+                   now: float | None = None) -> bool:
+    """Keep the outcome of the last backup run for the watcher (0600, atomic). False if not written."""
+    from .statefiles import write_private_json
+
+    data = {"version": 1, "time": round(time.time() if now is None else now), "archive": archive, "ok": bool(ok),
+            "unreadable": int(unreadable), "problems": list(problems)[:10]}
+    return write_private_json(Path(target_dir), CREATED_FILE, data)
+
+
+def read_created(target_dir: Path) -> dict | None:
+    """The last recorded backup run, or None."""
+    try:
+        data = json.loads((Path(target_dir) / CREATED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("time"), int) else None
+
+
 def read_probe(target_dir: Path) -> dict | None:
     """The last recorded probe, or None if there is none or it cannot be read."""
     try:
@@ -405,5 +439,5 @@ def read_probe(target_dir: Path) -> dict | None:
 
 
 __all__ = ["BackupError", "BackupResult", "ProbeResult", "VerifyResult", "archive_time", "backup_dir",
-           "create_backup", "extract_backup", "list_backups", "probe_backup", "read_probe", "record_probe",
-           "verify_backup"]
+           "create_backup", "extract_backup", "list_backups", "probe_backup", "read_created", "read_probe",
+           "record_created", "record_probe", "verify_backup"]

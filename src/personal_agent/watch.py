@@ -56,6 +56,7 @@ TEXTS = {
         "alive": "no sign of life for {minutes} min",
         "alive_never": "no sign of life yet",
         "backup": "newest backup is {hours} h old",
+        "backup_bad": "last backup is incomplete or failed its check",
         "probe": "last restore test failed",
         "probe_old": "last restore test is {days} days old",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
@@ -70,6 +71,7 @@ TEXTS = {
         "alive": "kein Lebenszeichen seit {minutes} min",
         "alive_never": "noch kein Lebenszeichen",
         "backup": "neueste Sicherung ist {hours} h alt",
+        "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
         "probe": "letzte Wiederherstellungsprobe fehlgeschlagen",
         "probe_old": "letzte Wiederherstellungsprobe ist {days} Tage alt",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
@@ -124,7 +126,7 @@ class Finding:
 def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = http_ok,
              alive_max_s: int = ALIVE_MAX_S, backup_max_h: float = BACKUP_MAX_H) -> list[Finding]:
     """What is wrong right now, in a fixed order; an empty list means everything is fine."""
-    from .backup import archive_time, backup_dir, list_backups, read_probe
+    from .backup import archive_time, backup_dir, list_backups, read_created, read_probe
 
     t = TEXTS.get(config.language, TEXTS["en"])
     found: list[Finding] = []
@@ -140,7 +142,10 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
         found.append(Finding("alive", t["alive"].format(minutes=int((now - alive["time"]) // 60))))
     target = backup_dir(config.state_dir)
     archives = list_backups(target)
-    if archives:  # only once a backup job exists; a fresh install without one is not "in trouble"
+    created = read_created(target)
+    if created is not None and created.get("ok") is False:  # a bad archive is no fresh backup (T-22)
+        found.append(Finding("backup", t["backup_bad"]))
+    elif archives:  # only once a backup job exists; a fresh install without one is not "in trouble"
         try:
             age_h = (now - archive_time(archives[-1])) / 3600
         except OSError:

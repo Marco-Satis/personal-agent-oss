@@ -46,6 +46,16 @@ def test_environment_wins_over_saved_settings_over_defaults(environ):
     assert load_config(environ).brief_time is None  # untouched keys keep their defaults
 
 
+def test_an_empty_variable_neither_locks_nor_hides_a_saved_setting(environ):
+    """Tiefen-Audit T-21: PA_MAIL_DAYS= (set, empty) used to win over the saved 14 and its check."""
+    empty = {**environ, "PA_MAIL_DAYS": ""}
+    assert operator_keys(empty) == frozenset()
+    save_settings(state(environ), {"PA_MAIL_DAYS": "14"}, 0, empty)
+    assert load_config(empty).mail_days == 14 and merged_environ(state(environ), empty)["PA_MAIL_DAYS"] == "14"
+    with pytest.raises(SettingsError):
+        save_settings(state(environ), {"PA_MAIL_DAYS": "999"}, 1, empty)  # the input is checked, not the empty value
+
+
 def test_revisions_detect_a_save_in_between(environ):
     first = save_settings(state(environ), {"PA_LANGUAGE": "de"}, 0, environ)
     assert first == 1

@@ -691,7 +691,7 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
         except (BackupError, OSError) as exc:
             print(f"backup failed: {exc}", file=sys.stderr)
             return 1
-        check = verify_backup(result.path)
+        check = result.check or verify_backup(result.path)
         print(f"backup: {result.path} ({result.files} files, {result.size // 1024} KB)"
               + (f"; removed {len(result.removed)} older" if result.removed else ""))
         print("check: ok" if check.ok else "check FAILED: " + "; ".join(check.problems))
@@ -699,8 +699,10 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
         if result.unreadable:
             print(f"warning: {result.unreadable} files or folders could not be read and are NOT in the archive "
                   "(check their owner and permissions)", file=sys.stderr)
+        if not result.ok:
+            print("older archives were kept: this one is not complete", file=sys.stderr)
             return 1
-        return 0 if check.ok else 1
+        return 0
     archives = list_backups(target)
     if args.backup_command == "probe":
         from .backup import probe_backup, record_probe
