@@ -547,7 +547,7 @@ personal-agent devices list | revoke iphone
    handled; the reply says so. At most 10 messages a minute per phone, model turns share the hourly cap
    (`PA_TELEGRAM_MAX_TURNS_PER_HOUR`).
 
-Step-by-step shortcut: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
+Step by step for iPhone and Android: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
 
 ### Web app (in progress)
 
