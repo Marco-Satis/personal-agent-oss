@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .statefiles import read_private_json, write_private_json
+from .textsafe import looks_like_pin
 
 if TYPE_CHECKING:
     from .approval import ApprovalBroker
@@ -56,7 +57,6 @@ JOB_TTL_S = 600
 STALE_JOB_S = 3600  # a job not done after an hour (5 queued turns of at most 10 min) is dropped (T-29)
 WAIT_S = 25.0
 MAX_PER_MIN = 10
-PIN_LIKE = re.compile(r"[0-9]{6,32}")
 IDLE_CLOSE_S = 1800
 
 TEXTS = {
@@ -215,7 +215,7 @@ class DeviceChat:
         if not isinstance(text, str) or not text.strip():
             return 400, {"error": "text missing"}
         text = text.strip()[:MAX_TEXT]
-        if PIN_LIKE.fullmatch(text) or _is_known_pin(self.config, text):
+        if looks_like_pin(text) or _is_known_pin(self.config, text):
             return 200, {"reply": self.t["pin"]}
         now = self.monotonic()
         with self._cond:

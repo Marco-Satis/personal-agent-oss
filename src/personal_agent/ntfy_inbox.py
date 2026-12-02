@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Callable
 
 from .remote import NTFY_OWN_TAG, NtfyClient, NtfyRateLimited, OwnMessages
 from .statefiles import read_private_json, write_private_json
+from .textsafe import looks_like_pin
 
 if TYPE_CHECKING:
     from .approval import ApprovalBroker, ApprovalRequest
@@ -53,7 +54,6 @@ MAX_PER_MIN = 20
 MAX_TEXT = 4000
 MAX_QUEUED = 5
 IDLE_CLOSE_S = 1800
-PIN_LIKE = re.compile(r"[0-9]{6,32}")
 _ID_RE = re.compile(r"[A-Za-z0-9]{1,64}")
 
 TEXTS = {
@@ -188,7 +188,7 @@ class NtfyInbox:
         if not text:
             return
         t = self.texts
-        if PIN_LIKE.fullmatch(text) or self._is_known_pin(text):
+        if looks_like_pin(text) or self._is_known_pin(text):  # also dictated forms (Android F1)
             self.reply(t["pin"])
             return
         sent_at = message.get("time")

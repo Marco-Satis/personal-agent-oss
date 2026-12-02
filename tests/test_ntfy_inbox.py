@@ -125,13 +125,14 @@ def test_first_start_replays_nothing_and_the_position_survives_a_restart(setup, 
 
 def test_pins_never_reach_the_model(setup):
     s = setup
-    for text in ("482913", "918273"):  # PIN-shaped, and the configured approval PIN
+    # PIN-shaped, the configured approval PIN, and dictated forms (Android report F1)
+    for text in ("482913", "918273", "918 273", "meine PIN ist 918273"):
         s.topic.add(text)
     s.inbox.poll_once()
     drain(s.inbox)
     assert s.runtime.turns == []
     replies = [m["message"] for m in s.topic.messages if NTFY_OWN_TAG in m.get("tags", [])]
-    assert len(replies) == 2 and all("PIN" in r for r in replies)
+    assert len(replies) == 4 and all("PIN" in r for r in replies)
     assert not any("918273" in r for r in replies)
 
 

@@ -72,3 +72,22 @@ def strip_leading(body: str) -> str:
     while index < len(body) and (body[index].isspace() or body[index] == FORCE_PREFIX or is_unsafe(body[index])):
         index += 1
     return body[index:]
+
+
+# --- PIN-shaped input on remote channels --------------------------------------------------------------------
+
+_PIN_DIGITS = re.compile(r"[0-9]{6,32}")
+# Dictation splits numbers ("123 456", "1 2 3 4 5 6", "123-456"): groups joined by one separator count as one
+# number (Android report F1, 01.12.2026). The rules never depend on the stored PIN, so a refusal tells nothing
+# about it: no oracle for whoever can send messages.
+_DIGIT_RUN = re.compile(r"\d+(?:[ .\-/]\d+)*")
+_PIN_WORDS = re.compile(r"\b(?:pin|code|passcode|tan|geheimzahl|kennwort|passwort|password)\b", re.IGNORECASE)
+
+
+def looks_like_pin(text: str) -> bool:
+    """A number of 6+ digits alone (also dictated in groups), or 4+ digits next to a word like PIN or code."""
+    if _PIN_DIGITS.fullmatch(re.sub(r"[ .\-/]", "", text)):
+        return True
+    if _PIN_WORDS.search(text):
+        return any(len(re.sub(r"\D", "", run)) >= 4 for run in _DIGIT_RUN.findall(text))
+    return False
