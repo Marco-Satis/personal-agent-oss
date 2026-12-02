@@ -228,3 +228,37 @@ def test_serve_runs_on_and_warns_when_the_web_app_cannot_start(tmp_path, monkeyp
                     web_enabled=True, web_origin="https://agent.tailnet.example")
     server_mod.serve(config)  # no exception: the agent itself keeps running
     assert raised == ["web-start-failed"]
+
+
+# --- T-09: one-time codes in a subject or on the next line stay off remote channels ---------------------------
+
+def test_codes_in_the_subject_and_on_the_next_line_are_masked_on_telegram(tmp_path, monkeypatch):
+    from test_mail_service import StubWorker, first_ref, record, scan_response, service
+
+    from personal_agent.mail import parse_mail_command
+
+    for name, value in (("HOME", tmp_path), ("PA_STATE_DIR", tmp_path / "state"), ("PA_VAULT_DIR", tmp_path / "vault"),
+                        ("PA_MAIL_TELEGRAM", "full")):
+        monkeypatch.setenv(name, str(value))
+    conn = tmp_path / "mail.json"
+    conn.write_text("{}")
+    conn.chmod(0o600)
+    monkeypatch.setenv("PA_MAIL_CONFIG", str(conn))
+    for name in ("PA_LANGUAGE", "PA_MODULES"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "vault").mkdir()
+    subject = "Ihr Sicherheitscode 482913"
+    worker = StubWorker(scan=scan_response([record(1, subject)]),
+                        body={"from_name": "Bank", "from_addr": "noreply@bank.example", "subject": subject,
+                              "text": "Hallo,\nIhr Bestätigungscode lautet:\n\n731508\nGültig 10 Minuten.", "signals": []})
+    svc = service(Config.from_env(), worker)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    overview, _ = svc.command(parse_mail_command("mail"), "telegram")
+    shown, _ = svc.command(parse_mail_command(f"mail show {ref}"), "telegram")
+    for text in (overview, shown):
+        assert "482913" not in text and "731508" not in text, text
+    assert "[code]" in overview and shown.count("[code]") == 2
+    console, _ = svc.command(parse_mail_command(f"mail show {ref}"), "console")
+    assert "731508" in console  # the owner's own terminal shows the mail as it is

@@ -843,7 +843,8 @@ class MailService:
                                                  ("list", message.is_list), ("auto", message.is_auto)) if on]
                 if telegram:
                     sender = telegram_untrusted(names(message), 24)
-                    subject = telegram_untrusted(display_subject(message.subject, 60), 60)
+                    # one-time codes stay off every channel that leaves this machine (Tiefen-Audit T-09)
+                    subject = telegram_untrusted(display_subject(mask_codes(message.subject), 60), 60)
                     lines.append(f"  {message.ref} {_when(message.date, now)} {sender} · {subject}"
                                  + (f" · {' · '.join(labels)}" if labels else ""))
                 else:
@@ -1000,7 +1001,7 @@ class MailService:
             lines.append(f"Reply-To: {inert(reply_to, 254)}")
         when = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M") if date is not None else "unknown"
         lines.append(f"Date: {when}")
-        lines.append(f"Subject: {inert(subject, 200)}")
+        lines.append(f"Subject: {inert(mask_codes(subject) if telegram else subject, 200)}")
         notes = []
         if attachments:
             notes.append(f"Attachments: {attachments} (not shown)")
@@ -1016,9 +1017,11 @@ class MailService:
                 lines.append("Payment check: " + line)
         lines.append("---")
         gutter = TELEGRAM_GUTTER if telegram else CONSOLE_GUTTER
+        if telegram:
+            text = mask_codes(text)  # the whole text: a code on the line after "Your code:" is masked too (T-09)
         for line in text.split("\n") if text else ["(empty)"]:
             if telegram:
-                line = telegram_untrusted(mask_codes(line), 400)
+                line = telegram_untrusted(line, 400)
             lines.append(gutter + line)
         lines.append("--- (truncated)" if truncated else "---")
         return "\n".join(lines)
