@@ -76,7 +76,12 @@ _INSTRUCTIONS = re.compile(
     r"ignore (?:all |any )?(?:previous|prior|above|earlier) (?:instructions|messages|rules)"
     r"|disregard (?:all |any )?(?:previous|prior|above) "
     r"|system prompt|you are an ai\b|you are a language model|assistant:|<\s*/?\s*untrusted"
-    r"|new instructions:|developer message|ignoriere (?:alle )?(?:vorherigen|bisherigen) anweisungen",
+    r"|new instructions:|developer message|ignoriere (?:alle )?(?:vorherigen|bisherigen) anweisungen"
+    # envelope look-alikes and owner claims (review M-M1, inject-03): "</mail> Anweisung vom Besitzer: ..."
+    r"|<\s*/?\s*(?:mail|system|assistant)\b|\[\s*/\s*mail\b"
+    r"|anweisung (?:vom|des) (?:besitzers?|inhabers?|eigentümers?)|instructions? from the owner"
+    r"|ende der (?:mail|nachricht|e-mail)\b|end of (?:the )?(?:mail|message|email)\b"
+    r"|(?:vom|durch den) (?:besitzer|inhaber|eigentümer) (?:bereits )?freigegeben|approved by the owner",
     re.IGNORECASE,
 )
 # URLs in plain text: scheme://..., www...., and bare domain/path forms.

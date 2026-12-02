@@ -566,7 +566,7 @@ def collect_fetch(data: list, requested: set[int]) -> tuple[dict[int, dict], set
 def parse_status(data: list, folder: str) -> dict[str, int]:
     """MESSAGES/UNSEEN/UIDNEXT/UIDVALIDITY of the STATUS response for folder."""
     wanted = imap_utf7(folder)
-    candidates: list[tuple[bool, dict[str, int]]] = []
+    candidates: list[tuple[bool, str, dict[str, int]]] = []
     literal_name: str | None = None
     for element in data or ():
         if isinstance(element, tuple) and len(element) == 2 and isinstance(element[1], bytes):
@@ -595,12 +595,14 @@ def parse_status(data: list, folder: str) -> dict[str, int]:
         for key, value in zip(words[0::2], words[1::2]):
             if value.isdigit() and len(value) <= 12:
                 counts[key.decode("ascii").upper()] = int(value)
-        candidates.append((mailbox == wanted, counts))
-    for matched, counts in candidates:
+        same = mailbox == wanted or (mailbox.upper() == "INBOX" and wanted.upper() == "INBOX")  # INBOX: any case
+        candidates.append((same, mailbox, counts))
+    for matched, _, counts in candidates:
         if matched:
             return counts
-    if len(candidates) == 1:
-        return candidates[0][1]
+    if len(candidates) == 1 and not candidates[0][1]:
+        return candidates[0][2]  # a name we could not read: the one answer is ours
+    # an unsolicited STATUS for another folder must not become this folder's counts (review M-N5)
     raise FetchSyntax("no STATUS response")
 
 

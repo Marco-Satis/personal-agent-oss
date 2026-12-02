@@ -8,7 +8,9 @@ shopping list and a joy island. The rules live here, in code, not in a prompt:
 2. A private item is visible and editable for its owner only, whatever their role.
 3. Done items stay (status "done" with a time), so the evening review can show them;
    "drop" marks an item as dropped, nothing is ever deleted here.
-4. Nothing moves between lists unless a person says so (the assistant may only suggest).
+4. The assistant changes lists only through the focus tool of the approval broker: on the person's
+   own and the shared lists without a prompt (a turn with vault notes, a skill or a helper task
+   always asks), on any other list only after the person approved it (approval.py, Tiefen-Audit T-15).
 
 Storage is one SQLite file (stdlib, state_dir/focus.db, 0600), schema versioned with
 PRAGMA user_version and migrations that only go forward. Every call opens its own short
@@ -29,9 +31,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+import logging
+
 from . import audit
 from .roles import Role, allowed
 from .textsafe import strip_invisible
+
+log = logging.getLogger(__name__)
 
 DB_FILE = "focus.db"
 MAX_FOCUS = 3
@@ -697,8 +703,8 @@ class FocusService:
             audit.record_change(self.store.path.parent, person=self.person.id,
                                 actor="assistant" if source == AGENT_SOURCE else "person",
                                 area="focus", op=op, target=target or None, now=self.store.clock())
-        except OSError:
-            pass
+        except OSError as exc:
+            log.warning("audit log write failed for a focus change: %s", type(exc).__name__)  # T-28
 
     def _run(self, cmd: FocusCommand, source: str | None = None) -> tuple[str, str | None]:
         """The reply and what changed: None for reads, "item:<id>" for an item, "" for the day's review."""

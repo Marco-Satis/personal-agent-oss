@@ -658,7 +658,7 @@ class Config:
             voice_max_s=voice_max_s,
             ffmpeg_bin=_env("PA_FFMPEG", "ffmpeg") or "ffmpeg",
             brief_grace_min=brief_grace_min,
-            brief_polish=(_env("PA_BRIEF_POLISH", "") or "").lower() in ("1", "true", "yes"),
+            brief_polish=_env_bool("PA_BRIEF_POLISH", False),  # "on" works like everywhere else (T-78)
             brief_discord=brief_discord,
             tasks_enabled=tasks_enabled,
             task_parallel=task_parallel,

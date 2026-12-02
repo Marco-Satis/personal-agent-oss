@@ -108,9 +108,13 @@ def test_ledger_is_shared_between_guards_and_private(tmp_path):
     assert mode == 0o600
 
 
-def test_corrupt_ledger_counts_from_zero(tmp_path):
+def test_a_corrupt_ledger_refuses_until_it_is_moved_away(tmp_path):
+    """Tiefen-Audit T-07: counting from zero would lift the caps; moving the file away is a conscious step."""
     (tmp_path / LEDGER_FILE).write_text("{not json")
     os.chmod(tmp_path / LEDGER_FILE, 0o600)
+    check = guard(tmp_path).check()
+    assert not check.ok and "spend.json" in check.reason and "moved away" in check.reason
+    (tmp_path / LEDGER_FILE).rename(tmp_path / "spend.json.broken")
     assert guard(tmp_path).check().ok
 
 

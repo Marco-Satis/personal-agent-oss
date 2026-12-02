@@ -625,7 +625,7 @@ def serve(config: Config) -> None:
         import importlib.util
 
         if importlib.util.find_spec("cryptography") is None:  # passkeys and web push need it (U-E6)
-            raise ConfigError("PA_WEB=on needs the optional dependency: pip install 'personal-agent[web]'")
+            raise ConfigError("PA_WEB=on needs the optional dependency: pip install -e '.[web]' in the project folder")
     if not config.escalation_enabled:
         log.info("phone escalation is off (PA_CALL_TO and PA_CALL_PIN not set); alerts still go to the notice channels")
     if not config.api_token:

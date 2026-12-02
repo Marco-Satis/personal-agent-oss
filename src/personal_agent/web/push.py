@@ -108,6 +108,8 @@ class VapidKeys:
             except (PushError, ValueError):
                 pass
             raise PushError("vapid.json is damaged; move it away to create new keys (subscriptions renew)")
+        if os.path.lexists(directory / VAPID_FILE):  # unreadable: never replace it silently (T-51)
+            raise PushError("vapid.json is unreadable; check its owner and rights, or move it away for new keys")
         private = _ec().generate_private_key(_ec().SECP256R1())
         scalar = private.private_numbers().private_value.to_bytes(32, "big")
         keys = cls(scalar, _public_bytes(private.public_key()))

@@ -23,7 +23,7 @@ Thanks for your interest! The project is young, so ideas and feedback count as m
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
+pip install -e '.[dev,web]'   # web: the passkey and push tests need cryptography
 pytest
 ```
 

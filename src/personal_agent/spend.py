@@ -13,7 +13,9 @@ cost per calendar day and month (local time) in state_dir/spend.json, written
 atomically under an flock, because chat, serve, briefs and helpers share it.
 
 A turn is refused before any model is called once the day or month cap is reached. The
-cap can be overrun by at most one turn: the cost is only known when the turn ends.
+cap can be overrun by at most one turn: the cost is only known when the turn ends. A ledger
+that exists but cannot be read, or a booking that cannot be saved, also refuses paid turns:
+counting from zero would lift the caps (Tiefen-Audit T-07).
 Workspace spend limits in the Claude Console stay the hard outer bound.
 """
 
@@ -42,6 +44,9 @@ LEDGER_VERSION = 1
 LEDGER_CAP = 4096
 WARN_PERCENTS = (50, 80, 100)
 SESSION_ATTR = "_pa_cost_seen"  # last cumulative cost seen on a session object
+UNREADABLE = ("the spend ledger (spend.json) cannot be read; paid turns stay off until it is fixed "
+              "or moved away (moving it away starts the count at 0)")
+UNSAVED = "a cost could not be saved to the spend ledger (spend.json); paid turns stay off until restart"
 
 
 def _amount(value: object) -> float | None:
@@ -74,9 +79,14 @@ class SpendGuard:
         now = time.localtime(self.clock())
         return time.strftime("%Y-%m-%d", now), time.strftime("%Y-%m", now)
 
-    def _load(self) -> dict:
+    def _load(self) -> dict | None:
+        """The ledger of this day and month; None when spend.json exists but cannot be read."""
         day, month = self._periods()
-        data = read_private_json(self.state_dir, LEDGER_FILE, LEDGER_CAP, LEDGER_VERSION) or {}
+        data = read_private_json(self.state_dir, LEDGER_FILE, LEDGER_CAP, LEDGER_VERSION)
+        if data is None:
+            if os.path.lexists(self.state_dir / LEDGER_FILE):
+                return None
+            data = {}
         ledger = {"version": LEDGER_VERSION, "day": day, "day_usd": 0.0, "month": month, "month_usd": 0.0, "warned": []}
         if data.get("month") == month:
             ledger["month_usd"] = _amount(data.get("month_usd")) or 0.0
@@ -107,13 +117,18 @@ class SpendGuard:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 ledger = self._load()
+                if ledger is None:  # never overwrite a ledger we could not read; check() refuses until fixed
+                    log.error("spend: %s; $%.4f of this turn is not booked", UNREADABLE, delta)
+                    return
                 ledger["day_usd"] += delta
                 ledger["month_usd"] += delta
                 for percent in WARN_PERCENTS:
                     if percent not in ledger["warned"] and ledger["month_usd"] >= self.cap_month * percent / 100:
                         ledger["warned"].append(percent)
                         warnings.append((percent, dict(ledger)))
-                write_private_json(self.state_dir, LEDGER_FILE, ledger)
+                if not write_private_json(self.state_dir, LEDGER_FILE, ledger):
+                    log.error("spend: %s", UNSAVED)
+                    self._paid_reason = UNSAVED
             finally:
                 os.close(fd)  # also releases the flock
         for percent, snapshot in warnings:
@@ -130,6 +145,8 @@ class SpendGuard:
         if self._paid_reason:
             return QuotaCheck(False, self._paid_reason)
         ledger = self._load()
+        if ledger is None:
+            return QuotaCheck(False, UNREADABLE)
         if ledger["day_usd"] >= self.cap_day:
             return QuotaCheck(False, f"daily spend cap reached ({self.describe_ledger(ledger)})")
         if ledger["month_usd"] >= self.cap_month:
@@ -152,7 +169,8 @@ class SpendGuard:
         )
 
     def describe(self) -> str:
-        return self.describe_ledger(self._load())
+        ledger = self._load()
+        return UNREADABLE if ledger is None else self.describe_ledger(ledger)
 
 
 def make_guard(config: "Config") -> QuotaGuard | SpendGuard:

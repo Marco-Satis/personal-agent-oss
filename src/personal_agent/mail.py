@@ -1027,7 +1027,10 @@ class MailService:
         lines.append(sender_line)
         if reply_to and reply_to != from_addr:
             lines.append(f"Reply-To: {inert(reply_to, 254)}")
-        when = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M") if date is not None else "unknown"
+        try:  # the sender sets the date: a value far out of range must not make the mail unreadable (T-65)
+            when = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M") if date is not None else "unknown"
+        except (OverflowError, OSError, ValueError):
+            when = "unknown"
         lines.append(f"Date: {when}")
         lines.append(f"Subject: {inert(mask_codes(subject) if telegram else subject, 200)}")
         notes = []

@@ -480,7 +480,8 @@ class Accounts:
             entry = self._users(data).get(user)
             for key in (entry.get("passkeys") or []) if isinstance(entry, dict) else []:
                 if isinstance(key, dict) and key.get("id") == cid:
-                    key["count"] = int(count)
+                    # only upwards: two parallel sign-ins must not set the counter back (review W-N3)
+                    key["count"] = max(int(count), int(key.get("count") or 0))
 
         self.file.update(change)
 

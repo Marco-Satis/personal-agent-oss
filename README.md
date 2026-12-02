@@ -569,7 +569,7 @@ sends you a notice of the kind `info`; route it somewhere (e.g. `PA_NOTIFY_INFO=
 default channel.
 
 ```
-pip install 'personal-agent[web]'                 # cryptography, for passkeys and web push later
+pip install -e '.[web]'                           # from the project folder: cryptography, for passkeys and web push
 PA_WEB=on
 PA_WEB_PORT=8788                                  # its own port, never PA_PORT
 PA_WEB_ORIGIN=https://<machine>.<tailnet>.ts.net:8788   # the address you open, byte for byte
@@ -853,7 +853,7 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 ## Development
 
 ```bash
-python3 -m pip install -e '.[dev]'
+python3 -m pip install -e '.[dev,web]'   # without web the passkey and push tests are skipped
 python3 -m pytest
 ```
 
