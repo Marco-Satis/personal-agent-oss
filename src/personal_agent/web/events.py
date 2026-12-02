@@ -48,7 +48,9 @@ class EventHub:
             return self._since(last_id)
 
     def _since(self, last_id: int) -> list[tuple[int, str, dict]] | None:
-        if last_id >= self._next - 1:
+        if last_id > self._next - 1:
+            return None  # an id from before a restart: the app reloads instead of waiting forever (T-26)
+        if last_id == self._next - 1:
             return []
         if self._events and last_id < self._events[0][0] - 1:
             return None
@@ -56,7 +58,7 @@ class EventHub:
 
     def wait(self, last_id: int, timeout_s: float) -> list[tuple[int, str, dict]] | None:
         with self._changed:
-            self._changed.wait_for(lambda: self._next - 1 > last_id, timeout=timeout_s)
+            self._changed.wait_for(lambda: self._next - 1 != last_id, timeout=timeout_s)
             return self._since(last_id)
 
     def open_stream(self, person: str = "") -> bool:

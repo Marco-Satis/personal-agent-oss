@@ -337,6 +337,11 @@ def test_logs_never_contain_task_text(state, caplog):
     ("task show 3F2A9C", Command("task_show", "3f2a9c")),
     ("task cancel 3f2a9c", Command("task_cancel", "3f2a9c")),
     ("aufgabe abbrechen 3f2a", Command("task_cancel", "3f2a")),
+    ("task cancel 3f", Command("task_usage")),  # a mistyped id never becomes a new task (Tiefen-Audit T-13)
+    ("task cancel", Command("task_usage")),
+    ("task show xyz9", Command("task_usage")),
+    ("aufgabe abbrechen bitte", Command("task_usage")),
+    ("task add cancel 3f", Command("task_add", "cancel 3f")),  # "add" says it is a new task
     ("task add buy milk", Command("task_add", "buy milk")),
     ("task add", Command("task_usage")),
     ("task @research summarise x", Command("task_add", "summarise x", "research")),

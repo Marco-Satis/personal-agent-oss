@@ -612,7 +612,7 @@ class Router:
         if command.kind.startswith("domain"):
             return self._domain_command(command)
         if command.kind == "task_usage":
-            return Reply("usage: task [@domain] <text> · tasks · task show <id> · task cancel <id>", 1)
+            return Reply("usage: task [@domain] <text> · task add <text> · tasks · task show <id> · task cancel <id>", 1)
         if self.tasks is None:
             return Reply("tasks are off (PA_TASKS=off)", 1, is_error=True)
         text, is_error = self.tasks.command(command)

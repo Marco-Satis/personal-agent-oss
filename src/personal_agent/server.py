@@ -171,6 +171,7 @@ class Agent:
             self.provider.place_call(self.config.call_to, call.call_id)
         except Exception as exc:  # provider errors must not crash the server
             log.error("placing the call failed: %s", type(exc).__name__)
+            self.policy.call_failed(event.key)
             return {"called": False, "reason": "provider error"}
         return {"called": True, "reason": decision.reason}
 
@@ -526,7 +527,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _twilio(self, path: str, body: bytes) -> None:
         config = self.agent.config
-        params = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode(errors="replace")).items()}
+        # empty fields count for the signature too (Tiefen-Audit T-03)
+        form = urllib.parse.parse_qs(body.decode(errors="replace"), keep_blank_values=True)
+        params = {k: v[0] for k, v in form.items()}
         if config.provider == "twilio":
             assert config.twilio is not None
             url = f"{config.public_url}{self.path}"

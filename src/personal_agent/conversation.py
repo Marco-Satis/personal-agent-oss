@@ -12,6 +12,7 @@ Nothing about the alert is said before the PIN is correct.
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 import threading
 import time
@@ -65,6 +66,9 @@ KEYWORDS = {
     "ack": ("acknowledge", "ok", "okay", "bestätigen", "bestätigt", "erledigt"),
     "bye": ("goodbye", "bye", "hang up", "tschüss", "auflegen", "ende"),
 }
+# whole words only: "ok" in "Dokument" or "ende" in "senden" must not acknowledge an alert (Tiefen-Audit T-27)
+KEYWORD_PATTERNS = {command: re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keywords) + r")\b")
+                    for command, keywords in KEYWORDS.items()}
 DIGIT_COMMANDS = {"1": "status", "2": "repeat", "3": "ack", "9": "bye"}
 
 
@@ -130,8 +134,8 @@ class Call:
             return DIGIT_COMMANDS.get(digits.strip()[:1])
         if speech:
             words = speech.lower()
-            for command, keywords in KEYWORDS.items():
-                if any(k in words for k in keywords):
+            for command, pattern in KEYWORD_PATTERNS.items():
+                if pattern.search(words):
                     return command
         return None
 

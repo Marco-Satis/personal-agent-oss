@@ -20,6 +20,7 @@ from .status import clean_text
 log = logging.getLogger(__name__)
 
 SEVERITIES = ("info", "warning", "critical")
+RETRY_FAILED_S = 600  # a key whose call the provider refused may try again after 10 min (T-24)
 
 
 @dataclass(frozen=True)
@@ -123,11 +124,14 @@ class EscalationPolicy:
             ack_at = self._state["acknowledged"].get(event.key)
             if ack_at is not None and now - ack_at < 24 * 3600:
                 return Decision(False, "acknowledged within the last 24 h")
-            if any(c["key"] == event.key and now - c["at"] < max(self.min_interval_s, 3600) for c in calls):
+            if any(c["key"] == event.key
+                   and now - c["at"] < (RETRY_FAILED_S if c.get("failed") else max(self.min_interval_s, 3600))
+                   for c in calls):
                 return Decision(False, "same key called recently")
-            if calls and now - calls[-1]["at"] < self.min_interval_s:
+            placed = [c for c in calls if not c.get("failed")]  # a call that never went out costs nothing (T-24)
+            if placed and now - placed[-1]["at"] < self.min_interval_s:
                 return Decision(False, "minimum interval between calls not reached")
-            if len(calls) >= self.max_calls_per_day:
+            if len(placed) >= self.max_calls_per_day:
                 return Decision(False, "daily call limit reached")
             if in_quiet_hours(datetime.fromtimestamp(now).hour, self.quiet_hours):
                 return Decision(False, "quiet hours")
@@ -139,6 +143,17 @@ class EscalationPolicy:
                 calls.pop()
                 return Decision(False, "call limits could not be saved")
             return Decision(True, "critical event within limits")
+
+    def call_failed(self, key: str) -> None:
+        """The provider refused the call: it leaves the daily limit, and the key may retry after
+        RETRY_FAILED_S instead of an hour (Tiefen-Audit T-24)."""
+        with self._lock:
+            for entry in reversed(self._state["calls"]):
+                if entry["key"] == key and not entry.get("failed"):
+                    entry["failed"] = True
+                    if not self._save():
+                        log.warning("failed call kept in memory only: the state could not be saved")
+                    return
 
     def acknowledge(self, key: str, now: float | None = None) -> None:
         with self._lock:

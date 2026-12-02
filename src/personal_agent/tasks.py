@@ -797,6 +797,8 @@ def parse_command(text: str) -> Command | None:
             return Command("task_show", tokens[1].lower())
         if tokens[0].lower() in CANCEL_WORDS:
             return Command("task_cancel", tokens[1].lower())
+    if len(tokens) <= 2 and tokens[0].lower() in SHOW_WORDS + CANCEL_WORDS:
+        return Command("task_usage")  # "task cancel 3f" must not start a task "cancel 3f" (Tiefen-Audit T-13)
     if tokens[0].lower() == "add":
         rest = rest.split(None, 1)[1].strip() if len(tokens) > 1 else ""
         if not rest:

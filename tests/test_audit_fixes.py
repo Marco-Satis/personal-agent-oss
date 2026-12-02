@@ -6,6 +6,7 @@ import stat
 import threading
 
 import pytest
+from test_server import running  # noqa: F401 - fixture
 
 from personal_agent.backup import create_backup, record_probe
 from personal_agent.config import Config
@@ -317,3 +318,78 @@ def test_an_unexpected_turn_error_ends_the_job_and_old_jobs_expire(tmp_path):
     assert chat.submit("phone", "fokus")[0] == 429
     now[0] += devchat.STALE_JOB_S + 1
     assert chat.submit("phone", "fokus")[0] == 202  # an hour later the stuck jobs are gone
+
+
+# --- T-03: empty Twilio fields count for the signature ---------------------------------------------------------
+
+@pytest.mark.parametrize("running", ["twilio"], indirect=True)
+def test_a_signed_webhook_with_an_empty_field_is_accepted(running):
+    import urllib.parse
+
+    from test_server import PIN, PUBLIC, escalate, post
+    from personal_agent.telephony import twilio_signature
+
+    agent, fake, base = running
+    escalate(base, {"key": "disk", "severity": "critical", "summary": "Disk full"})
+    call_id = fake.placed[0][1]
+    agent.calls.get(call_id).start()
+    path = f"/twilio/gather?{urllib.parse.urlencode({'cid': call_id})}"
+    params = {"Digits": PIN, "CallSid": "CA1", "AddOns": ""}  # Twilio signs empty fields as well
+    sig = twilio_signature("secret-auth", PUBLIC + path, params)
+    code, xml = post(base + path, urllib.parse.urlencode(params).encode(), {"X-Twilio-Signature": sig})
+    assert code == 200 and "Disk full" in xml
+
+
+# --- T-24: a call the provider refused does not use up the limits ----------------------------------------------
+
+def test_a_refused_call_leaves_the_daily_limit_and_retries_after_ten_minutes(tmp_path):
+    from test_server import config as server_config
+
+    from personal_agent.escalation import RETRY_FAILED_S
+
+    class Refusing:
+        def place_call(self, to, call_id):
+            raise ConnectionError("provider down")
+
+    agent = Agent(server_config(tmp_path), provider=Refusing())
+    assert agent.escalate(CRITICAL)["reason"] == "provider error"
+    assert agent.policy._state["calls"][0]["failed"] is True
+    saved = json.loads((tmp_path / "state" / "escalation.json").read_text())
+    assert saved["calls"][0]["failed"] is True
+
+    policy = EscalationPolicy(tmp_path / "limits.json", 1, 0, None)
+    assert policy.decide(CRITICAL, now=1000.0).call
+    policy.call_failed("disk")
+    assert policy.decide(CRITICAL, now=1300.0).reason == "same key called recently"
+    other = Event(key="cpu", severity="critical", summary="hot")
+    assert policy.decide(other, now=1301.0).call  # the refused call did not count towards the one per day
+    assert not policy.decide(CRITICAL, now=1000.0 + RETRY_FAILED_S + 1).call  # now the limit is used up
+    assert EscalationPolicy(tmp_path / "limits.json", 3, 0, None).decide(CRITICAL, now=1000.0 + RETRY_FAILED_S + 2).call
+
+
+# --- T-26: an event id from before a restart reloads the app ---------------------------------------------------
+
+def test_a_last_event_id_from_before_a_restart_means_reset():
+    import time
+
+    old = EventHub()
+    for i in range(5):
+        old.publish("approval.new", {"id": str(i)})
+    fresh = EventHub()  # serve restarted: ids begin at 1 again
+    assert fresh.since(old.last_id) is None
+    started = time.monotonic()
+    assert fresh.wait(old.last_id, 2.0) is None and time.monotonic() - started < 1
+
+
+# --- T-27: phone commands match whole words only ----------------------------------------------------------------
+
+def test_phone_commands_need_whole_words():
+    from personal_agent.conversation import Call
+
+    acked = []
+    call = Call("731946", "disk", "disk full", "cli", read_statuses=lambda: [], acknowledge=acked.append, language="de")
+    for speech in ("Das Dokument ist fertig", "Bitte senden", "Token", "Kalender"):
+        assert call._parse_command(None, speech) is None, speech
+    assert call._parse_command(None, "Ok, danke") == "ack"
+    assert call._parse_command(None, "Ende") == "bye"
+    assert call._parse_command(None, "noch mal bitte") == "repeat"
