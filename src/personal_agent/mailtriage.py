@@ -12,7 +12,7 @@ IBANs (ISO 13616 check digits), shows them masked, and compares them with the IB
 seen before from the same sender address, stored only as salted hashes in
 state_dir/payees.json. The first IBAN of a sender is remembered and flagged as new; any
 other IBAN from that sender later is flagged as changed, every time, until the person
-confirms it with `mail trust <id>`. A changed bank account is the classic invoice fraud.
+confirms it with `mail trust <id>` (`mail trust <id> <last 4>` when a mail has several). A changed bank account is the classic invoice fraud.
 """
 
 from __future__ import annotations

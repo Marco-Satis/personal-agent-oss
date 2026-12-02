@@ -699,7 +699,7 @@ over implicit TLS only, with `EXAMINE` and `BODY.PEEK` so nothing changes on the
 | `mail` | counts per folder, mails per category (call back from a phone service, deadline/legal, invoice/payment, complaint, request, confidential, newsletter), the latest mails, and mailbox problems |
 | `mail refresh` | checks the server now (rate-limited) |
 | `mail show <id>` | one mail as plain text, marked as data, with warning signals and a **payment check**: every IBAN is shown masked and compared with the bank accounts this sender used before (new or changed account = check by phone before paying) |
-| `mail trust <id>` | confirm the bank account in this mail after you checked it |
+| `mail trust <id> [<last 4>]` | confirm the bank account in this mail after you checked it; with several, name the one by its last 4 characters |
 | `mail draft <id>` | puts the reply in `outputs/drafts/<id>.md` (the assistant writes it there, with your approval) into the account's drafts folder; you send it yourself from your mail program |
 
 Sorting uses fixed rules, not a model, so a mail can never talk its way into another category. Mailbox

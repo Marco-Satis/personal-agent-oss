@@ -271,7 +271,8 @@ def test_brief_mail_summary_from_the_cache_only(config):
                                                          record(3, "gelesen", seen=True)])))
     svc.refresh(True, "console")
     line = mail_summary(config, NOW)
-    assert line.startswith("deadline/legal 1, invoice/payment 1 unread")
+    assert line.startswith("deadline/legal 1, invoice/payment 1 unread (as of 09:00)")  # cache age (T-16)
+    assert "(as of 28.10. 09:00)" in mail_summary(config, NOW + 86400)  # another day: with the date
 
 
 def test_brief_mail_summary_names_a_dead_login(config):

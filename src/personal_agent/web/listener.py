@@ -34,8 +34,8 @@ from pathlib import Path
 
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
-    DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S, USER_RE, Accounts,
-    AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user, new_totp_secret,
+    DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_MAX_FAILS, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
+    USER_RE, Accounts, AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user, new_totp_secret,
     otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
@@ -385,6 +385,9 @@ class WebHandler(Handler):
             self._too_many(wait)
             return
         if not check(user, data.get("code")):
+            if self.web.pending_login.fail(pending):  # the password was right: someone may be guessing (W-M2)
+                self._notice(f"web: {PENDING_MAX_FAILS} wrong second factors after a correct password for {user} "
+                             f"from {self._address()}; that sign-in was discarded")
             self._json(401, {"error": "sign-in failed"})
             return
         self.web.lockout.success(key, self._address())

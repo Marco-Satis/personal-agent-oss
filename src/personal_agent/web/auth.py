@@ -53,6 +53,7 @@ SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * 1024 * 1024
 SETUP_TTL_S = 15 * 60
 PENDING_TTL_S = 5 * 60
+PENDING_MAX_FAILS = 5  # wrong second factors before a passed password is discarded (review W-M2)
 SESSION_IDLE_S = 12 * 3600
 SESSION_MAX_S = 7 * 24 * 3600
 SESSION_TOUCH_S = 300
@@ -609,6 +610,7 @@ class Pending:
         self.ttl_s = ttl_s
         self.clock = clock
         self._items: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        self._failures: dict[str, int] = {}
         self._lock = threading.Lock()
 
     def put(self, value: str, key: str | None = None) -> str:
@@ -616,8 +618,24 @@ class Pending:
         with self._lock:
             self._items[_sha256(token)] = (self.clock() + self.ttl_s, value)
             while len(self._items) > MAX_TRACKED:
-                self._items.popitem(last=False)
+                self._failures.pop(self._items.popitem(last=False)[0], None)
         return token
+
+    def fail(self, token: object, limit: int = PENDING_MAX_FAILS) -> bool:
+        """Count one wrong answer for a token; True when it reached `limit` and the token is gone."""
+        if not isinstance(token, str) or not token:
+            return False
+        key = _sha256(token)
+        with self._lock:
+            if key not in self._items:
+                return False
+            count = self._failures.get(key, 0) + 1
+            if count < limit:
+                self._failures[key] = count
+                return False
+            self._items.pop(key, None)
+            self._failures.pop(key, None)
+            return True
 
     def get(self, token: object, *, take: bool = False) -> str | None:
         if not isinstance(token, str) or not token:
@@ -627,9 +645,11 @@ class Pending:
             item = self._items.get(key)
             if item is None or item[0] < self.clock():
                 self._items.pop(key, None)
+                self._failures.pop(key, None)
                 return None
             if take:
                 del self._items[key]
+                self._failures.pop(key, None)
             return item[1]
 
 

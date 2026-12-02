@@ -7,6 +7,7 @@ import threading
 
 import pytest
 from test_server import running  # noqa: F401 - fixture
+from test_web_auth import fast_scrypt, web  # noqa: F401 - fixtures
 
 from personal_agent.backup import create_backup, record_probe
 from personal_agent.config import Config
@@ -233,11 +234,8 @@ def test_serve_runs_on_and_warns_when_the_web_app_cannot_start(tmp_path, monkeyp
 
 # --- T-09: one-time codes in a subject or on the next line stay off remote channels ---------------------------
 
-def test_codes_in_the_subject_and_on_the_next_line_are_masked_on_telegram(tmp_path, monkeypatch):
-    from test_mail_service import StubWorker, first_ref, record, scan_response, service
-
-    from personal_agent.mail import parse_mail_command
-
+def _mail_config(tmp_path, monkeypatch):
+    """The environment of test_mail_service.config, as a plain helper."""
     for name, value in (("HOME", tmp_path), ("PA_STATE_DIR", tmp_path / "state"), ("PA_VAULT_DIR", tmp_path / "vault"),
                         ("PA_MAIL_TELEGRAM", "full")):
         monkeypatch.setenv(name, str(value))
@@ -249,11 +247,20 @@ def test_codes_in_the_subject_and_on_the_next_line_are_masked_on_telegram(tmp_pa
         monkeypatch.delenv(name, raising=False)
     (tmp_path / "state").mkdir()
     (tmp_path / "vault").mkdir()
+    return Config.from_env()
+
+
+def test_codes_in_the_subject_and_on_the_next_line_are_masked_on_telegram(tmp_path, monkeypatch):
+    from test_mail_service import StubWorker, first_ref, record, scan_response, service
+
+    from personal_agent.mail import parse_mail_command
+
+    config = _mail_config(tmp_path, monkeypatch)
     subject = "Ihr Sicherheitscode 482913"
     worker = StubWorker(scan=scan_response([record(1, subject)]),
                         body={"from_name": "Bank", "from_addr": "noreply@bank.example", "subject": subject,
                               "text": "Hallo,\nIhr Bestätigungscode lautet:\n\n731508\nGültig 10 Minuten.", "signals": []})
-    svc = service(Config.from_env(), worker)
+    svc = service(config, worker)
     svc.refresh(True, "console")
     ref = first_ref(svc)
     overview, _ = svc.command(parse_mail_command("mail"), "telegram")
@@ -423,3 +430,87 @@ def test_an_incomplete_backup_keeps_the_older_archives_and_the_watcher_sees_it(t
     good = create_backup(state, tmp_path / "no-vault", keep=1, now=now)
     assert good.ok and len(good.removed) == 2 and len(list_backups(target)) == 1
     assert findings(config, now=now, fetch=lambda url: True) == []
+
+
+# --- T-17 / T-20: removed accounts leave the cache; a failed worker is no scan ----------------------------------
+
+def test_a_removed_account_leaves_the_cache_and_a_worker_failure_keeps_the_age(tmp_path, monkeypatch):
+    from test_mail_service import NOW, StubWorker, record, service
+
+    config = _mail_config(tmp_path, monkeypatch)
+
+    def folder(records):
+        return {"INBOX": {"uidvalidity": 7, "uidnext": 99, "messages": len(records), "unseen": len(records),
+                          "records": records}}
+
+    both = {"ok": True, "errors": [], "accounts": [{"name": "work", "error": None, "folders": folder([record(1, "a")])},
+                                                    {"name": "old", "error": None, "folders": folder([record(2, "b")])}]}
+    view, _ = service(config, StubWorker(scan=both)).refresh(True, "console")
+    assert sorted(a.name for a in view.accounts) == ["old", "work"]
+    renamed = {"ok": True, "errors": [{"account": "new", "code": "auth"}],
+               "accounts": [{"name": "work", "error": None, "folders": folder([record(1, "a")])},
+                            {"name": "new", "error": "auth", "folders": {}}]}
+    view, _ = service(config, StubWorker(scan=renamed), clock=lambda: NOW + 600).refresh(True, "console")
+    assert sorted(a.name for a in view.accounts) == ["new", "work"]  # "old" is gone, a failing account stays
+    checked = view.checked_at
+    broken = {"ok": False, "errors": [{"code": "internal", "type": "KeyError"}]}
+    view, note = service(config, StubWorker(scan=broken), clock=lambda: NOW + 1200).refresh(True, "console")
+    assert "refresh failed: internal" in note and view.checked_at == checked  # not booked as a fresh scan
+    assert sorted(a.name for a in view.accounts) == ["new", "work"]
+
+
+# --- W-M2: a passed password does not allow unlimited second-factor guesses -------------------------------------
+
+def test_five_wrong_second_factors_discard_the_pending_sign_in_with_a_notice(web):
+    from test_web_auth import PASSWORD, call, jar, set_up
+    from personal_agent.web.auth import PENDING_COOKIE, Pending
+    from personal_agent.web.listener import parse_cookies
+
+    server, base, config = web
+    said = []
+    server.RequestHandlerClass.agent.notifier = type("N", (), {"send": lambda self, kind, build, key=None:
+                                                               said.append((kind, build(None)))})()
+    set_up(base, config)
+    _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    cookie = jar(headers)
+    token = parse_cookies(cookie)[PENDING_COOKIE]
+    pending = server.RequestHandlerClass.web.pending_login
+    said.clear()
+    for attempt in range(5):
+        assert pending.get(token) == "marco", attempt
+        assert call(base + "/api/login/totp", "POST", {"code": "000000"}, {"Cookie": cookie})[0] == 401
+    assert pending.get(token) is None  # discarded: the password has to be entered again
+    assert len(said) == 1 and said[0][0] == "info" and "5 wrong second factors" in said[0][1]
+
+    store = Pending()
+    other = store.put("anna")
+    assert not store.fail(other, 2) and store.fail(other, 2) and store.get(other) is None
+    assert not store.fail("unknown", 2)
+
+
+# --- M-M4: with several bank accounts, `mail trust` confirms only the one named -------------------------------
+
+def test_trust_needs_a_pick_when_a_mail_has_several_bank_accounts(tmp_path, monkeypatch):
+    from test_mail_service import IBAN_A, IBAN_B, StubWorker, first_ref, record, scan_response, service
+
+    from personal_agent.mail import MailCommand, parse_mail_command
+    from personal_agent.mailtriage import PayeeStore
+
+    config = _mail_config(tmp_path, monkeypatch)
+    sender = "bill@shop.example"
+    worker = StubWorker(scan=scan_response([record(1, "Rechnung", sender=sender)]),
+                        body={"from_name": "Shop", "from_addr": sender, "subject": "Rechnung", "signals": [],
+                              "text": f"Unser Konto: {IBAN_A}\n\n(ganz unten) Neu: {IBAN_B}"})
+    svc = service(config, worker)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    assert parse_mail_command(f"mail trust {ref} 3000") == MailCommand("mail_trust", ref, "3000")
+    assert parse_mail_command(f"mail trust {ref} 30") == MailCommand("mail_usage")
+    text, error = svc.command(parse_mail_command(f"mail trust {ref}"))
+    assert error and "2 bank accounts" in text and "DE89 **** 3000" in text and IBAN_A not in text
+    text, error = svc.command(parse_mail_command(f"mail trust {ref} 9999"))
+    assert error and "nothing was confirmed" in text
+    text, error = svc.command(parse_mail_command(f"mail trust {ref} 3000"))
+    assert not error and "1 bank account" in text
+    checks = PayeeStore(config.state_dir).check(sender, [IBAN_A, IBAN_B])
+    assert [c.status for c in checks] == ["known", "changed"]  # the second account stays flagged

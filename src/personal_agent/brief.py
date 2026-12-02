@@ -225,6 +225,11 @@ def mail_summary(config: "Config", now_ts: float) -> str:
     parts = [f"{label(c, config.language)} {n}" for c, n in category_counts((m.subject, m.is_list, m.is_auto)
                                                                          for m in messages)]
     text = (", ".join(parts) or "0") + (" unread" if config.language != "de" else " ungelesen")
+    if view.checked_at is not None:  # the brief reads the cache only: say how old it is (Tiefen-Audit T-16)
+        checked = datetime.fromtimestamp(view.checked_at)
+        when = checked.strftime("%H:%M") if checked.date() == datetime.fromtimestamp(now_ts).date() \
+            else checked.strftime("%d.%m. %H:%M")
+        text += f" (Stand {when})" if config.language == "de" else f" (as of {when})"
     notes = health_notes(view, now_ts, config.language)
     return text + ("" if not notes else " · " + " · ".join(notes))
 

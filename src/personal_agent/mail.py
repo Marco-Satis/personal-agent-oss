@@ -47,7 +47,7 @@ from typing import TYPE_CHECKING, Callable, Iterator, Mapping
 from .mailconfig import ADDRESS_RE, NAME_RE, file_problem
 from .mailparse import SIGNAL_CODES, SIGNAL_TEXTS, clean_block, clean_line, display_subject, domain_of, \
     mask_codes, message_ref
-from .mailtriage import PayeeStore, category_counts, classify, find_ibans, health_notes, payee_lines
+from .mailtriage import PayeeStore, category_counts, classify, find_ibans, health_notes, mask_iban, payee_lines
 from .mailtriage import label as category_label
 from .timeaware import record_event
 from .notify import telegram_untrusted
@@ -509,8 +509,11 @@ class MailCache:
             self._save(data)
         return True, allowed
 
-    def merge_scan(self, response: dict) -> CacheView:
-        """Merge a worker `scan` response (validated and cleaned again) into the cache."""
+    def merge_scan(self, response: dict, *, full: bool = False) -> CacheView:
+        """Merge a worker `scan` response (validated and cleaned again) into the cache.
+
+        full: the scan asked for every configured account, so an account it no longer reports
+        (renamed or removed from the config) leaves the cache (Tiefen-Audit T-17)."""
         now = self.clock()
         arrived: list[str] = []  # categories of messages new since the last scan of a known folder
         with self._locked():
@@ -573,6 +576,13 @@ class MailCache:
                 for folder in list(account["folders"]):
                     if folder not in seen_folders and isinstance(folders, dict) and folders:
                         del account["folders"][folder]  # no longer configured
+            if full:
+                reported = {r.get("name") for r in (response.get("accounts") or []) if isinstance(r, dict)}
+                reported |= {e.get("account") for e in (response.get("errors") or []) if isinstance(e, dict)}
+                if reported:  # an empty answer removes nothing
+                    for gone in [n for n in data["accounts"] if n not in reported]:
+                        del data["accounts"][gone]
+                        data["limits"]["scans"].pop(gone, None)
             _bound(data)
             data["checked_at"] = now
             self._save(data)
@@ -605,6 +615,7 @@ def _bound(data: dict) -> None:
 class MailCommand:
     kind: str  # mail_overview, mail_refresh, mail_show, mail_draft, mail_trust, mail_usage
     arg: str = ""
+    pick: str = ""  # mail trust <id> <last 4>: the one bank account of several that was checked (review M-M4)
 
 
 def parse_mail_command(text: str) -> MailCommand | None:
@@ -624,6 +635,9 @@ def parse_mail_command(text: str) -> MailCommand | None:
         for words, kind in ((SHOW_WORDS, "mail_show"), (DRAFT_WORDS, "mail_draft"), (TRUST_WORDS, "mail_trust")):
             if second in words:
                 return MailCommand(kind, tokens[2].lower())
+    if len(tokens) == 4 and second in TRUST_WORDS and REF_RE.fullmatch(tokens[2].lower()) \
+            and re.fullmatch(r"[0-9A-Za-z]{4}", tokens[3]):
+        return MailCommand("mail_trust", tokens[2].lower(), tokens[3].upper())
     return MailCommand("mail_usage")
 
 
@@ -723,7 +737,7 @@ class MailService:
         return ("Mail (nothing is sent, nothing is marked as read): mail lists counts, categories and the latest "
                 "mails; mail refresh checks now; mail show <id> shows one mail as plain text; mail draft <id> puts "
                 "the reply in outputs/drafts/<id>.md into the account's drafts folder; mail trust <id> confirms "
-                "the bank account in a mail after you checked it.")
+                "the bank account in a mail after you checked it (mail trust <id> <last 4> when it has several).")
 
     # --- commands ---
 
@@ -742,7 +756,7 @@ class MailService:
         if cmd.kind == "mail_draft":
             return self._draft(cmd.arg)
         if cmd.kind == "mail_trust":
-            return self._trust(cmd.arg, channel)
+            return self._trust(cmd.arg, channel, cmd.pick)
         return self._overview(channel, force=cmd.kind == "mail_refresh")
 
     def refresh(self, force: bool, origin: str) -> tuple[CacheView, str]:
@@ -772,8 +786,12 @@ class MailService:
         except WorkerError as exc:
             detail = f": {exc.detail}" if exc.detail and origin != "telegram" else ""
             return view, f"({as_of}; refresh failed: {exc.code}{detail})"
+        if response.get("ok") is False and not response.get("accounts"):
+            # a worker failure without any account is no scan: the cache keeps its age (Tiefen-Audit T-20)
+            codes = [_code(e.get("code")) for e in response.get("errors") or [] if isinstance(e, dict)]
+            return view, f"({as_of}; refresh failed: {next((c for c in codes if c), 'protocol')})"
         try:
-            view = self.cache.merge_scan(response)
+            view = self.cache.merge_scan(response, full="accounts" not in payload)
         except (OSError, TimeoutError) as exc:
             return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
         failed = [f"{e.get('account')}: {e.get('code')}" for e in response.get("errors", [])
@@ -913,8 +931,10 @@ class MailService:
             return meta, None, f"mail could not be read ({code})"
         return meta, item, None
 
-    def _trust(self, ref: str, channel: str) -> tuple[str, bool]:
-        """Confirm the IBANs in one mail for its sender (the person checked them by phone)."""
+    def _trust(self, ref: str, channel: str, pick: str = "") -> tuple[str, bool]:
+        """Confirm the IBAN in one mail for its sender (the person checked it by phone). With several,
+        only the one picked by its last four characters: a fraudster's second account further down the
+        mail must not be confirmed along with the checked one (review M-M4)."""
         meta, item, error = self._fetch(ref, channel, SHOW_CHARS_CONSOLE)
         if error:
             return error, True
@@ -924,6 +944,14 @@ class MailService:
         ibans = find_ibans(text)
         if not sender or not ibans:
             return "no bank account (IBAN) with a sender address found in this mail", True
+        if pick:
+            ibans = [iban for iban in ibans if iban.endswith(pick)]
+            if len(ibans) != 1:
+                return f"no single bank account in this mail ends with {pick}; nothing was confirmed", True
+        elif len(ibans) > 1:
+            listed = ", ".join(mask_iban(iban) for iban in ibans)
+            return (f"this mail has {len(ibans)} bank accounts ({listed}); confirm only the one you checked: "
+                    f"mail trust {ref} <last 4 digits>"), True
         added = PayeeStore(self.config.state_dir).trust(sender, ibans)
         return f"{added} bank account(s) confirmed for this sender; future mails with them are not flagged", False
 
