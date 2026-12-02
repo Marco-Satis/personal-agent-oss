@@ -44,6 +44,7 @@ BACKUP_MAX_H = 30.0
 REMIND_S = 6 * 3600
 PROBE_MAX_DAYS = 8  # the restore probe runs weekly
 HTTP_TIMEOUT_S = 5.0
+HEALTH_RETRY_S = 10.0  # a port that does not answer is asked once more (restart ~4 s; unit limit 60 s)
 ORDER = ("health", "web", "alive", "backup", "probe")
 
 TEXTS = {
@@ -123,17 +124,28 @@ class Finding:
     text: str
 
 
+def _answers(url: str, fetch: Callable[[str], bool], sleep: Callable[[float], None]) -> bool:
+    """One retry after HEALTH_RETRY_S, so a restart that falls on a round is no alarm (02.12.2026)."""
+    if fetch(url):
+        return True
+    if HEALTH_RETRY_S <= 0:
+        return False
+    sleep(HEALTH_RETRY_S)
+    return fetch(url)
+
+
 def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = http_ok,
-             alive_max_s: int = ALIVE_MAX_S, backup_max_h: float = BACKUP_MAX_H) -> list[Finding]:
+             alive_max_s: int = ALIVE_MAX_S, backup_max_h: float = BACKUP_MAX_H,
+             sleep: Callable[[float], None] = time.sleep) -> list[Finding]:
     """What is wrong right now, in a fixed order; an empty list means everything is fine."""
     from .backup import archive_time, backup_dir, list_backups, read_created, read_probe
 
     t = TEXTS.get(config.language, TEXTS["en"])
     found: list[Finding] = []
     host = _loopback(config.bind_host)
-    if not fetch(f"http://{host}:{config.port}/healthz"):
+    if not _answers(f"http://{host}:{config.port}/healthz", fetch, sleep):
         found.append(Finding("health", t["health"]))
-    if config.web_enabled and not fetch(f"http://127.0.0.1:{config.web_port}/healthz"):
+    if config.web_enabled and not _answers(f"http://127.0.0.1:{config.web_port}/healthz", fetch, sleep):
         found.append(Finding("web", t["web"]))
     alive = read_alive(config.state_dir)
     if alive is None:

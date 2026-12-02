@@ -776,7 +776,8 @@ personal-agent watch check   # one round; run it every 5 minutes from cron or a 
 
 It checks `/healthz` on the local port (and the web port when `PA_WEB=on`), that the sign of life is
 at most 5 minutes old, that the newest backup is at most 30 hours old and the last one was complete
-(once backups exist) and that the last restore probe passed. It sends an **alert** notice only when the state changes, plus one
+(once backups exist) and that the last restore probe passed. A port that does not answer is asked once
+more after 10 seconds, so a restart that falls on a round raises no alarm. It sends an **alert** notice only when the state changes, plus one
 reminder every 6 hours while the trouble lasts; the texts are fixed sentences without paths or
 contents. When no alert channel is ready or delivery fails it prints the notice and exits 2, and the
 next round tries again. A watcher on the same machine cannot notice that the machine itself is down:

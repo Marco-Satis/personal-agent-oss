@@ -6,12 +6,20 @@ import stat
 import threading
 import time
 
+import pytest
+
+from personal_agent import watch
 from personal_agent.backup import create_backup, record_probe
 from personal_agent.cli import main
 from personal_agent.config import Config
 from personal_agent.watch import beat, findings, read_alive, run_check
 
 NOW = time.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1))
+
+
+@pytest.fixture(autouse=True)
+def no_health_retry(monkeypatch):
+    monkeypatch.setattr(watch, "HEALTH_RETRY_S", 0)  # the tests decide about retries themselves
 
 
 def make_config(tmp_path, **kw):
@@ -158,3 +166,14 @@ def test_cli_watch_without_a_channel_says_so(tmp_path, monkeypatch, capsys):
     assert main(["watch", "check", "--alive-max-s", "60"]) == 2
     out = capsys.readouterr().out
     assert out.startswith("watch: notice NOT delivered") and "local port" in out
+
+
+def test_a_port_that_answers_on_the_second_try_is_no_alarm(tmp_path, monkeypatch):
+    """A restart of serve that falls on a watch round must not send "needs a look" (02.12.2026, 08:31)."""
+    monkeypatch.setattr(watch, "HEALTH_RETRY_S", 10.0)
+    config = make_config(tmp_path)
+    beat(config.state_dir, now=NOW)
+    answers, waits = iter([False, True]), []
+    assert findings(config, now=NOW, fetch=lambda url: next(answers), sleep=waits.append) == []
+    assert waits == [10.0]
+    assert [f.key for f in findings(config, now=NOW, fetch=lambda url: False, sleep=waits.append)] == ["health"]
