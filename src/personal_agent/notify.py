@@ -571,6 +571,26 @@ class Notifier:
                 self._keys[(kind, key)] = now
         return True
 
+    def _release(self, kind: str, key: str | None) -> None:
+        """A notice that did not go out must not block its key for an hour (Tiefen-Audit T-18).
+        The rate-limit slot stays used: a flapping channel cannot turn retries into a flood."""
+        if key is None:
+            return
+        with self._lock:
+            self._keys.pop((kind, key), None)
+
+    def _deliver_keyed(self, kind: str, build: Callable[[Target], str], targets: list[Target],
+                       key: str | None) -> bool:
+        """Deliver and free the key on failure; a retry may repeat the notice on a channel that took it."""
+        try:
+            ok = self._deliver(kind, build, targets)
+        except BaseException:
+            self._release(kind, key)
+            raise
+        if not ok:
+            self._release(kind, key)
+        return ok
+
     # --- delivery ---
 
     def _deliver(self, kind: str, build: Callable[[Target], str], targets: list[Target]) -> bool:
@@ -605,7 +625,7 @@ class Notifier:
             return True
         if not self._allow(kind, key):
             return True
-        return self._deliver(kind, build, targets)
+        return self._deliver_keyed(kind, build, targets, key)
 
     def send(self, kind: str, build: Callable[[Target], str], *, key: str | None = None,
              exclude: tuple[str, ...] = ()) -> None:
@@ -618,13 +638,14 @@ class Notifier:
         if not self.targets_for(kind, exclude) or not self._allow(kind, key):
             return
         if not self.run_thread:
-            self._deliver(kind, build, self.targets_for(kind, exclude))
+            self._deliver_keyed(kind, build, self.targets_for(kind, exclude), key)
             return
         self._ensure_thread()
         try:
-            self._queue.put_nowait((kind, build, exclude))
+            self._queue.put_nowait((kind, build, exclude, key))
             self._overflow_logged = False
         except queue.Full:
+            self._release(kind, key)
             if not self._overflow_logged:
                 self._overflow_logged = True
                 log.warning("notify %s: dropped (queue full)", kind)
@@ -640,9 +661,9 @@ class Notifier:
             item = self._queue.get()
             if item is None:
                 return
-            kind, build, exclude = item
+            kind, build, exclude, key = item
             try:
-                self._deliver(kind, build, self.targets_for(kind, exclude))
+                self._deliver_keyed(kind, build, self.targets_for(kind, exclude), key)
             except Exception as exc:  # noqa: BLE001 - keep sending later notices
                 log.warning("notify %s: failed (%s)", kind, type(exc).__name__)
 

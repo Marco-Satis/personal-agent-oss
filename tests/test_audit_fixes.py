@@ -1,4 +1,4 @@
-"""Fixes from the project audit of 01.12.2026 (F02, F03, F04, F11, F14, F15)."""
+"""Fixes from the project audit (F02, F03, F04, F11, F14, F15) and the deep audit (T-…) of 01.12.2026."""
 
 import json
 import os
@@ -163,3 +163,68 @@ def test_quota_reset_is_refused_outside_the_terminal():
         text = router._fixed("quota_reset")
         assert Guard.resets == expected, channel
         assert ("only in the terminal" in text) == (expected == 0)
+
+
+# --- T-18: a notice that did not go out does not block its key for an hour ------------------------------------
+
+def _keyed_notifier(tmp_path, run_thread):
+    from test_notify import HOOK, Clock, Hook, cfg, routes
+    from personal_agent.notify import DiscordTarget, Notifier
+
+    hook = Hook(fail=lambda text, n: n == 1)  # the first post fails, later ones go through
+    config = cfg(tmp_path, discord_webhook=HOOK, notify_routes=routes(alert="discord"))
+    clock = Clock()
+    return Notifier(config, {"discord": DiscordTarget(hook)}, clock=clock, run_thread=run_thread), hook, clock
+
+
+def test_a_failed_notice_frees_its_key_for_the_next_try(tmp_path):
+    from personal_agent.notify import watch_notice
+
+    notifier, hook, clock = _keyed_notifier(tmp_path, run_thread=False)
+    assert not notifier.send_now("alert", watch_notice("server down"), key="watch")
+    clock.now += 60
+    assert notifier.send_now("alert", watch_notice("server down"), key="watch")  # the retry goes out
+    clock.now += 60
+    assert notifier.send_now("alert", watch_notice("server down"), key="watch")  # delivered: the key holds again
+    assert len(hook.posts) == 2
+
+
+def test_a_queued_notice_that_fails_frees_its_key(tmp_path):
+    import time
+
+    from personal_agent.notify import watch_notice
+
+    notifier, hook, _ = _keyed_notifier(tmp_path, run_thread=True)
+    notifier.send("alert", watch_notice("server down"), key="watch")
+    deadline = time.monotonic() + 5
+    while (not hook.posts or ("alert", "watch") in notifier._keys) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    notifier.send("alert", watch_notice("server down"), key="watch")
+    notifier.close(5.0)
+    assert len(hook.posts) == 2
+
+
+# --- T-32: a broken web state does not stop serve -------------------------------------------------------------
+
+def test_serve_runs_on_and_warns_when_the_web_app_cannot_start(tmp_path, monkeypatch):
+    from personal_agent import server as server_mod
+    from personal_agent.web import listener
+
+    class Done:  # serve_forever returns at once, so serve() runs its whole start and stop
+        def serve_forever(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    def broken(agent):
+        raise ValueError("vapid.json is broken")
+
+    raised = []
+    monkeypatch.setattr(listener, "start_web_listener", broken)
+    monkeypatch.setattr(server_mod, "make_server", lambda agent: Done())
+    monkeypatch.setattr(server_mod.Agent, "escalate", lambda self, event: raised.append(event.key) or {})
+    config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "sessions", port=18787, web_port=18788,
+                    web_enabled=True, web_origin="https://agent.tailnet.example")
+    server_mod.serve(config)  # no exception: the agent itself keeps running
+    assert raised == ["web-start-failed"]

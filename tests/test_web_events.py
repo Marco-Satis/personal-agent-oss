@@ -5,8 +5,9 @@ import threading
 import time
 
 from test_web_approvals import app  # noqa: F401 - fixture
-from test_web_auth import call, fast_scrypt  # noqa: F401 - fixtures
+from test_web_auth import call, fast_scrypt, jar, set_up  # noqa: F401 - fixtures
 
+from personal_agent.web import auth
 from personal_agent.web import events as live
 from personal_agent.web.events import EventHub
 
@@ -105,3 +106,25 @@ def test_a_stream_ends_after_its_maximum_time(app, monkeypatch):
             assert time.monotonic() - started < 3
     finally:
         conn.close()
+
+
+def test_a_device_stream_gets_no_approval_events(app, monkeypatch):
+    """Tiefen-Audit T-02: approval ids open /approve/<id>, so only roles that may decide see them."""
+    server, base, config, inbox, owner = app
+    monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
+    _, _, _, headers = set_up(base, config, user="tablet")
+    auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["tablet"].update(role="device"))
+    device_conn, device = _stream(base, {"Cookie": jar(headers)})
+    owner_conn, owners = _stream(base, owner)
+    try:
+        _read_until(device, ": ping")
+        _read_until(owners, ": ping")  # both streams run before anything is published
+        entry = inbox.register("Write", 2, "x", 300)
+        server.RequestHandlerClass.web.events.publish("settings.changed", {"revision": 1, "keys": []})
+        lines = _read_until(device, "data:")
+        assert "event: settings.changed\n" in lines and "approval" not in "".join(lines) and entry.id not in "".join(lines)
+        lines = _read_until(owners, "data:")
+        assert "event: approval.new\n" in lines and entry.id in lines[-1]
+    finally:
+        device_conn.close()
+        owner_conn.close()
