@@ -624,7 +624,12 @@ def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
             print("note: PA_CHAT_DEVICES is off; /chat answers 404 until you switch it on and restart serve")
         return 0
     if args.devices_command == "revoke":
-        if store.revoke(args.name):
+        try:
+            revoked = store.revoke(args.name)
+        except (DeviceError, OSError) as exc:
+            print(f"devices: {exc}; the token still works", file=sys.stderr)
+            return 1
+        if revoked:
             print(f"device {args.name} revoked; its token no longer works")
             return 0
         print(f"no active device {args.name}", file=sys.stderr)

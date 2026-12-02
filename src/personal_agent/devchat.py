@@ -53,6 +53,7 @@ MAX_TEXT = 2000
 MAX_QUEUED = 5
 MAX_JOBS = 20
 JOB_TTL_S = 600
+STALE_JOB_S = 3600  # a job not done after an hour (5 queued turns of at most 10 min) is dropped (T-29)
 WAIT_S = 25.0
 MAX_PER_MIN = 10
 PIN_LIKE = re.compile(r"[0-9]{6,32}")
@@ -104,8 +105,10 @@ class DeviceStore:
         return {k: v for k, v in devices.items() if isinstance(v, dict)} if isinstance(devices, dict) else {}
 
     def _save(self, devices: dict) -> None:
+        """Raises when the file was not written: a revoked token must not keep working unnoticed (T-12)."""
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        write_private_json(self.state_dir, DEVICES_FILE, {"version": DEVICES_VERSION, "devices": devices})
+        if not write_private_json(self.state_dir, DEVICES_FILE, {"version": DEVICES_VERSION, "devices": devices}):
+            raise DeviceError(f"{DEVICES_FILE} could not be saved; nothing changed")
 
     def add(self, name: str) -> str:
         """A new token for a device name; shown once, only its hash is kept."""
@@ -252,7 +255,8 @@ class DeviceChat:
                 self._cond.wait(min(left, 1.0))
 
     def _expire(self, now: float) -> None:
-        for job_id in [j.id for j in self._jobs.values() if j.state == "done" and now - j.created > JOB_TTL_S]:
+        for job_id in [j.id for j in self._jobs.values()
+                       if now - j.created > (JOB_TTL_S if j.state == "done" else STALE_JOB_S)]:
             del self._jobs[job_id]
 
     # --- the worker ---
@@ -310,13 +314,19 @@ class DeviceChat:
                 return True
             try:
                 result = runtime.turn(job.text)
+                reply = "\n".join(reply_lines(result, runtime.parts.config_dir, prefix="", local_paths=False))
             except BridgeError as exc:
                 self._finish(job, self.t["error"].format(reason=type(exc).__name__))
                 return True
-            self._finish(job, "\n".join(reply_lines(result, runtime.parts.config_dir, prefix="",
-                                                    local_paths=False)))
+            except Exception as exc:  # noqa: BLE001 - every job ends, or 20 stuck ones block /chat (T-29)
+                log.warning("device turn failed: %s", type(exc).__name__)
+                self._finish(job, self.t["error"].format(reason=type(exc).__name__))
+                return True
+            self._finish(job, reply)
             return True
         finally:
+            if job.state != "done":  # interrupted before any reply: still end the job
+                self._finish(job, self.t["error"].format(reason="interrupted"))
             self._current = None
             self._last_turn = self.monotonic()
 

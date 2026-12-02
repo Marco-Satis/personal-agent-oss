@@ -262,3 +262,58 @@ def test_codes_in_the_subject_and_on_the_next_line_are_masked_on_telegram(tmp_pa
     assert "[code]" in overview and shown.count("[code]") == 2
     console, _ = svc.command(parse_mail_command(f"mail show {ref}"), "console")
     assert "731508" in console  # the owner's own terminal shows the mail as it is
+
+
+# --- T-12: a revoke that cannot be saved says so ---------------------------------------------------------------
+
+@root
+def test_a_revoke_that_cannot_be_saved_fails_and_the_cli_says_the_token_still_works(tmp_path, monkeypatch, capsys):
+    from personal_agent.cli import main
+    from personal_agent.devchat import DeviceError, DeviceStore
+
+    state = tmp_path / "state"
+    store = DeviceStore(state)
+    token = store.add("phone")
+    state.chmod(0o500)
+    try:
+        with pytest.raises(DeviceError, match="could not be saved"):
+            store.revoke("phone")
+        with pytest.raises(DeviceError, match="could not be saved"):
+            store.add("tablet")  # no token is shown that was never stored
+        monkeypatch.setenv("PA_STATE_DIR", str(state))
+        assert main(["devices", "revoke", "phone"]) == 1
+    finally:
+        state.chmod(0o700)
+    assert "the token still works" in capsys.readouterr().err
+    assert store.verify(token) == "phone"  # honest: nothing changed
+    assert store.revoke("phone") and store.verify(token) is None
+
+
+# --- T-29: every device job ends, stuck ones expire ------------------------------------------------------------
+
+def test_an_unexpected_turn_error_ends_the_job_and_old_jobs_expire(tmp_path):
+    from types import SimpleNamespace
+
+    from personal_agent import devchat
+    from personal_agent.devchat import DeviceChat, DeviceStore
+
+    class Broken:
+        router = SimpleNamespace(is_tier1=lambda text: True)
+        parts = SimpleNamespace(config_dir="/c")
+
+        def turn(self, text):
+            raise KeyError("surprise")
+
+    now = [1000.0]
+    config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "s", port=0, chat_devices=True)
+    chat = DeviceChat(config, DeviceStore(config.state_dir), lambda say: Broken(), has_login=lambda: True,
+                      monotonic=lambda: now[0])
+    code, payload = chat.submit("phone", "fokus")
+    assert code == 202 and chat.work_once(timeout=0.01)
+    code, body = chat.result("phone", payload["id"], 0)
+    assert code == 200 and "KeyError" in body["reply"]
+    for i in range(devchat.MAX_JOBS):  # jobs nobody runs (the worker is gone) fill the table
+        chat._jobs[f"stuck{i:011d}"] = devchat.Job(f"stuck{i:011d}", "phone", "x", now[0])
+    assert chat.submit("phone", "fokus")[0] == 429
+    now[0] += devchat.STALE_JOB_S + 1
+    assert chat.submit("phone", "fokus")[0] == 202  # an hour later the stuck jobs are gone
