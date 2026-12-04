@@ -700,3 +700,108 @@ def test_inbox_twice_and_special_sort_folder_names_are_config_errors():
                   {"sort_folder": "Entwurf"}):
         with pytest.raises(MailConfigError):
             config_for(account(**extra))
+
+
+# --- old mail in batches (mail sort --backlog, 04.12.) ------------------------------------------------------
+
+
+def _days_ago(days):
+    from datetime import timedelta
+    day = date.today() - timedelta(days=days)
+    return f"{day.day:02d}-{MONTHS[day.month - 1]}-{day.year} 08:12:00 +0100"
+
+
+def test_backlog_reads_old_inbox_mail_below_and_above_the_marks_and_changes_nothing(server, certs):
+    old, recent = _days_ago(30), _days_ago(0)
+    srv = server(folders={"INBOX": inbox(*(Msg(u, plain(subject=f"Alt {u}"), internaldate=old) for u in (1, 2, 3, 4)),
+                                         Msg(5, plain(subject="Neu"), internaldate=recent))})
+    cfg = config_for(account(port=srv.port, ca_file=certs.ca, sort_folder="Später", allow_sort=True))
+
+    def ask(**extra):
+        return handle({"protocol": 1, "command": "backlog", "account": "work", "days": 7, "limit": 2, **extra},
+                      cfg, time.monotonic())
+
+    first = ask()
+    assert first["ok"] and first["older"] == 4 and first["remaining"] == 4 and first["newest"] == 4
+    assert [r["uid"] for r in first["records"]] == [3, 4]  # the newest old mails first, the recent one never
+    assert first["asked_down"] == 3 and first["asked_up"] is None and first["uidnext"] == 6
+    second = ask(below=3, above=4, ceiling=6)
+    assert [r["uid"] for r in second["records"]] == [1, 2] and second["remaining"] == 2
+    srv.folders["INBOX"].messages.append(Msg(6, plain(subject="Spät alt"), internaldate=old))  # e.g. moved back by hand
+    third = ask(below=1, above=4, ceiling=7)
+    assert [r["uid"] for r in third["records"]] == [6] and third["asked_up"] == 6 and third["asked_down"] is None
+    assert all(m.flags == set() for m in srv.folders["INBOX"].messages)  # nothing marked as read
+    assert srv.violations == []
+    assert any(c.startswith("UID SEARCH BEFORE") for c in srv.commands)
+    assert not any(c.split()[0] in ("SELECT", "STORE", "MOVE", "COPY", "EXPUNGE", "APPEND", "CREATE")
+                   or c.startswith(("UID STORE", "UID MOVE")) for c in srv.commands)
+
+
+def test_backlog_needs_allow_sort_and_checks_its_fields(server, certs):
+    srv = server()
+    plain_cfg = config_for(account(port=srv.port, ca_file=certs.ca))
+    refused = handle({"protocol": 1, "command": "backlog", "account": "work"}, plain_cfg, time.monotonic())
+    assert refused["errors"] == [{"code": "sort_disabled"}] and srv.commands == []
+    cfg = config_for(account(port=srv.port, ca_file=certs.ca, sort_folder="Später", allow_sort=True))
+    for extra in ({"below": 0}, {"below": "5"}, {"below": True}, {"below": 2 ** 32}, {"limit": 501}, {"limit": 0},
+                  {"days": 61}, {"days": 0}, {"above": 5}, {"ceiling": 5}, {"above": 5, "ceiling": 5},
+                  {"above": -1, "ceiling": 5}, {"account": "other"}):
+        answer = handle({"protocol": 1, "command": "backlog", "account": "work", **extra}, cfg, time.monotonic())
+        assert answer["errors"] == [{"code": "bad_request"}], extra
+    assert srv.commands == []  # refused before any login
+
+
+def test_backlog_end_to_end_works_off_old_mail_in_batches_and_undo_brings_it_back(server, certs, tmp_path,
+                                                                                  monkeypatch):
+    from personal_agent import mail as mail_module
+    from personal_agent.config import Config
+    from personal_agent.mail import MailCache, MailService
+
+    old, recent = _days_ago(30), _days_ago(0)
+    news = plain(subject="Neue Angebote", sender="Shop <news@shop.example>", List_Id="<news.shop.example>")
+    srv = server(folders={"INBOX": inbox(Msg(1, news, internaldate=old),
+                                         Msg(2, plain(subject="Mahnung zur Rechnung 4711"), internaldate=old),
+                                         Msg(3, plain(), internaldate=old),
+                                         Msg(4, news, internaldate=old),
+                                         Msg(5, news, internaldate=recent))},
+                 modes={"sort"})
+    path = write_config(tmp_path / "mail.json", [account(port=srv.port, ca_file=certs.ca, sort_folder="Später",
+                                                         allow_sort=True)])
+    for name, value in (("HOME", str(tmp_path)), ("PA_STATE_DIR", str(tmp_path / "state")),
+                        ("PA_VAULT_DIR", str(tmp_path / "vault")), ("PA_MAIL_CONFIG", str(path))):
+        monkeypatch.setenv(name, value)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "vault").mkdir()
+    monkeypatch.setattr(mail_module, "BACKLOG_BATCH", 2)
+
+    def service():
+        config = Config.from_env()
+        return MailService(config, WorkerClient(path, 20, run_dir=tmp_path / "state" / "run"),
+                           MailCache(config.state_dir))
+
+    text, error = service().sort_backlog(dry_run=True)
+    assert not error, text
+    assert "work: 4 old mails in INBOX, 4 not yet looked at" in text and "flag 1 · later 2 · keep 1" in text
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 2, 3, 4, 5]  # the dry run changed nothing
+    text, error = service().sort_backlog(dry_run=False)
+    assert error and "PA_MAIL_SORT=on" in text
+
+    monkeypatch.setenv("PA_MAIL_SORT", "on")
+    first, error = service().sort_backlog(dry_run=False)
+    assert not error, first
+    assert "moved 1" in first and "2 old mails left" in first  # UIDs 3 (kept) and 4 (moved)
+    second, error = service().sort_backlog(dry_run=False)
+    assert not error, second
+    assert "flagged 1 · moved 1" in second and "last batch" in second
+    third, error = service().sort_backlog(dry_run=False)
+    assert not error and "nothing left" in third and "Undo" not in third, third
+    inbox_now = srv.folders["INBOX"].messages
+    assert [m.uid for m in inbox_now] == [2, 3, 5]  # the recent newsletter is left to the normal sort
+    assert inbox_now[0].flags == {"\\Flagged"} and len(srv.folders[LATER_WIRE].messages) == 2
+
+    run = second.splitlines()[-1].split()[-1]
+    text, error = service().sort_undo(run)
+    assert not error and "back in INBOX 1 · flag removed 1" in text
+    assert all(m.flags == set() for m in srv.folders["INBOX"].messages)  # nothing read, the flag gone
+    assert srv.violations == []
+    assert not any(c.split()[0] in ("EXPUNGE", "COPY", "DELETE", "APPEND") for c in srv.commands)

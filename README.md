@@ -750,6 +750,25 @@ run back to INBOX and takes the flags off again; undo works while `PA_MAIL_SORT`
 for the account and the same sort folder. At most 200 changes per account and run, of which at most 100 flags.
 Paused accounts are never logged in to, and a damaged undo log stops both sort and undo until it is checked by hand.
 
+Older mail sits outside that window. `personal-agent mail sort --backlog --dry-run` counts it per account with
+`allow_sort` (INBOX mail that arrived before the last `PA_MAIL_SORT_DAYS` days) and shows what the next batches
+would flag, move or keep, with the senders behind "later" (it looks at up to 500 mails per account and run).
+`personal-agent mail sort --backlog` sorts one batch of 100 per account and run through the same sort path (undo
+log, `mail undo <run>`, mails flagged by you are never moved). Old mail you have read or answered is not flagged.
+
+- **Where it stands** is kept in `mail-backlog.json` in the state folder (0600): first the batches go from the
+  newest old mail down; mail that was in the window when the backlog started and has become old since then is
+  taken next, oldest first. Mail that arrives later is left to the normal sort. A batch that stops halfway is
+  looked at again on the next run; mails that could not be read are passed over and counted.
+- **Starting over:** when the server renumbers INBOX (a new UIDVALIDITY) or the file cannot be read, the backlog
+  stops; `personal-agent mail sort --backlog --restart` starts again from the newest old mail, and mails decided
+  before may then be decided again.
+- **Limits:** the backlog has its own share of 12 worker starts per hour (two per batch), so the check in `serve`
+  keeps its share. Each batch that changes something takes one of the 200 undo entries. An INBOX with more than
+  about 100,000 old mails is beyond one search answer and stops with `protocol`.
+- Reading the old mail uses the read-only worker session (STATUS, EXAMINE, UID SEARCH BEFORE, FETCH with PEEK);
+  nothing is marked as read.
+
 ### Mail for your Claude sessions (MCP)
 
 `pa-mail` is a stdio MCP server for your own Claude Code sessions: `mail_list` and `mail_search` (the

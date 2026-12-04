@@ -766,6 +766,14 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
         print("mail is not configured (PA_MAIL_CONFIG)")
         return 2
     if args.mail_command == "sort":
+        if args.backlog or args.restart:
+            if args.refresh or (args.restart and (args.dry_run or not args.backlog)):
+                print("--backlog reads the mailbox itself (no --refresh); --restart goes with --backlog, "
+                      "not with --dry-run")
+                return 2
+            text, error = service.sort_backlog(dry_run=args.dry_run, restart=args.restart)
+            print(text)
+            return 1 if error else 0
         if args.dry_run:
             print(service.sort_preview(force=args.refresh))
             return 0
@@ -1001,6 +1009,10 @@ def build_parser() -> argparse.ArgumentParser:
                                                  "(needs PA_MAIL_SORT=on; --dry-run changes nothing)")
     mail_sort.add_argument("--dry-run", action="store_true", help="show what sorting would do")
     mail_sort.add_argument("--refresh", action="store_true", help="check the mailboxes first")
+    mail_sort.add_argument("--backlog", action="store_true",
+                           help="old INBOX mail (older than PA_MAIL_SORT_DAYS), one batch of 100 per run")
+    mail_sort.add_argument("--restart", action="store_true",
+                           help="with --backlog: forget where the backlog stands and start from the newest old mail")
     mail_undo = mail_sub.add_parser("undo", help="undo a sort run: mails back to INBOX, flags off")
     mail_undo.add_argument("run", nargs="?", help="the run id from mail sort (default: the latest)")
     return parser

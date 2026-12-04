@@ -100,6 +100,7 @@ MAX_BODY_ITEMS = 30
 MAX_BODY_CHARS = 20_000
 MAX_PER_FOLDER = 100
 MAX_DAYS = 60
+MAX_BACKLOG = 500  # records one backlog request returns (old INBOX mail, read only)
 BODY_PEEK_BYTES = 262_144
 MAX_PAREN_DEPTH = 16
 
@@ -124,7 +125,7 @@ ERROR_CODES = frozenset((
     "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing", "sort_folder_special",
     "sort_folder_changed",
 ))
-COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort")
+COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
 FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
@@ -768,8 +769,14 @@ def scan_folder(imap: GuardedIMAP, folder: str, deadline: Deadline, days: int, m
     typ, data = imap.uid("SEARCH", "SINCE", imap_date(today - timedelta(days=days)))
     if typ != "OK":
         raise WorkerFailure("protocol")
-    uids = parse_search(data)[-max_per_folder:]
+    result["records"], result["skipped"] = fetch_records(imap, parse_search(data)[-max_per_folder:], deadline)
+    return result
+
+
+def fetch_records(imap: GuardedIMAP, uids: list[int], deadline: Deadline) -> tuple[list[dict], int]:
+    """(records, skipped) for the given UIDs of the selected folder, headers only with PEEK."""
     records: list[dict] = []
+    skipped = 0
     for start in range(0, len(uids), FETCH_BATCH):
         batch = uids[start:start + FETCH_BATCH]
         imap.set_timeout(deadline.op_timeout())
@@ -779,11 +786,10 @@ def scan_folder(imap: GuardedIMAP, folder: str, deadline: Deadline, days: int, m
         found, conflicts = collect_fetch(data, set(batch))
         for uid in batch:
             if uid not in found or uid in conflicts:
-                result["skipped"] += 1
+                skipped += 1
                 continue
             records.append(message_record(uid, found[uid]))
-    result["records"] = records
-    return result
+    return records, skipped
 
 
 def scan_account(account: MailAccount, deadline: Deadline, days: int, max_per_folder: int, today: date,
@@ -1345,6 +1351,62 @@ def _unsort(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     return {"ok": not errors, "errors": errors, **result}
 
 
+def _optional_uid(request: dict, key: str, low: int) -> int | None:
+    value = request.get(key)
+    if value is not None and (type(value) is not int or not low <= value < 2 ** 32):
+        raise WorkerFailure("bad_request")
+    return value
+
+
+def _backlog(request: dict, config: ConnectorConfig, deadline: Deadline, today: date) -> dict:
+    """Old INBOX mail of one sort account, read only (STATUS, EXAMINE, UID SEARCH BEFORE, FETCH with
+    PEEK). Old means: arrived before `days` days ago (the complement of the scan window). Up to
+    `limit` records: first the old UIDs between `above` and `ceiling` (mail that became old since the
+    backlog started), oldest first, then the old UIDs below `below`, newest first. The answer names
+    the UIDs it was asked to look at (asked_up, asked_down) so the caller can move its marks past
+    mails that could not be read."""
+    roots = _forbidden_roots(request)
+    account = _sort_account(request, config)
+    days = _int_field(request, "days", 1, MAX_DAYS, 7)
+    limit = _int_field(request, "limit", 1, MAX_BACKLOG, 100)
+    below = _optional_uid(request, "below", 1)
+    above = _optional_uid(request, "above", 0)
+    ceiling = _optional_uid(request, "ceiling", 1)
+    if (above is None) != (ceiling is None) or (above is not None and above >= ceiling):
+        raise WorkerFailure("bad_request")
+    result: dict = {"account": account.name, "code": "ok", "uidvalidity": None, "uidnext": None, "older": 0,
+                    "newest": 0, "remaining": 0, "asked_up": None, "asked_down": None, "records": [], "skipped": 0}
+    imap = None
+    try:
+        context = tls_context(read_ca_file(account.ca_file, roots))
+        imap = connect(account, context, deadline)
+        imap.set_timeout(deadline.op_timeout())
+        typ, data = imap.status(quote_mailbox("INBOX"), "(UIDNEXT UIDVALIDITY)")
+        if typ != "OK":
+            raise WorkerFailure("folder_missing")
+        result["uidnext"] = parse_status(data, "INBOX").get("UIDNEXT")
+        result["uidvalidity"] = _examine(imap, "INBOX", deadline)
+        imap.set_timeout(deadline.op_timeout())
+        typ, data = imap.uid("SEARCH", "BEFORE", imap_date(today - timedelta(days=days)))
+        if typ != "OK":
+            raise WorkerFailure("protocol")
+        uids = parse_search(data)
+        up = [u for u in uids if above is not None and above < u < ceiling]
+        down = [u for u in uids if (below is None or u < below) and (above is None or u <= above)]
+        up_asked = up[:limit]
+        down_asked = down[-(limit - len(up_asked)):] if limit > len(up_asked) else []
+        result.update(older=len(uids), newest=uids[-1] if uids else 0, remaining=len(up) + len(down),
+                      asked_up=up_asked[-1] if up_asked else None, asked_down=down_asked[0] if down_asked else None)
+        result["records"], result["skipped"] = fetch_records(imap, sorted(up_asked + down_asked), deadline)
+    except Exception as exc:  # noqa: BLE001 - the code only, never the text
+        result["code"] = error_code(exc)
+        result["records"] = []
+    finally:
+        close_quietly(imap)
+    errors = [] if result["code"] == "ok" else [{"account": account.name, "code": result["code"]}]
+    return {"ok": not errors, "errors": errors, **result}
+
+
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
            clock=time.monotonic) -> dict:
     """One request -> one response dict (protocol, ok, errors, ...)."""
@@ -1370,6 +1432,8 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
             body = _sort(request, config, deadline)
         elif command == "unsort":
             body = _unsort(request, config, deadline)
+        elif command == "backlog":
+            body = _backlog(request, config, deadline, today or date.today())
         else:
             body = _bodies(request, config, deadline)
     except WorkerFailure as exc:

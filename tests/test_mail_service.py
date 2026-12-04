@@ -824,3 +824,121 @@ def test_sort_leaves_older_mail_and_mail_without_date_alone(config, monkeypatch)
             Config.from_env()
     monkeypatch.setenv("PA_MAIL_SORT_DAYS", "30")
     assert Config.from_env().mail_sort_days == 30
+
+
+class BacklogWorker(SortWorker):
+    """SortWorker plus a backlog answer for webde1 that follows the worker's protocol."""
+
+    def __init__(self, records, uidvalidity=7, uidnext=50, skip=(), **kw):
+        super().__init__(**kw)
+        self.records, self.validity, self.uidnext, self.skip = records, uidvalidity, uidnext, set(skip)
+
+    def call(self, command, payload, timeout_s=None):
+        if command == "backlog":
+            self.calls.append((command, payload))
+            uids = sorted(r["uid"] for r in self.records)
+            below, above, ceiling = payload.get("below"), payload.get("above"), payload.get("ceiling")
+            up = [u for u in uids if above is not None and above < u < ceiling]
+            down = [u for u in uids if (below is None or u < below) and (above is None or u <= above)]
+            up_asked = up[:payload["limit"]]
+            room = payload["limit"] - len(up_asked)
+            down_asked = down[-room:] if room else []
+            asked = set(up_asked + down_asked)
+            return {"ok": True, "errors": [], "account": payload["account"], "code": "ok",
+                    "uidvalidity": self.validity, "uidnext": self.uidnext, "older": len(uids),
+                    "newest": uids[-1] if uids else 0, "remaining": len(up) + len(down),
+                    "asked_up": up_asked[-1] if up_asked else None,
+                    "asked_down": down_asked[0] if down_asked else None,
+                    "records": [r for r in self.records if r["uid"] in asked and r["uid"] not in self.skip],
+                    "skipped": len(asked & self.skip)}
+        return super().call(command, payload, timeout_s)
+
+
+def old_records():
+    return [record(10, "Newsletter alt", sender="news@shop.example", lst=True, date=NOW - 40 * 86400),
+            record(11, "Mahnung alt", sender="bill@shop.example", date=NOW - 30 * 86400),
+            record(12, "Hallo alt", sender="bob@example.org", date=NOW - 20 * 86400),
+            record(13, "Rechnung gelesen", sender="bill@shop.example", seen=True, date=NOW - 20 * 86400)]
+
+
+def backlog_marks(config):
+    return json.loads((config.state_dir / "mail-backlog.json").read_text())["accounts"]
+
+
+def test_backlog_only_touches_sort_accounts_and_stops_when_the_folder_ids_change(config, monkeypatch):
+    worker = BacklogWorker(old_records(), sortable=("webde1",))
+    svc = sort_service(config, monkeypatch, worker)
+    text, error = svc.sort_backlog(dry_run=True)
+    assert not error and "webde1: 4 old mails in INBOX, 4 not yet looked at" in text
+    assert "flag 1 · later 1 · keep 2" in text and "webde2" not in text  # a read invoice is not flagged again
+    assert [p["account"] for c, p in worker.calls if c == "backlog"] == ["webde1"]
+    assert all(p["days"] == 7 and p["limit"] == 500 and "below" not in p for c, p in worker.calls if c == "backlog")
+    assert not (config.state_dir / "mail-backlog.json").exists()  # the dry run notes nothing
+    text, error = svc.sort_backlog(dry_run=False)
+    assert not error and "flagged 1 · moved 1" in text and "last batch" in text
+    assert backlog_marks(config)["webde1"] == {"uidvalidity": 7, "below": 10, "top": 13, "ceiling": 50}
+    assert svc._load_sort_state()[1].get("webde1", {"uids": []})["uids"] == []  # old mail leaves the list (B1)
+    spawns = json.loads((config.state_dir / "mail-cache.json").read_text())["limits"]["spawns"]
+    assert {origin for _, origin in spawns} == {"backlog"}  # its own share, never the check's (B6)
+    worker.validity = 8  # the server renumbered INBOX: the marks mean nothing now
+    text, error = svc.sort_backlog(dry_run=False)
+    assert error and "ids changed" in text and "--restart" in text
+    text, error = svc.sort_backlog(dry_run=False, restart=True)
+    assert not error and "Started over" in text and backlog_marks(config)["webde1"]["uidvalidity"] == 8
+    sorts = [p for c, p in worker.calls if c == "sort"]
+    assert sorts[0]["flag"] == [11] and sorts[0]["later"] == [10]
+
+
+def test_backlog_takes_mail_that_became_old_later_and_passes_unreadable_mail(config, monkeypatch):
+    monkeypatch.setattr("personal_agent.mail.BACKLOG_BATCH", 2)
+    worker = BacklogWorker(old_records()[:2], skip=(10,))
+    svc = sort_service(config, monkeypatch, worker)
+    text, error = svc.sort_backlog(dry_run=False)
+    assert not error and "1 could not be read" in text and "last batch" in text
+    assert backlog_marks(config)["webde1"]["below"] == 10  # past the unreadable one, never stuck (B3/B4)
+    worker.records = old_records()[:2] + [record(30, "Newsletter jetzt alt", sender="news@shop.example", lst=True,
+                                                 date=NOW - 9 * 86400)]
+    text, error = svc.sort_backlog(dry_run=False)
+    assert not error and "moved 1" in text  # uid 30 arrived after the start and is old now (B2)
+    assert [p["later"] for c, p in worker.calls if c == "sort"][-1] == [30]
+    assert backlog_marks(config)["webde1"]["top"] == 30
+    text, error = svc.sort_backlog(dry_run=False)
+    assert not error and "nothing left" in text
+
+
+def test_backlog_keeps_its_mark_when_a_batch_stops(config, monkeypatch):
+    stopped = {"ok": False, "errors": [{"account": "webde1", "code": "protocol"}], "account": "webde1",
+               "folder": "Später", "flagged": [11], "moved": [], "later_uidvalidity": None, "skipped": 0,
+               "code": "protocol"}
+    worker = BacklogWorker(old_records(), sort_answers=[stopped], sortable=("webde1",))
+    svc = sort_service(config, monkeypatch, worker)
+    text, error = svc.sort_backlog(dry_run=False)
+    assert error and "stopped" in text and backlog_marks(config) == {}  # the mark did not move
+    text, error = svc.sort_backlog(dry_run=False)
+    assert not error and [p for c, p in worker.calls if c == "sort"][-1]["flag"] == []  # 11 was decided
+
+
+def test_backlog_skips_paused_accounts_and_needs_the_switch_for_real(config, monkeypatch):
+    from personal_agent.mail import config_stamp
+
+    worker = BacklogWorker(old_records())
+    text, error = service(config, worker).sort_backlog(dry_run=False)
+    assert error and "PA_MAIL_SORT=on" in text and worker.calls == []
+    svc = sort_service(config, monkeypatch, worker)
+    svc.cache.record_logins({"accounts": [{"name": "webde1", "error": "auth"}]}, config_stamp(config.mail_config))
+    text, error = svc.sort_backlog(dry_run=False)
+    assert "webde1: paused" in text and not any(c in ("backlog", "sort") and p.get("account") == "webde1"
+                                                for c, p in worker.calls)
+
+
+def test_a_damaged_backlog_mark_stops_until_restart(config, monkeypatch):
+    (config.state_dir / "mail-backlog.json").write_text('{"version": 1, "accounts": {"webde1": {"below": "x"}}}')
+    os.chmod(config.state_dir / "mail-backlog.json", 0o600)
+    worker = BacklogWorker(old_records())
+    svc = sort_service(config, monkeypatch, worker)
+    for dry in (True, False):
+        text, error = svc.sort_backlog(dry_run=dry)
+        assert error and "cannot be read" in text
+    assert not any(c == "backlog" for c, _ in worker.calls)
+    text, error = svc.sort_backlog(dry_run=False, restart=True)
+    assert not error and "Started over" in text

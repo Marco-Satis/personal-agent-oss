@@ -82,9 +82,10 @@ TELEGRAM_SPAWNS_PER_HOUR = 10
 MCP_SPAWNS_PER_HOUR = 10   # a Claude session through the pa-mail MCP: its own share, never all of them
 POLL_SPAWNS_PER_HOUR = 12  # the mail check in serve (at most every 5 minutes)
 SORT_SPAWNS_PER_HOUR = 12  # sorting after each check in serve (only when new mail waits)
-ORIGINS = ("console", "telegram", "mcp", "poll", "sort")
+BACKLOG_SPAWNS_PER_HOUR = 12  # mail sort --backlog: two starts per batch, never the check's share
+ORIGINS = ("console", "telegram", "mcp", "poll", "sort", "backlog")
 SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR, "poll": POLL_SPAWNS_PER_HOUR,
-              "sort": SORT_SPAWNS_PER_HOUR}
+              "sort": SORT_SPAWNS_PER_HOUR, "backlog": BACKLOG_SPAWNS_PER_HOUR}
 DESCRIBE_RETRY_S = 600.0   # a failed describe is asked again after 10 minutes, a good one when the config changes
 
 SHOW_CHARS_CONSOLE = 4000
@@ -103,6 +104,12 @@ SORT_LOG_CAP = 4 * 1024 * 1024
 SORT_MAX = 200                    # changes per account and run (the worker's cap); the rest waits for the next run
 SORT_FLAG_MAX = SORT_MAX // 2     # flags never take every place: automated mail still gets sorted
 HANDLED_MAX = 5000                # INBOX UIDs per account the sorter has decided on (never decided again)
+BACKLOG_BATCH = SORT_FLAG_MAX     # old mails per account and backlog run: every planned change fits one run
+BACKLOG_PREVIEW = 500             # old mails one backlog dry run looks at per account (the worker's cap)
+BACKLOG_STATE = "mail-backlog.json"  # where the backlog stands per account (its own file: sorting never resets it)
+BACKLOG_STATE_CAP = 64 * 1024
+if BACKLOG_BATCH > SORT_FLAG_MAX:  # a batch must fit one sort run, else waiting changes would be passed over
+    raise RuntimeError("BACKLOG_BATCH must not exceed SORT_FLAG_MAX")
 PAUSED_TEXT = "login refused earlier: the account is paused until the mail config file is renewed"
 _RUN_RE = re.compile(r"[0-9a-f]{6}")
 SORT_HINTS = {
@@ -1248,6 +1255,8 @@ class MailService:
 
     @staticmethod
     def _add_handled(handled: dict[str, dict], account: str, uidvalidity: int, uids: list[int]) -> None:
+        if not uids:  # nothing decided (e.g. a stale run): never reset the decisions of another folder state
+            return
         item = handled.get(account)
         if not item or item["uidvalidity"] != uidvalidity:
             item = handled[account] = {"uidvalidity": uidvalidity, "uids": []}
@@ -1307,6 +1316,214 @@ class MailService:
             lines.append(f"Undo: personal-agent mail undo {run}" if saved else
                          "WARNING: the undo log could not be saved; undo is not possible for this run")
         return "\n".join(lines), failed or not saved
+
+    # --- old mail (backlog): INBOX mail older than PA_MAIL_SORT_DAYS, in batches ---
+
+    def _load_backlog(self) -> dict[str, dict] | None:
+        """{account: {uidvalidity, below, top, ceiling}}; None when the file exists but cannot be read
+        (then the backlog stops: starting over would decide old mails again)."""
+        data = read_private_json(self.config.state_dir, BACKLOG_STATE, BACKLOG_STATE_CAP, 1)
+        if data is None:
+            return {} if not os.path.lexists(self.config.state_dir / BACKLOG_STATE) else None
+        out: dict[str, dict] = {}
+        raw = data.get("accounts")
+        for name, item in list(raw.items())[:20] if isinstance(raw, dict) else ():
+            if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(item, dict):
+                return None
+            values = {key: _uid_value(item.get(key)) for key in ("uidvalidity", "below", "ceiling")}
+            top = item.get("top")
+            if None in values.values() or type(top) is not int or not 0 <= top < values["ceiling"]:
+                return None
+            out[name] = {**values, "top": top}
+        return out
+
+    def _save_backlog(self, marks: dict[str, dict]) -> bool:
+        return write_private_json(self.config.state_dir, BACKLOG_STATE, {"version": 1, "accounts": marks},
+                                  prefix=".mail-backlog-")
+
+    def sort_backlog(self, dry_run: bool = True, restart: bool = False) -> tuple[str, bool]:
+        """Old INBOX mail (arrived before the last PA_MAIL_SORT_DAYS days) of the accounts with
+        allow_sort. The dry run counts what the next batches would do (up to BACKLOG_PREVIEW mails per
+        account); the real run sorts one batch of BACKLOG_BATCH per account through the same sort path
+        (undo log, decided mails). mail-backlog.json remembers where it stands: first from the newest
+        old mail down, later also mail that became old since the start. restart forgets that mark."""
+        if not dry_run and not self.config.mail_sort:
+            return ("sorting the mailbox is off (PA_MAIL_SORT=on switches it on); "
+                    "mail sort --backlog --dry-run shows what it would do"), True
+        if self.problem or self.worker is None:
+            return f"not sorted: {self.problem or 'mail worker unavailable'}", True
+        sortable = self.sortable_accounts()
+        if sortable is None:
+            return "not sorted: the account settings could not be read (describe)", True
+        days = self.config.mail_sort_days
+        lines = [f"Old mail {'dry run' if dry_run else 'run'} (INBOX mail that arrived before the last {days} days; "
+                 f"{'nothing was changed' if dry_run else 'one batch per account'})"]
+        if not sortable:
+            lines.append("No account has allow_sort: nothing to look at.")
+            return "\n".join(lines), False
+        if dry_run:  # reads only: no lock, so the check in serve is never held up
+            state, marks = self._load_sort_state(), self._load_backlog()
+            if state is None or marks is None:
+                return self._damaged_log() if state is None else self._damaged_backlog(), True
+            paused = self._paused_now()
+            if paused is None:
+                return "not looked at: the mail cache cannot be read", True
+            failed = False
+            for account in sorted(sortable):
+                text, problem = self._backlog_one(account, "", True, state[0], state[1], marks, paused)
+                lines.extend(text)
+                failed = failed or problem
+            return "\n".join(lines), failed
+        failed = False
+        with self._sort_lock():
+            state, marks = self._load_sort_state(), self._load_backlog()
+            if state is None:
+                return self._damaged_log(), True
+            if marks is None:
+                if not restart:
+                    return self._damaged_backlog(), True
+                marks = {}
+            entries, handled = state
+            paused = self._paused_now()
+            if paused is None:
+                return "not sorted: the mail cache cannot be read", True
+            if restart:
+                for account in sortable:
+                    marks.pop(account, None)
+                if not self._save_backlog(marks):
+                    return "not sorted: the backlog mark cannot be saved", True
+                lines.append("Started over: the newest old mail comes first again; mails decided before may be "
+                             "decided again")
+            ids = {e["id"] for e in entries}
+            run = os.urandom(3).hex()
+            while run in ids:
+                run = os.urandom(3).hex()
+            try:
+                for account in sorted(sortable):
+                    text, problem = self._backlog_one(account, run, False, entries, handled, marks, paused)
+                    lines.extend(text)
+                    failed = failed or problem
+            finally:
+                saved = self._save_sort_state(entries, handled)
+                saved = self._save_backlog(marks) and saved
+        if any(e["id"] == run for e in entries):
+            lines.append(f"Undo: personal-agent mail undo {run}")
+        if not saved:
+            lines.append("WARNING: the undo log or the backlog mark could not be saved; check them before the "
+                         "next run")
+        return "\n".join(lines), failed or not saved
+
+    def _damaged_backlog(self) -> str:
+        return (f"the backlog mark {self.config.state_dir / BACKLOG_STATE} cannot be read; nothing was changed. "
+                "mail sort --backlog --restart starts over (mails decided before may be decided again)")
+
+    def _backlog_one(self, account: str, run: str, dry_run: bool, entries: list[dict],
+                     handled: dict[str, dict], marks: dict[str, dict], paused: set[str]) -> tuple[list[str], bool]:
+        shown = self._label(account)
+        if account in paused:
+            return [f"{shown}: paused (login refused), not looked at"], False
+        mark = marks.get(account)
+        why = self._reserve_start("backlog")
+        if why:
+            return [f"{shown}: not looked at ({why})"], True
+        limit = BACKLOG_PREVIEW if dry_run else BACKLOG_BATCH
+        payload: dict = {"account": account, "days": self.config.mail_sort_days, "limit": limit,
+                         "forbidden_roots": self.forbidden_roots()}
+        if mark:
+            payload.update(below=mark["below"], above=mark["top"], ceiling=mark["ceiling"])
+        try:
+            answer = self.worker.call("backlog", payload)
+        except WorkerError as exc:
+            return [f"{shown}: not looked at ({exc.code})"], True
+        errors = answer.get("errors") or []
+        code = next((_code(e.get("code")) for e in errors if isinstance(e, dict)), None) if errors else None
+        self._note_login(account, code)
+        if code:
+            return [f"{shown}: stopped: {PAUSED_TEXT if code in PAUSE_CODES else SORT_HINTS.get(code, code)}"], True
+        validity = _uid_value(answer.get("uidvalidity"))
+        if validity is None:
+            return [f"{shown}: stopped: the server named no folder id"], True
+        if mark and mark["uidvalidity"] != validity:
+            return [f"{shown}: the INBOX ids changed since the last batch, nothing was changed; "
+                    "mail sort --backlog --restart starts over (mails decided before may be decided again)"], True
+        older = _count(answer.get("older"), 2 ** 32) or 0
+        remaining = _count(answer.get("remaining"), 2 ** 32) or 0
+        asked_up, asked_down = _uid_value(answer.get("asked_up")), _uid_value(answer.get("asked_down"))
+        raw = answer.get("records")
+
+        def asked(uid: int) -> bool:  # only what was asked for (review H6)
+            up = asked_up is not None and mark is not None and mark["top"] < uid <= asked_up
+            down = asked_down is not None and uid >= asked_down and (mark is None or uid < mark["below"])
+            return up or down
+
+        records = [r for r in (clean_record(x) for x in (raw[:limit] if isinstance(raw, list) else ())) if r
+                   and asked(r["uid"])]
+        keep = self.config.mail_keep_senders
+        plan: list[tuple[MessageMeta, str]] = []
+        for r in records:
+            meta = MessageMeta(ref="", account=account, folder="INBOX", uidvalidity=validity, uid=r["uid"],
+                               date=r["date"], from_name=r["from_name"], from_addr=r["from_addr"],
+                               subject=r["subject"], seen=r["seen"], answered=r["answered"], is_list=r["list"],
+                               is_auto=r["auto"], size=r["size"])
+            if self._is_handled(handled, meta):
+                continue
+            action = sort_action(classify(meta.subject, is_list=meta.is_list, is_auto=meta.is_auto),
+                                 meta.from_addr, keep)
+            if action == "flag" and (meta.seen or meta.answered):
+                action = "keep"  # old mail the owner has read or answered is not flagged again (review H3)
+            plan.append((meta, action))
+        counts = Counter(action for _, action in plan)
+        looked = (1 if asked_up is not None else 0) + (1 if asked_down is not None else 0)
+        skipped = _count(answer.get("skipped"), 10_000) or 0
+        head = f"{shown}: {older} old mails in INBOX, {remaining} not yet looked at"
+        if dry_run:
+            lines = [head]
+            if records or skipped:
+                lines.append(f"  next {len(records) + skipped}: flag {counts['flag']} · later {counts['later']} · "
+                             f"keep {counts['keep']}" + (f" · {len(records) - len(plan)} decided before"
+                                                         if len(plan) < len(records) else "")
+                             + (f" · {skipped} unreadable" if skipped else ""))
+            later = Counter((m.from_addr or m.from_name or "?").lower() for m, action in plan if action == "later")
+            lines.extend(f"  {count:>4}  {clean_line(sender, 60)}" for sender, count in later.most_common(15))
+            if len(later) > 15:
+                lines.append(f"  … {len(later) - 15} more senders")
+            return lines, False
+        if not looked:
+            if not mark:  # no old mail yet: remember where INBOX stands, later old mail comes from above
+                ceiling = _uid_value(answer.get("uidnext")) or 1
+                marks[account] = {"uidvalidity": validity, "below": 1, "top": 0, "ceiling": ceiling}
+            return [head, "  nothing left: the old mail of this account is done"], False
+        job = {"uidvalidity": validity, "flag": [m.uid for m, a in plan if a == "flag"],
+               "later": [m.uid for m, a in plan if a == "later"]}
+        lines, problem = [head], False
+        if job["flag"] or job["later"]:
+            text, problem = self._sort_one(run, account, job, entries, handled, "backlog")
+            lines.append("  " + text)
+        else:
+            lines.append(f"  nothing to change in these {len(records) + skipped}")
+        if skipped:
+            lines.append(f"  {skipped} could not be read and are passed over")
+        if problem:  # a stopped batch is looked at again; its decided mails stay in the decided list
+            return lines, True
+        if not mark:
+            newest = _uid_value(answer.get("newest")) or 0
+            ceiling = _uid_value(answer.get("uidnext")) or newest + 1
+            mark = marks[account] = {"uidvalidity": validity, "below": 2 ** 32 - 1, "top": newest,
+                                     "ceiling": max(ceiling, newest + 1)}
+        if asked_down is not None:
+            mark["below"] = min(mark["below"], asked_down)
+        if asked_up is not None:
+            mark["top"] = max(mark["top"], min(asked_up, mark["ceiling"] - 1))
+        # the marks now keep these mails out of every later batch, and the window of the normal sort never
+        # reaches them: they leave the decided list, so old mail cannot push out the window's decisions (B1)
+        cutoff = self.clock() - (self.config.mail_sort_days + 2) * 86400
+        gone = {r["uid"] for r in records if r["date"] is None or r["date"] < cutoff}
+        item = handled.get(account)
+        if gone and item and item["uidvalidity"] == validity:
+            item["uids"] = [u for u in item["uids"] if u not in gone]
+        left = max(0, remaining - len(records) - skipped)
+        lines.append(f"  {left} old mails left for the next runs" if left else "  that was the last batch of old mail")
+        return lines, False
 
     def _sort_one(self, run: str, account: str, job: dict, entries: list[dict],
                   handled: dict[str, dict], origin: str = "console") -> tuple[str, bool]:

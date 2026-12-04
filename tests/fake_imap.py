@@ -332,10 +332,11 @@ class FakeIMAP:
         if sub == "SEARCH":
             parts = args.split()
             chosen = uids
-            if len(parts) == 2 and parts[0].upper() == "SINCE":
+            if len(parts) == 2 and parts[0].upper() in ("SINCE", "BEFORE"):
                 day, mon, year = parts[1].split("-")
-                since = datetime(int(year), MONTHS.index(mon) + 1, int(day)).date()
-                chosen = [m.uid for m in folder.messages if self._date(m) >= since]
+                edge = datetime(int(year), MONTHS.index(mon) + 1, int(day)).date()
+                after = parts[0].upper() == "SINCE"
+                chosen = [m.uid for m in folder.messages if (self._date(m) >= edge) == after]
             self._send(conn, ("* SEARCH" + "".join(f" {u}" for u in chosen) + "\r\n").encode())
             self._ok(conn, tag)
             return True
