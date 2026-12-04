@@ -80,8 +80,10 @@ SCAN_GAP_S = 60.0
 SPAWNS_PER_HOUR = 30
 TELEGRAM_SPAWNS_PER_HOUR = 10
 MCP_SPAWNS_PER_HOUR = 10   # a Claude session through the pa-mail MCP: its own share, never all of them
-ORIGINS = ("console", "telegram", "mcp")
-SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR}
+POLL_SPAWNS_PER_HOUR = 12  # the mail check in serve (at most every 5 minutes)
+ORIGINS = ("console", "telegram", "mcp", "poll")
+SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR, "poll": POLL_SPAWNS_PER_HOUR}
+DESCRIBE_RETRY_S = 600.0   # a failed describe is asked again after 10 minutes, a good one when the config changes
 
 SHOW_CHARS_CONSOLE = 4000
 SHOW_CHARS_TELEGRAM = 1500
@@ -504,9 +506,11 @@ def validate_cache(data: object) -> dict:
     if isinstance(limits, dict):
         spawns = limits.get("spawns")
         for entry in spawns[-200:] if isinstance(spawns, list) else ():
+            # an origin this version does not know (a newer one wrote it) still counts, as "console":
+            # dropping it would let that origin start the worker again and again (review M1)
             if isinstance(entry, list) and len(entry) == 2 and _number(entry[0]) is not None \
-                    and entry[1] in ORIGINS:
-                result["limits"]["spawns"].append([float(entry[0]), entry[1]])
+                    and isinstance(entry[1], str):
+                result["limits"]["spawns"].append([float(entry[0]), entry[1] if entry[1] in ORIGINS else "console"])
         scans = limits.get("scans")
         for name, at in scans.items() if isinstance(scans, dict) else ():
             if isinstance(name, str) and NAME_RE.fullmatch(name) and _number(at) is not None:
@@ -593,8 +597,8 @@ class MailCache:
 
         Returns (allowed, accounts that may be scanned now). Not allowed: more than
         SPAWNS_PER_HOUR starts in the last hour (TELEGRAM_SPAWNS_PER_HOUR from Telegram,
-        MCP_SPAWNS_PER_HOUR from a Claude session), or every named account was scanned less than
-        SCAN_GAP_S ago."""
+        MCP_SPAWNS_PER_HOUR from a Claude session, POLL_SPAWNS_PER_HOUR from the mail check), or every
+        named account was scanned less than SCAN_GAP_S ago."""
         origin = origin if origin in SUB_LIMITS else "console"
         now = self.clock()
         with self._locked():
@@ -812,8 +816,9 @@ class MailService:
         self.problem = problem
         self.clock = clock
         self._since = since
-        self._addresses: dict[str, str] = {}
-        self._addresses_stamp: str | None = None
+        self._described: list[tuple[str, str | None]] | None = None
+        self._described_stamp: str | None = None
+        self._described_at = 0.0
 
     def __repr__(self) -> str:
         return "MailService()"
@@ -829,29 +834,37 @@ class MailService:
 
     # --- helpers ---
 
-    def account_addresses(self) -> dict[str, str]:
-        """{name: the account's own address} from the mail config through the worker's describe (no login),
-        asked again only when the connector file changes. Accounts are named to the owner by address (bb64)."""
+    def described(self) -> list[tuple[str, str | None]] | None:
+        """[(account name, its own address or None)] from the mail config through the worker's describe
+        (no login), or None when unavailable. Asked once per state of the connector file (also when no
+        account has an address), after a failure again only after DESCRIBE_RETRY_S (review N5)."""
         stamp = config_stamp(self.config.mail_config)
-        if stamp == self._addresses_stamp and self._addresses:
-            return dict(self._addresses)
+        now = self.clock()
+        if stamp is not None and stamp == self._described_stamp and (
+                self._described is not None or 0 <= now - self._described_at < DESCRIBE_RETRY_S):
+            return None if self._described is None else list(self._described)
         if self.worker is None or self.problem:
-            return dict(self._addresses)
+            return None
+        self._described_stamp, self._described_at, self._described = stamp, now, None
         try:
-            described = self.worker.call("describe", {})
+            answer = self.worker.call("describe", {})
         except WorkerError as exc:
-            log.warning("mail: account addresses unavailable (%s)", exc.code)
-            return dict(self._addresses)
-        addresses: dict[str, str] = {}
-        for item in described.get("accounts") or []:
-            if not isinstance(item, dict):
+            log.warning("mail: account names unavailable (%s)", exc.code)
+            return None
+        accounts: list[tuple[str, str | None]] = []
+        for item in (answer.get("accounts") or [])[:MAX_ACCOUNTS]:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) \
+                    or not NAME_RE.fullmatch(item["name"]):
                 continue
-            name, address = item.get("name"), item.get("address")
-            if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(address, str) \
-                    and len(address) <= 254 and ADDRESS_RE.fullmatch(address):
-                addresses[name] = address
-        self._addresses, self._addresses_stamp = addresses, stamp
-        return dict(addresses)
+            address = item.get("address")
+            ok = isinstance(address, str) and len(address) <= 254 and ADDRESS_RE.fullmatch(address)
+            accounts.append((item["name"], address if ok else None))
+        self._described = accounts
+        return list(accounts)
+
+    def account_addresses(self) -> dict[str, str]:
+        """{name: the account's own address}. Accounts are named to the owner by address (bb64)."""
+        return {name: address for name, address in self.described() or [] if address}
 
     def forbidden_roots(self) -> list[str]:
         roots = [self.config.vault_path, self.config.state_dir]
@@ -947,12 +960,10 @@ class MailService:
         if paused and not set(paused) <= set(known):
             # the cache does not know every account yet: ask the worker for the names (no login),
             # otherwise the first full scan would log in to a paused account again
-            try:
-                described = self.worker.call("describe", {})
-            except WorkerError as exc:
-                return view, f"({as_of}; refresh failed: {exc.code})"
-            names = [a["name"] for a in described.get("accounts") or []
-                     if isinstance(a, dict) and isinstance(a.get("name"), str) and NAME_RE.fullmatch(a["name"])]
+            described = self.described()
+            if described is None:
+                return view, f"({as_of}; refresh failed: account names unavailable)"
+            names = [name for name, _ in described]
         candidates = [name for name in names if name not in paused]
         if names and not candidates:
             return view, f"({as_of}; {pause_note})"
@@ -1417,13 +1428,16 @@ class MailService:
             text += f" · stopped: {hint}; run mail undo {entry['id']} again"
         return text, bool(code) or bool(notes)
 
-    def read_for_model(self, ref: str, chars: int = SHOW_CHARS_CONSOLE) -> tuple[str, bool]:
-        """One mail for a Claude session (pa-mail MCP): framed as data, one-time codes masked."""
+    def read_for_model(self, ref: str, chars: int = SHOW_CHARS_CONSOLE) -> tuple[str, bool, tuple[str, ...]]:
+        """One mail for a Claude session (pa-mail MCP): framed as data, one-time codes masked.
+        (text, failed, the warning signals the worker found)."""
         meta, item, error = self._fetch(ref, "mcp", chars)
         if error:
-            return error, True
+            return error, True, ()
         assert meta is not None and item is not None
-        return self._render_show(meta, item, chars, False, mask=True), False
+        raw = item.get("signals")
+        signals = tuple(code for code in SIGNAL_CODES if isinstance(raw, list) and code in raw)
+        return self._render_show(meta, item, chars, False, mask=True), False, signals
 
     def _show(self, ref: str, channel: str) -> tuple[str, bool]:
         telegram = channel == "telegram"
@@ -1564,8 +1578,10 @@ class MailService:
                     "auth": PAUSED_TEXT, "login_disabled": PAUSED_TEXT}.get(code or "", code)
             return f"draft not saved ({hint or 'protocol'})", True
         folder = clean_line(str(response.get("folder") or ""), 60)
-        return (f"draft saved in {clean_line(meta.account, 24)}/{folder}: to {meta.from_addr}, "
-                f"subject {clean_line(subject, 80)}. Nothing was sent; send it from your mail program."), False
+        account = self.account_addresses().get(meta.account) or meta.account
+        # the subject is masked here: this answer can go to a Claude session (review M4); the draft keeps it
+        return (f"draft saved in {clean_line(account, 254)}/{folder}: to {meta.from_addr}, "
+                f"subject {clean_line(mask_codes(subject), 80)}. Nothing was sent; send it from your mail program."), False
 
     def _render_show(self, meta: MessageMeta, item: dict, chars: int, telegram: bool, mask: bool = False) -> str:
         from_name = clean_line(item.get("from_name") if isinstance(item.get("from_name"), str) else "", 60)
@@ -1579,6 +1595,9 @@ class MailService:
         signals = [code for code in SIGNAL_CODES if isinstance(raw_signals, list) and code in raw_signals]
         date = _number(item.get("date")) or meta.date
         inert = (lambda value, limit: telegram_untrusted(value, limit)) if telegram else clean_line
+        mask = mask or telegram  # one-time codes never go to a phone notice or a model
+        if mask:  # a name like "Code 551177 Bank <x@bank.example>" shows neither the code nor a second address
+            from_name = mask_codes(from_name).replace("<", "‹").replace(">", "›")
         sender = from_name or "(no name)"
         sender_line = f"From: {inert(sender, 60)}" + (f" <{inert(from_addr, 254)}>" if from_addr else " (no valid address)")
         folder = clean_line(f"{meta.account}/{meta.folder}", 80)
@@ -1593,7 +1612,6 @@ class MailService:
         except (OverflowError, OSError, ValueError):
             when = "unknown"
         lines.append(f"Date: {when}")
-        mask = mask or telegram  # one-time codes never go to a phone notice or a model
         lines.append(f"Subject: {inert(mask_codes(subject) if mask else subject, 200)}")
         notes = []
         if attachments:
@@ -1610,8 +1628,8 @@ class MailService:
                 lines.append("Payment check: " + line)
         lines.append("---")
         gutter = TELEGRAM_GUTTER if telegram else CONSOLE_GUTTER
-        if mask:
-            text = mask_codes(text)  # the whole text: a code on the line after "Your code:" is masked too (T-09)
+        if mask:  # the whole text: a code on the line after "Your code:" is masked too (T-09), and every
+            text = mask_codes(text, subject)  # code-like run when the subject announces a code (review M5)
         for line in text.split("\n") if text else ["(empty)"]:
             if telegram:
                 line = telegram_untrusted(line, 400)

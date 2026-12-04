@@ -53,7 +53,7 @@ class Notifier:
     def __init__(self, ok=True):
         self.ok, self.sent = ok, []
 
-    def send_now(self, kind, build, *, key=None, exclude=()):
+    def send_now(self, kind, build, *, key=None, exclude=(), need_all=True):
         self.sent.append((kind, build(Target())))
         return self.ok
 
@@ -147,7 +147,8 @@ def test_detail_mode_names_sender_and_subject_with_codes_masked(config, monkeypa
     step(clock, p)
     text = notifier.sent[0][1]
     assert text.startswith("Neue wichtige Mail") and f"2 in {OWNER}" in text
-    assert "– bill@shop.example: Rechnung 12" in text and "123456" not in text and "[code]" in text
+    assert "– bill@shop[.]example: Rechnung 12" in text and "123456" not in text and "[code]" in text
+    assert "shop.example" not in text  # no tappable domain from a stranger (review N3)
 
 
 def test_a_push_that_reached_no_channel_is_tried_again(config):
@@ -221,3 +222,41 @@ def test_the_loop_survives_a_failed_check_and_stops():
 
     _poll_loop(Broken(), stop, 0.01, first_delay_s=0)
     assert len(calls) == 2
+
+
+def test_describe_runs_once_per_config_state_and_the_check_has_its_own_share(config):
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6), address=None), Notifier()
+    p = poller(config, worker, notifier, clock)
+    for _ in range(3):
+        step(clock, p)
+    assert worker.calls.count("describe") == 1  # no address configured: still asked only once (review N5)
+    spawns = p.service.cache._read()["limits"]["spawns"]
+    assert spawns and {origin for _, origin in spawns} == {"poll"}
+
+
+def test_one_channel_down_does_not_repeat_the_push_on_the_other(config):
+    from personal_agent.notify import Notifier as RealNotifier
+
+    class Channel:
+        limit, max_chunks, measure = 4000, 3, len
+
+        def __init__(self, name, ok):
+            self.name, self.ok, self.posts = name, ok, []
+
+        def inert(self, text, limit=160):
+            return str(text)[:limit]
+
+        def post(self, chunk):
+            self.posts.append(chunk)
+            return self.ok
+
+    good, down = Channel("ntfy", True), Channel("discord", False)
+    real = RealNotifier(config, run_thread=False)
+    real.targets_for = lambda kind, exclude=(): [good, down]
+    clock, worker = Clock(), Worker(scan([], uidnext=5))
+    p = poller(config, worker, real, clock)
+    step(clock, p)
+    worker.answer = scan([rec(5, "Rechnung 12")], uidnext=6)
+    for _ in range(3):
+        step(clock, p)
+    assert len(good.posts) == 1 and len(down.posts) == 1  # review N2: no push every 5 minutes

@@ -236,3 +236,39 @@ def test_mailparse_has_no_network_imports():
     names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     names |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
     assert not names & {"imaplib", "ssl", "socket", "http.client", "urllib.request"}
+
+
+@pytest.mark.parametrize("text", [
+    "G-482913 ist dein Google-Bestätigungscode",
+    "Your WhatsApp code: 482-913",
+    "Ihr Code: 482 913",
+    "Ihr Code:482913",
+    "Code: 4829-1357",
+    "verification code is ABX7Q2",
+    "Your verification code is 48 29 13",
+    "Zahlung bestätigen: TAN 4829-13",
+    "Your code is 482913.",
+    "Bitte geben Sie den folgenden Code ein, um Ihre Anmeldung bei Ihrem Konto abzuschliessen:\n\n\n482913",
+])
+def test_common_code_formats_are_masked(text):
+    masked = mask_codes(text)
+    assert "[code]" in masked
+    assert not any(part in masked for part in ("482", "913", "1357", "ABX7Q2", "48 29"))
+
+
+@pytest.mark.parametrize("text", [
+    "PIN: Rechnung über 1.234,56 € vom 04.12.2026, IBAN DE89370400440532013000",
+    "Code am 2026-12-04 um 12:30 Uhr",
+    "PIN an +49 170 1234567",
+    "Barcode 4006381333931",
+    "Ihr code ist 12 Euro wert",
+    "Meeting at 2026 in room 1234",
+])
+def test_amounts_dates_ibans_and_phone_numbers_stay_readable(text):
+    assert mask_codes(text) == text
+
+
+def test_a_code_announced_in_the_subject_is_masked_anywhere_in_the_text():
+    text = "Hallo,\n" + "bitte nutzen Sie den folgenden Wert. " * 8 + "\n482913"
+    assert "482913" in mask_codes(text)
+    assert "482913" not in mask_codes(text, subject="Ihr Anmeldecode")

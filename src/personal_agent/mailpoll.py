@@ -28,9 +28,9 @@ from typing import TYPE_CHECKING, Callable
 
 from .mail import CacheView, MailService, MessageMeta, config_stamp
 from .mailconfig import NAME_RE
-from .mailparse import mask_codes
+from .mailparse import clean_line, mask_codes
 from .mailtriage import IMPORTANT, classify, label
-from .notify import mail_notice
+from .notify import defang_domains, mail_notice
 from .statefiles import read_private_json, write_private_json
 
 if TYPE_CHECKING:
@@ -97,6 +97,7 @@ class MailPoller:
         self.notifier = notifier
         self.clock = clock
         self._labels: dict[str, str] = {}
+        self._last_note = ""
 
     def __repr__(self) -> str:
         return "MailPoller()"
@@ -123,8 +124,10 @@ class MailPoller:
         stamp = config_stamp(self.config.mail_config)
         self._labels = self.service.account_addresses()  # describe only when the mail config changed
         view, note = self.service.refresh(True, "poll")
-        if note:
-            log.info("mail poll: %s", note.strip("()")[:200])
+        note = note.strip("()")[:200]
+        if note and note != self._last_note:  # a lasting pause is logged once, not every 5 minutes
+            log.info("mail poll: %s", note)
+        self._last_note = note
         state = self._load()
         changed = self._push_new(view, state)
         changed = self._push_paused(stamp, state) or changed
@@ -158,8 +161,10 @@ class MailPoller:
         if not marks:
             return changed
         if found and self.config.mail_push != "off":
+            # one channel that took the push is enough: a second one that is down must not repeat it
+            # on the first every 5 minutes (review N2)
             if not self.notifier.send_now("mail", mail_notice(_texts(self.config.language)["new"],
-                                                              self._new_lines(found))):
+                                                              self._new_lines(found)), need_all=False):
                 log.warning("mail poll: push about new mail not delivered; tried again after the next check")
                 return changed
         state["inbox"].update(marks)
@@ -177,8 +182,9 @@ class MailPoller:
             lines.append(f"{t['in'].format(n=len(messages), account=self.account_label(name))} ({kinds})")
             if self.config.mail_push == "detail":
                 for m in messages[-DETAIL_PER_ACCOUNT:]:
-                    sender = m.from_addr or m.from_name or "?"
-                    lines.append(f"– {sender}: {mask_codes(m.subject)}")
+                    sender = m.from_addr or clean_line(mask_codes(m.from_name or ""), 40) or "?"
+                    # sender and subject are written by others: no codes, no tappable domains (review N3)
+                    lines.append(defang_domains(f"– {sender}: {mask_codes(m.subject)}"))
                 if len(messages) > DETAIL_PER_ACCOUNT:
                     lines.append(t["more"].format(n=len(messages) - DETAIL_PER_ACCOUNT))
         return lines
@@ -199,7 +205,8 @@ class MailPoller:
             return changed
         t = _texts(self.config.language)
         lines = [t["paused_line"].format(account=self.account_label(n)) for n in fresh]
-        if self.config.mail_push != "off" and not self.notifier.send_now("mail", mail_notice(t["paused"], lines)):
+        if self.config.mail_push != "off" and not self.notifier.send_now("mail", mail_notice(t["paused"], lines),
+                                                                         need_all=False):
             log.warning("mail poll: push about a paused account not delivered; tried again after the next check")
             return changed
         for name in fresh:

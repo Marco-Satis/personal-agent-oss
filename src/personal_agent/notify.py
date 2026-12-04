@@ -126,7 +126,12 @@ def telegram_untrusted(text: object, limit: int = 160) -> str:
     flat = plain_line(text, limit)
     flat = _TG_COMMAND.sub(lambda m: m.group(1) + "∕", flat)
     flat = _TG_MENTION.sub("＠", flat)
-    return _TG_DOMAIN.sub(lambda m: m.group().replace(".", "[.]"), flat)
+    return defang_domains(flat)
+
+
+def defang_domains(text: str) -> str:
+    """The dots of domain-like tokens become '[.]', so no app turns a sender's domain into a link."""
+    return _TG_DOMAIN.sub(lambda m: m.group().replace(".", "[.]"), text)
 
 
 def channel_limits(name: str) -> tuple[int, int, Callable[[str], int]]:
@@ -597,9 +602,9 @@ class Notifier:
                 self._keys[(kind, key)] = self.clock() - KEY_WINDOW_S + KEY_RETRY_S
 
     def _deliver_keyed(self, kind: str, build: Callable[[Target], str], targets: list[Target],
-                       key: str | None) -> bool:
+                       key: str | None, need_all: bool = True) -> bool:
         """Deliver; the key stays for an hour once at least one channel took the notice, else for
-        KEY_RETRY_S. True only when every channel took it."""
+        KEY_RETRY_S. True when every channel took it (need_all) or at least one did."""
         try:
             delivered, total = self._deliver_count(kind, build, targets)
         except BaseException:
@@ -607,7 +612,7 @@ class Notifier:
             raise
         if total and not delivered:
             self._release(kind, key)
-        return delivered == total
+        return delivered == total if need_all else delivered > 0 or not total
 
     # --- delivery ---
 
@@ -637,14 +642,16 @@ class Notifier:
         return delivered, len(targets)
 
     def send_now(self, kind: str, build: Callable[[Target], str], *, key: str | None = None,
-                 exclude: tuple[str, ...] = ()) -> bool:
-        """Deliver synchronously. True when every resolved channel took every chunk (or none resolved)."""
+                 exclude: tuple[str, ...] = (), need_all: bool = True) -> bool:
+        """Deliver synchronously. True when every resolved channel took every chunk (or none resolved);
+        with need_all=False already when one channel took it (a caller that repeats an undelivered notice
+        must not repeat it on the working channel while another one is down)."""
         targets = self.targets_for(kind, exclude)
         if not targets:
             return True
         if not self._allow(kind, key):
             return True
-        return self._deliver_keyed(kind, build, targets, key)
+        return self._deliver_keyed(kind, build, targets, key, need_all)
 
     def send(self, kind: str, build: Callable[[Target], str], *, key: str | None = None,
              exclude: tuple[str, ...] = ()) -> None:

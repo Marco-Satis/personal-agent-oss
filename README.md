@@ -751,28 +751,40 @@ Paused accounts are never logged in to, and a damaged undo log stops both sort a
 checked window: id, date, account address, category, unread mark, sender, subject), `mail_read` (one mail
 in full, with its warning signals) and `mail_draft` (a complete reply to one mail, saved in the drafts
 folder of the same account; needs `allow_draft_append`). Nothing else: no tool sends, deletes, moves or
-flags mail, and a draft always goes to the sender of the mail it answers. One-time codes are masked as
-`[code]`, every answer says that mail text is data written by others, and the sessions share at most 10
-worker starts per hour (within the overall limit).
+flags mail, and a draft always goes to the sender of the mail it answers. A draft needs the mail read with
+`mail_read` in the same session first, and a mail with warning signals (text addressed to an assistant,
+hidden text, a sender name showing another domain, replies going elsewhere, mixed alphabets) gets no draft
+from the session at all. One-time codes are masked as `[code]` (also grouped as `482 913`, `482-913` or
+`G-482913`, and letter-digit codes like `ABX7Q2`), search only looks at what is shown, every answer says
+that mail text is data written by others, and the sessions share at most 10 worker starts per hour (within
+the overall limit).
 
-Register it in Claude Code with an absolute path and `-I`, so nothing in a session's working directory
-can replace it:
+Register it in Claude Code with an absolute path, `-I -S` and the agent's own state folder, so nothing in a
+session's working directory can replace it and the server shares the limits and paused accounts with the
+agent (it refuses to start mail access without `PA_STATE_DIR` or with a folder that holds no mail cache):
 
 ```json
 {"mcpServers": {"pa-mail": {"command": "/usr/bin/python3",
-  "args": ["-I", "/path/to/personal-agent/src/personal_agent/mail_mcp.py"],
-  "env": {"PA_MAIL_CONFIG": "/path/to/mail-config.json", "PA_LANGUAGE": "en"}}}}
+  "args": ["-I", "-S", "/path/to/personal-agent/src/personal_agent/mail_mcp.py"],
+  "env": {"PA_MAIL_CONFIG": "/path/to/mail-config.json", "PA_STATE_DIR": "/path/to/agent-state",
+          "PA_LANGUAGE": "en"}}}}
 ```
 
-The server never opens the mail config itself (only the worker does) and drops every inherited
-environment variable except `PA_*`, `PATH`, `HOME`, locale, time zone and certificate paths. A mail can
-still try to steer a session that reads it; keep `mail_draft` on the ask list of your permission settings
-if you want to see every draft before it is saved.
+The server never opens the mail config itself (only the worker does) and keeps only a short list of
+environment variables (`PA_MAIL_*`, `PA_LANGUAGE`, `PA_STATE_DIR`, `PA_VAULT_DIR`, `PA_MODULES`, `PATH`,
+`HOME`, locale and time zone). A mail can still try to steer a session that reads it. Therefore:
+
+- put `mcp__pa-mail__mail_draft` on the `ask` list of your permission settings, so you see every draft
+  before it is saved;
+- register `pa-mail` only for sessions that do not run shell commands, web requests or messages to other
+  sessions without asking (no auto or bypass mode): such tools could carry mail content elsewhere, and this
+  server cannot see or limit them.
 
 ### Mail check in serve
 
 With `PA_MAIL_POLL_MIN=5` (5 to 60; 0, the default, is off) `serve` checks the mail every five minutes, exactly
-like `mail refresh`: within the limit of worker starts per hour, never logging in to a paused account. The
+like `mail refresh`: within the limit of worker starts per hour (the check has its own share of 12, the 30 per
+hour stay the overall limit), never logging in to a paused account. The
 morning brief then reads a cache that is at most a few minutes old. After each check the `mail` notice kind
 (ntfy by default) tells you about:
 

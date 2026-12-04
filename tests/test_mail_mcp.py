@@ -11,7 +11,7 @@ import pytest
 
 from personal_agent.config import Config
 from personal_agent.mail import MCP_SPAWNS_PER_HOUR, MailCache, MailService
-from personal_agent.mail_mcp import DATA_NOTE, TOOL_NAMES, MailTools, handle, scrub_environ
+from personal_agent.mail_mcp import DATA_NOTE, TOOL_NAMES, MailTools, build, handle, scrub_environ
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "src" / "personal_agent" / "mail_mcp.py"
@@ -30,8 +30,8 @@ def scan(records):
 
 
 class Worker:
-    def __init__(self, records, text="Hallo,\nIhr Code: 482913\nGruß", draft=None):
-        self.answer, self.text = scan(records), text
+    def __init__(self, records, text="Hallo,\nIhr Code: 482913\nGruß", draft=None, signals=("reply_to_differs",)):
+        self.answer, self.text, self.signals = scan(records), text, list(signals)
         self.draft = draft or {"ok": True, "folder": "Entwurf"}
         self.calls = []
 
@@ -46,7 +46,7 @@ class Worker:
             return {"ok": True, "items": [{"ref_key": [item["account"], item["folder"], item["uidvalidity"],
                                                        item["uid"]], "from_name": "Shop",
                                            "from_addr": "bill@shop.example", "subject": "Ihr Code 551234",
-                                           "text": self.text, "signals": ["reply_to_differs"],
+                                           "text": self.text, "signals": self.signals,
                                            "reply_to_addr": "pay@elsewhere.example", "date": NOW - 60}]}
         if command == "draft":
             return self.draft
@@ -128,6 +128,21 @@ def test_search_finds_sender_or_subject_and_masks_codes(config):
     assert call(tools, "mail_search", {"query": "x"})[1]
 
 
+def test_search_never_reveals_a_masked_code(config):
+    tools = tools_for(config, Worker([rec(1, "Ihr Sicherheitscode 735194", name="Code 551177 Bank")]))
+    for query in ("code 7", "735194", "73519", "551177", "Code 5"):
+        assert "0 found" in call(tools, "mail_search", {"query": query})[0], query
+    assert "1 found" in call(tools, "mail_search", {"query": "[code]"})[0]
+
+
+def test_sender_name_cannot_fake_an_address_or_show_a_code(config):
+    tools = tools_for(config, Worker([rec(1, "Hallo", name="Code 551177 PayPal <service@paypal.example>",
+                                          sender="attacker@evil.example")]))
+    text, _ = call(tools, "mail_list", {})
+    assert "551177" not in text and "<service@paypal.example>" not in text
+    assert "‹service@paypal" in text and "(name shows another domain)" in text
+
+
 def test_read_frames_the_mail_as_data_and_masks_codes(config):
     worker = Worker([rec(1, "Ihr Code 551234")])
     tools = tools_for(config, worker)
@@ -142,13 +157,21 @@ def test_read_frames_the_mail_as_data_and_masks_codes(config):
     assert call(tools, "mail_read", {"id": "abcdef"})[1]  # unknown id
 
 
+def read_first(tools, ref):
+    text, failed = call(tools, "mail_read", {"id": ref})
+    assert not failed, text
+
+
 def test_draft_answers_the_sender_only_and_never_sends(config):
-    worker = Worker([rec(1, "Anfrage Angebot")])
+    worker = Worker([rec(1, "Anfrage Angebot")], signals=())
     tools = tools_for(config, worker)
     call(tools, "mail_list", {})
     ref = tools.service.cache.load().messages()[0].ref
+    text, failed = call(tools, "mail_draft", {"id": ref, "body": "Hallo"})
+    assert failed and "mail_read first" in text and not any(c[0] == "draft" for c in worker.calls)
+    read_first(tools, ref)
     text, failed = call(tools, "mail_draft", {"id": ref, "body": "Hallo,\nanbei das Angebot.\nGruß Marco"})
-    assert not failed and "Nothing was sent" in text
+    assert not failed and "Nothing was sent" in text and f"saved in {OWNER}/Entwurf" in text
     [(_, payload)] = [c for c in worker.calls if c[0] == "draft"]
     assert payload["to"] == "bill@shop.example" and payload["subject"] == "Re: Anfrage Angebot"
     assert payload["body"].startswith("Hallo,")
@@ -157,6 +180,29 @@ def test_draft_answers_the_sender_only_and_never_sends(config):
     worker.draft = {"ok": False, "errors": [{"code": "append_disabled"}]}
     text, failed = call(tools, "mail_draft", {"id": ref, "body": "Hallo"})
     assert failed and "allow_draft_append" in text
+
+
+def test_no_draft_for_a_mail_with_warning_signals(config):
+    worker = Worker([rec(1, "Rechnung")], signals=("instructions",))
+    tools = tools_for(config, worker)
+    call(tools, "mail_list", {})
+    ref = tools.service.cache.load().messages()[0].ref
+    read_first(tools, ref)
+    text, failed = call(tools, "mail_draft", {"id": ref, "body": "Hallo"})
+    assert failed and "warning signals" in text and "text addressed to an assistant" in text
+    assert not any(c[0] == "draft" for c in worker.calls)
+
+
+def test_the_draft_answer_shows_no_code(config):
+    worker = Worker([rec(1, "Ihr Sicherheitscode 735194")], signals=())
+    tools = tools_for(config, worker)
+    call(tools, "mail_list", {})
+    ref = tools.service.cache.load().messages()[0].ref
+    read_first(tools, ref)
+    text, failed = call(tools, "mail_draft", {"id": ref, "body": "Danke"})
+    assert not failed and "735194" not in text and "[code]" in text
+    [(_, payload)] = [c for c in worker.calls if c[0] == "draft"]
+    assert payload["subject"] == "Re: Ihr Sicherheitscode 735194"  # the draft itself keeps the subject
 
 
 def test_a_session_has_its_own_share_of_worker_starts(config):
@@ -175,10 +221,11 @@ def test_a_session_has_its_own_share_of_worker_starts(config):
 
 
 def test_a_paused_account_is_never_logged_in_to(config):
-    worker = Worker([rec(1, "Hallo")])
+    worker = Worker([rec(1, "Hallo")], signals=())
     tools = tools_for(config, worker)
     call(tools, "mail_list", {})
     ref = tools.service.cache.load().messages()[0].ref
+    read_first(tools, ref)
     tools.service._note_login("work", "auth")
     before = len(worker.calls)
     assert "paused" in call(tools, "mail_read", {"id": ref})[0]
@@ -186,10 +233,52 @@ def test_a_paused_account_is_never_logged_in_to(config):
     assert [c[0] for c in worker.calls[before:]] == []
 
 
-def test_environment_is_scrubbed():
-    env = {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "ANTHROPIC_API_KEY": "k", "GITHUB_TOKEN": "t", "PATH": "/bin"}
+def test_environment_is_scrubbed_to_a_positive_list():
+    env = {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "ANTHROPIC_API_KEY": "k", "GITHUB_TOKEN": "t", "PATH": "/bin",
+           "PA_STATE_DIR": "/s", "PA_API_TOKEN": "t", "PA_CALL_PIN": "1", "PA_NTFY_TOKEN": "n",
+           "SSL_CERT_FILE": "/evil.pem", "PA_MAIL_DAYS": "7"}
     scrub_environ(env)
-    assert env == {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "PATH": "/bin"}
+    assert env == {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "PATH": "/bin", "PA_STATE_DIR": "/s", "PA_MAIL_DAYS": "7"}
+
+
+def test_the_server_needs_the_agents_state_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    conn = tmp_path / "mail.json"
+    conn.write_text("{}")
+    os.chmod(conn, 0o600)
+    monkeypatch.setenv("PA_MAIL_CONFIG", str(conn))
+    monkeypatch.setenv("PA_VAULT_DIR", str(tmp_path / "vault"))
+    for name in ("PA_STATE_DIR", "PA_MODULES"):
+        monkeypatch.delenv(name, raising=False)
+    tools, problem = build()
+    assert tools is None and "PA_STATE_DIR" in problem
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("PA_STATE_DIR", str(state))
+    tools, problem = build()
+    assert tools is None and "mail-cache.json" in problem  # an empty folder is not the agent's
+    MailCache(state).reserve("console")
+    tools, problem = build()
+    assert problem is None and tools is not None
+
+
+def test_json_rpc_edge_cases():
+    assert handle({"jsonrpc": "2.0", "id": 5}, None)["error"]["code"] == -32600
+    assert handle({"jsonrpc": "2.0", "id": 5, "result": {}}, None) is None  # a response: no reply
+    assert handle({"jsonrpc": "2.0", "id": float("inf"), "method": "ping"}, None)["error"]["code"] == -32600
+    init = handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "x" * 500}}, None)
+    assert init["result"]["protocolVersion"] == "2025-06-18"
+
+
+def test_the_server_survives_deeply_nested_and_oversized_lines(tmp_path):
+    env = {"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")}
+    lines = ["[" * 5000, "x" * ((1 << 20) + 10), json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"})]
+    proc = subprocess.run([sys.executable, "-I", "-S", str(SCRIPT)], input="\n".join(lines) + "\n",
+                          capture_output=True, text=True, cwd=tmp_path, env=env, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [r.get("error", {}).get("code") for r in replies[:2]] == [-32700, -32600]
+    assert replies[2] == {"jsonrpc": "2.0", "id": 9, "result": {}}
 
 
 def test_the_script_runs_isolated_from_the_working_directory(tmp_path):

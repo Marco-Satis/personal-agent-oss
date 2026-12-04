@@ -96,10 +96,17 @@ _PLACEHOLDER = re.compile("\x00(\\d+)\x00")
 _IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
 _CODE_KEYWORDS = re.compile(
     r"code|verification|verify|otp|tan\b|pin\b|passcode|password|kennwort|bestätigungscode|sicherheitscode"
-    r"|einmal|anmeldecode|sicherheits",
+    r"|einmal|anmeldecode|sicherheits|one-time|sign[ -]?in|log[ -]?in|anmeld|2fa|authenti",
     re.IGNORECASE,
 )
-_CODE_RUN = re.compile(r"(?<![\d.,:/-])\d{4,8}(?![\d.,:/-]?\d)")
+# A code: digits, optionally grouped by a space or hyphen ("482 913", "482-913", "4829-1357") and with a short
+# letter prefix ("G-482913"); never part of a word, a decimal number, a date, a time or a phone number with "+".
+_CODE_RUN = re.compile(r"(?<![\w.,/+-])(?<!\d:)(?:[A-Z]{1,3}-)?\d{2,8}(?:[ -]\d{2,4}){0,3}(?!\w)(?![.,:/-]\d)")
+# A letters-and-digits code in capitals ("ABX7Q2"): 6-8 characters, at least one digit and one letter.
+_CODE_ALNUM = re.compile(r"(?<![\w-])(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,8}(?![\w-])")
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_PHONE_HEAD = re.compile(r"\+\d{1,3}(?:[ /-]?\d{2,5}){0,2}[ /-]?$")  # "+49 170 " before the rest of a number
+CODE_REACH = 120
 _INTERNALDATE = re.compile(
     r"\s*(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})\s*")
 _REPLY_PREFIX = re.compile(r"^(?:\s*(?:re|fwd?|aw|wg|sv|vs|tr)\s*(?:\[\d+\])?\s*:\s*)+", re.IGNORECASE)
@@ -245,17 +252,36 @@ def reduce_links(text: str) -> str:
     return _PLACEHOLDER.sub(lambda m: saved[int(m.group(1))], text)
 
 
-def mask_codes(text: str) -> str:
-    """4-8 digit runs within 40 characters of a word like 'code', 'TAN' or 'PIN' become
-    '[code]' (one-time codes never go to a model or a phone notice)."""
+def mask_codes(text: str, subject: str = "") -> str:
+    """One-time codes become '[code]' (they never go to a model or a phone notice): 4-10 digits, also
+    grouped ("482 913", "482-913", "G-482913"), and 6-8 character capitals-and-digits codes ("ABX7Q2"),
+    within CODE_REACH characters of a word like 'code', 'TAN', 'PIN' or 'sign in'. When the subject
+    has such a word, every code-like run in the text is masked, wherever it stands."""
     keywords = [m.span() for m in _CODE_KEYWORDS.finditer(text)]
-    if not keywords:
+    everywhere = bool(subject) and _CODE_KEYWORDS.search(subject) is not None
+    if not keywords and not everywhere:
         return text
 
     def near(start: int, end: int) -> bool:
-        return any(k_start - 40 <= end and start <= k_end + 40 for k_start, k_end in keywords)
+        return everywhere or any(k_start - CODE_REACH <= end and start <= k_end + CODE_REACH
+                                 for k_start, k_end in keywords)
 
-    return _CODE_RUN.sub(lambda m: "[code]" if near(*m.span()) else m.group(), text)
+    def digits(match: re.Match) -> str:
+        found = match.group()
+        count = sum(ch.isdigit() for ch in found)
+        if not 4 <= count <= 10 or _ISO_DATE.fullmatch(found) or not near(*match.span()) \
+                or _PHONE_HEAD.search(match.string, max(0, match.start() - 16), match.start()):
+            return found
+        return "[code]"
+
+    text = _CODE_RUN.sub(digits, text)
+    return _CODE_ALNUM.sub(lambda m: "[code]" if near(*m.span()) else m.group(), text)
+
+
+def name_shows_other_domain(name: str, addr: str) -> bool:
+    """The display name carries a domain that is not the sender's own ("PayPal service@paypal.example")."""
+    domain = domain_of(addr)
+    return bool(domain and name) and any(not _same_site(shown.lower(), domain) for shown in _DOMAINISH.findall(name))
 
 
 # --- scripts and domains -----------------------------------------------------------------
@@ -691,11 +717,8 @@ def injection_signals(text: str, hidden_dropped: int, invisible_removed: int, fr
         found.add("invisible")
     if _INSTRUCTIONS.search(text or ""):
         found.add("instructions")
-    domain = domain_of(from_.addr)
-    if domain and from_.name:
-        for shown in _DOMAINISH.findall(from_.name):
-            if not _same_site(shown.lower(), domain):
-                found.add("name_domain")
+    if name_shows_other_domain(from_.name, from_.addr):
+        found.add("name_domain")
     if from_.mixed_script:
         found.add("mixed_script")
     if from_.idn:

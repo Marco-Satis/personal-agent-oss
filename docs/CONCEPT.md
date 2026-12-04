@@ -121,7 +121,11 @@ is built to limit what that can achieve: it has no tool that sends, deletes, mov
 that names a free recipient (a draft always answers the sender of a cached mail), every answer frames mail
 text as data written by others, one-time codes are masked before any text reaches the session, the
 worker's warning signals are shown, the passwords stay in the worker, and Claude sessions get their own
-share of worker starts (10 per hour). Sending stays a separate, approved step outside the session.
+share of worker starts (10 per hour). A draft needs the mail read first, and a mail with warning signals
+gets no draft from a session. Sending stays a separate, approved step outside the session. What the server
+cannot limit are the session's other tools (shell, web, messages): mail content read there can leave through
+them, so `pa-mail` belongs only in sessions that ask before using such tools, with `mail_draft` on the ask
+list.
 
 ### 3. Approval before anything leaves
 

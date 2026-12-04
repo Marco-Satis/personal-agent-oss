@@ -33,6 +33,8 @@ class StubWorker:
             if isinstance(self.draft_result, Exception):
                 raise self.draft_result
             return self.draft_result
+        if command == "describe":
+            return {"accounts": [{"name": "work"}]}  # no address configured: the account keeps its name
         raise AssertionError(command)
 
 
@@ -210,7 +212,7 @@ def test_draft_sends_the_vault_file_to_the_worker(config):
     write_draft(config, ref)
     text, error = svc.command(parse_mail_command(f"mail draft {ref}"))
     assert not error and "Nothing was sent" in text and "work/Drafts" in text
-    command, payload = worker.calls[-1]
+    [(command, payload)] = [c for c in worker.calls if c[0] == "draft"]
     assert command == "draft" and payload["to"] == "alice@example.org"
     assert payload["subject"] == "Re: Anfrage Termin" and "danke" in payload["body"]
 
@@ -741,3 +743,10 @@ def test_undo_closes_a_side_that_cannot_come_back_and_says_so(config, monkeypatc
     text, error = svc.sort_undo()
     assert error and "flag removed 2" in text and "2 cannot come back automatically" in text and "by hand" in text
     assert svc._load_sort_state()[0][0]["undone"] is True  # not offered again and again
+
+
+def test_unknown_origins_in_the_cache_still_count():
+    from personal_agent.mail import validate_cache
+
+    data = validate_cache({"version": 1, "limits": {"spawns": [[NOW, "future"], [NOW, "mcp"], [NOW, 5]]}})
+    assert data["limits"]["spawns"] == [[NOW, "console"], [NOW, "mcp"]]  # review M1: never dropped
