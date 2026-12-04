@@ -304,6 +304,11 @@ def test_describe_check_and_bad_requests(server, certs):
     assert offline["accounts"] == [{"account": "work", "code": "ok"}] and srv.commands == []
     online = handle({"protocol": 1, "command": "check", "connect": True}, cfg, time.monotonic())
     assert online["accounts"] == [{"account": "work", "code": "folder_missing"}]
+    before = len(srv.commands)  # a paused account (refused login) is left out: no login at all
+    skipped = handle({"protocol": 1, "command": "check", "connect": True, "accounts": []}, cfg, time.monotonic())
+    assert skipped["accounts"] == [] and len(srv.commands) == before
+    bad = handle({"protocol": 1, "command": "check", "accounts": "work"}, cfg, time.monotonic())
+    assert bad["errors"] == [{"code": "bad_request"}]
     for request in ({"protocol": 2, "command": "scan"}, {"protocol": 1, "command": "store"},
                     {"protocol": 1, "command": "scan", "deadline_s": 999},
                     {"protocol": 1, "command": "scan", "days": 0},

@@ -86,6 +86,8 @@ TELEGRAM_GUTTER = "> "
 NOT_CONFIGURED = "mail is not configured (PA_MAIL_CONFIG)"
 REF_RE = re.compile(r"[0-9a-f]{6}")
 _FOLDER_OK = re.compile(r"[^\x00-\x1f\x7f]{1,100}")
+_STAMP_RE = re.compile(r"[0-9]{1,24}(?::[0-9]{1,24}){3}")
+PAUSE_CODES = ("auth", "login_disabled")  # a retried wrong password can get the account locked
 _LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 
 MAIL_WORDS = ("mail",)
@@ -367,7 +369,20 @@ def _folder_name(value: object) -> str | None:
 
 
 def _empty() -> dict:
-    return {"version": CACHE_VERSION, "checked_at": None, "accounts": {}, "limits": {"spawns": [], "scans": {}}}
+    return {"version": CACHE_VERSION, "checked_at": None, "accounts": {},
+            "limits": {"spawns": [], "scans": {}, "paused": {}}}
+
+
+def config_stamp(path: Path | None) -> str | None:
+    """Inode, change time and size of the connector file from lstat (the file is never opened):
+    a login that failed with this stamp is not retried until the person renews the file."""
+    if path is None:
+        return None
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return f"{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}"
 
 
 def validate_cache(data: object) -> dict:
@@ -412,6 +427,11 @@ def validate_cache(data: object) -> dict:
         for name, at in scans.items() if isinstance(scans, dict) else ():
             if isinstance(name, str) and NAME_RE.fullmatch(name) and _number(at) is not None:
                 result["limits"]["scans"][name] = float(at)
+        paused = limits.get("paused")
+        for name, stamp in list(paused.items())[:MAX_ACCOUNTS] if isinstance(paused, dict) else ():
+            if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(stamp, str) \
+                    and _STAMP_RE.fullmatch(stamp):
+                result["limits"]["paused"][name] = stamp
     return result
 
 
@@ -511,6 +531,29 @@ class MailCache:
             limits["spawns"] = spawns
             self._save(data)
         return True, allowed
+
+    def paused(self, stamp: str | None) -> list[str]:
+        """Accounts whose login failed while the connector file had this stamp."""
+        if stamp is None:
+            return []
+        return sorted(name for name, at in self._read()["limits"]["paused"].items() if at == stamp)
+
+    def record_logins(self, response: dict, stamp: str | None) -> None:
+        """Pause an account after a refused login, lift the pause after a good scan."""
+        with self._locked():
+            data = self._read()
+            paused = data["limits"]["paused"]
+            before = dict(paused)
+            for result in (response.get("accounts") or [])[:MAX_ACCOUNTS]:
+                name = result.get("name") if isinstance(result, dict) else None
+                if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+                    continue
+                if result.get("error") in PAUSE_CODES and stamp is not None:
+                    paused[name] = stamp
+                elif result.get("error") is None:
+                    paused.pop(name, None)
+            if paused != before:
+                self._save(data)
 
     def merge_scan(self, response: dict, *, full: bool = False) -> CacheView:
         """Merge a worker `scan` response (validated and cleaned again) into the cache.
@@ -782,15 +825,35 @@ class MailService:
         if self.problem or self.worker is None:
             return view, f"({as_of}; {self.problem or 'mail worker unavailable'})"
         known = [a.name for a in view.accounts]
+        stamp = config_stamp(self.config.mail_config)
         try:
-            allowed, accounts = self.cache.reserve(origin, known)
+            paused = self.cache.paused(stamp)
+        except (OSError, TimeoutError) as exc:
+            return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
+        pause_note = (f"login refused for {', '.join(paused)}: paused until the mail config file is renewed"
+                      if paused else "")
+        names = known
+        if paused and not set(paused) <= set(known):
+            # the cache does not know every account yet: ask the worker for the names (no login),
+            # otherwise the first full scan would log in to a paused account again
+            try:
+                described = self.worker.call("describe", {})
+            except WorkerError as exc:
+                return view, f"({as_of}; refresh failed: {exc.code})"
+            names = [a["name"] for a in described.get("accounts") or []
+                     if isinstance(a, dict) and isinstance(a.get("name"), str) and NAME_RE.fullmatch(a["name"])]
+        candidates = [name for name in names if name not in paused]
+        if names and not candidates:
+            return view, f"({as_of}; {pause_note})"
+        try:
+            allowed, accounts = self.cache.reserve(origin, candidates)
         except (OSError, TimeoutError) as exc:
             return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
         if not allowed:
-            return view, f"(refresh limited, {as_of})"
+            return view, f"(refresh limited, {as_of}{'; ' + pause_note if pause_note else ''})"
         payload: dict = {"days": self.config.mail_days, "max_per_folder": self.config.mail_max_per_folder,
                          "forbidden_roots": self.forbidden_roots()}
-        if known and set(accounts) != set(known):
+        if names and set(accounts) != set(names):
             payload["accounts"] = accounts
         try:
             response = self.worker.call("scan", payload)
@@ -803,12 +866,21 @@ class MailService:
             return view, f"({as_of}; refresh failed: {next((c for c in codes if c), 'protocol')})"
         try:
             view = self.cache.merge_scan(response, full="accounts" not in payload)
+            self.cache.record_logins(response, stamp)
         except (OSError, TimeoutError) as exc:
             return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
         failed = [f"{e.get('account')}: {e.get('code')}" for e in response.get("errors", [])
                   if isinstance(e, dict) and isinstance(e.get("account"), str) and NAME_RE.fullmatch(e["account"])
                   and _code(e.get("code"))]
-        return view, f"(refresh failed: {', '.join(failed)})" if failed else ""
+        refused = [r["name"] for r in (response.get("accounts") or [])[:MAX_ACCOUNTS]
+                   if isinstance(r, dict) and r.get("error") in PAUSE_CODES and isinstance(r.get("name"), str)
+                   and NAME_RE.fullmatch(r["name"])]
+        notes = [f"refresh failed: {', '.join(failed)}"] if failed else []
+        if refused:
+            notes.append(f"login refused for {', '.join(refused)}: not retried until the mail config file is renewed")
+        if pause_note:
+            notes.append(pause_note)
+        return view, f"({'; '.join(notes)})" if notes else ""
 
     def _overview(self, channel: str, force: bool) -> tuple[str, bool]:
         view, note = self.refresh(force, channel)

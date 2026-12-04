@@ -848,17 +848,28 @@ def _describe(config: ConnectorConfig) -> dict:
     }
 
 
+def _selected(request: dict, config: ConnectorConfig) -> list[MailAccount]:
+    """The accounts a request names ("accounts": [names]), or all of them."""
+    names = request.get("accounts")
+    if names is None:
+        return list(config.accounts)
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise WorkerFailure("bad_request")
+    return [a for a in config.accounts if a.name in names]
+
+
 def _check(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     roots = _forbidden_roots(request)
     connect_now = request.get("connect", False) is True
+    accounts = _selected(request, config)  # a paused account (refused login) is left out by the caller
     results: list[dict] = []
-    for account in config.accounts:
+    for account in accounts:
         code = "ok"
         imap = None
         try:
             context = tls_context(read_ca_file(account.ca_file, roots))
             if connect_now:
-                share = deadline.share(max(MIN_ACCOUNT_SHARE_S, deadline.remaining() / len(config.accounts)))
+                share = deadline.share(max(MIN_ACCOUNT_SHARE_S, deadline.remaining() / len(accounts)))
                 imap = connect(account, context, share)
                 for folder in account.folders:
                     imap.set_timeout(share.op_timeout())
@@ -880,13 +891,7 @@ def _scan(request: dict, config: ConnectorConfig, deadline: Deadline, today: dat
     roots = _forbidden_roots(request)
     days = _int_field(request, "days", 1, MAX_DAYS, 7)
     per_folder = _int_field(request, "max_per_folder", 1, MAX_PER_FOLDER, 50)
-    names = request.get("accounts")
-    if names is None:
-        accounts = list(config.accounts)
-    else:
-        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-            raise WorkerFailure("bad_request")
-        accounts = [a for a in config.accounts if a.name in names]
+    accounts = _selected(request, config)
     results: list[dict] = []
     share = max(MIN_ACCOUNT_SHARE_S, deadline.remaining() / max(1, len(accounts)))
     for account in accounts:

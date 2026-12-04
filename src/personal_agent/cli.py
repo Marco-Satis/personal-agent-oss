@@ -821,17 +821,32 @@ def _cmd_mail(config: Config, args: argparse.Namespace) -> int:
     for calendar in described.get("calendars") or []:
         if isinstance(calendar, dict):
             print(f"calendar {clean_text(calendar.get('name'), 24)}")
+    request: dict = {"connect": bool(args.connect), "forbidden_roots": roots}
+    cache, stamp, paused = None, None, []
+    if args.connect:
+        from .mail import MailCache, config_stamp
+
+        cache, stamp = MailCache(config.state_dir), config_stamp(config.mail_config)
+        paused = cache.paused(stamp)
+        if paused:  # a wrong password is not tried again: web.de and others lock the mailbox after a few
+            names = [a.get("name") for a in described.get("accounts") or [] if isinstance(a, dict)]
+            request["accounts"] = [n for n in names if isinstance(n, str) and n not in paused]
+            print(f"skipped (login refused before, renew the mail config file): {', '.join(paused)}")
     try:
-        result = worker.call("check", {"connect": bool(args.connect), "forbidden_roots": roots})
+        result = worker.call("check", request)
     except WorkerError as exc:
         print(f"check failed: {exc.code}")
         return 1
-    ok = True
+    ok = not paused
     for entry in result.get("accounts") or []:
         if isinstance(entry, dict):
             code = clean_text(entry.get("code"), 24)
             ok = ok and code == "ok"
             print(f"{clean_text(entry.get('account'), 24)}: {code}")
+    if cache is not None:
+        cache.record_logins({"accounts": [{"name": e.get("account"), "error": None if e.get("code") == "ok"
+                                           else e.get("code")} for e in result.get("accounts") or []
+                                          if isinstance(e, dict)]}, stamp)
     for entry in result.get("calendars") or []:
         if isinstance(entry, dict):
             print(f"{clean_text(entry.get('calendar'), 24)} (calendar): {clean_text(entry.get('code'), 24)}")

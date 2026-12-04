@@ -131,6 +131,7 @@ def test_health_flags_a_failed_login_and_a_stale_check(config):
     view, _ = svc.refresh(True, "console")
     assert any("app password" in n for n in health_notes(view, NOW))
     later = view.accounts[0].checked_at + 7 * 3600
+    os.utime(config.mail_config, ns=(1, 1))  # a refused login is retried only after the file was renewed
     svc2 = service(config, StubWorker(scan=scan_response([record(1, "x")])), clock=lambda: NOW + 120)
     view2, _ = svc2.refresh(True, "console")
     assert health_notes(view2, NOW + 120) == []
@@ -369,3 +370,83 @@ def test_cli_mail_list_search_show_read_the_cache(config, capsys):
     assert main(["mail", "search", "x"]) == 2
     assert main(["mail", "show", "nothex"]) == 2
     assert "six hex" in capsys.readouterr().out
+
+
+# --- a refused login is not retried until the connector file changes (Marco 04.12.2026 10:57) -------------
+
+
+class SequenceWorker(StubWorker):
+    def __init__(self, scans):
+        super().__init__()
+        self.scans = list(scans)
+
+    def call(self, command, payload, timeout_s=None):
+        self.calls.append((command, payload))
+        assert command == "scan"
+        return self.scans.pop(0)
+
+
+def test_refused_login_pauses_the_account_until_the_config_file_changes(config):
+    clock = [NOW]
+    good = multi_scan({"webde1": [record(1, "x")], "webde2": [record(2, "y")]})
+    refused = multi_scan({"webde1": [], "webde2": [record(2, "y")]})
+    refused["accounts"][0]["error"] = "auth"
+    only_two = multi_scan({"webde2": [record(2, "y")]})
+    both_again = multi_scan({"webde1": [record(1, "x")], "webde2": [record(2, "y")]})
+    worker = SequenceWorker([good, refused, only_two, both_again])
+    svc = service(config, worker, clock=lambda: clock[0])
+    svc.refresh(True, "console")
+    clock[0] += 120
+    _, note = svc.refresh(True, "console")
+    assert "login refused for webde1" in note and "renewed" in note
+    clock[0] += 120
+    _, note = svc.refresh(True, "console")
+    assert worker.calls[-1][1]["accounts"] == ["webde2"]  # webde1 is not tried again
+    assert "paused until the mail config file is renewed" in note
+    os.utime(config.mail_config, ns=(1, 1))  # the person renews the file
+    clock[0] += 120
+    _, note = svc.refresh(True, "console")
+    assert "accounts" not in worker.calls[-1][1] and note == ""
+    assert svc.cache.paused(__import__("personal_agent.mail", fromlist=["x"]).config_stamp(config.mail_config)) == []
+
+
+def test_all_accounts_paused_means_no_worker_start(config):
+    clock = [NOW]
+    refused = multi_scan({"webde1": []})
+    refused["accounts"][0]["error"] = "auth"
+    worker = SequenceWorker([multi_scan({"webde1": [record(1, "x")]}), refused])
+    svc = service(config, worker, clock=lambda: clock[0])
+    svc.refresh(True, "console")
+    clock[0] += 120
+    svc.refresh(True, "console")
+    clock[0] += 120
+    view, note = svc.refresh(True, "console")
+    assert len(worker.calls) == 2 and "paused" in note
+    assert view.accounts[0].name == "webde1"
+
+
+def test_pause_survives_a_corrupt_stamp_in_the_cache(config):
+    from personal_agent.mail import validate_cache
+    data = {"version": 1, "accounts": {}, "limits": {"paused": {"webde1": "1:2:3:4", "bad name": "1:2:3:4",
+                                                               "webde2": "../x", "webde3": 5}}}
+    assert validate_cache(data)["limits"]["paused"] == {"webde1": "1:2:3:4"}
+
+
+def test_a_pause_holds_even_when_the_cache_does_not_know_the_account(config):
+    from personal_agent.mail import config_stamp
+
+    stamp = config_stamp(config.mail_config)
+
+    class DescribeWorker(SequenceWorker):
+        def call(self, command, payload, timeout_s=None):
+            if command == "describe":
+                self.calls.append((command, payload))
+                return {"ok": True, "errors": [], "accounts": [{"name": n} for n in ("webde1", "webde3")]}
+            return super().call(command, payload, timeout_s)
+
+    worker = DescribeWorker([multi_scan({"webde1": [record(1, "x")]})])
+    svc = service(config, worker)
+    svc.cache.record_logins({"accounts": [{"name": "webde3", "error": "auth"}]}, stamp)  # seen by another check
+    view, note = svc.refresh(True, "console")
+    assert [c[0] for c in worker.calls] == ["describe", "scan"]
+    assert worker.calls[1][1]["accounts"] == ["webde1"] and "webde3" in note
