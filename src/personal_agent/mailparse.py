@@ -715,7 +715,8 @@ def injection_signals(text: str, hidden_dropped: int, invisible_removed: int, fr
         found.add("hidden_text")
     if invisible_removed > 0:
         found.add("invisible")
-    if _INSTRUCTIONS.search(text or ""):
+    # full-width or mathematical letters and doubled spaces must not hide the phrase (review I4)
+    if _INSTRUCTIONS.search(_SPACES.sub(" ", unicodedata.normalize("NFKC", text or ""))):
         found.add("instructions")
     if name_shows_other_domain(from_.name, from_.addr):
         found.add("name_domain")
