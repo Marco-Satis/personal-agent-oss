@@ -4,6 +4,7 @@ The fake IMAP server runs in-process on 127.0.0.1 with a test-only certificate; 
 touches a real mail server or the network.
 """
 
+import imaplib
 import json
 import os
 import shutil
@@ -501,7 +502,8 @@ def test_sort_flags_moves_and_undo_brings_everything_back(server, certs, modes):
     assert not any(c.split()[0] in ("EXPUNGE", "COPY", "DELETE", "APPEND") for c in srv.commands)
     assert all("\\Deleted" not in c and "\\Seen" not in c for c in srv.commands if c.startswith("UID STORE"))
 
-    back = unsort(cfg, back=[1, 2], later_uidvalidity=1700000100, unflag=[5], uidvalidity=1700000000)
+    back = unsort(cfg, back=[1, 2], later_uidvalidity=1700000100, unflag=[5], uidvalidity=1700000000,
+                  folder="Später")
     assert back["ok"] and back["returned"] == [[1, 6], [2, 7]] and back["unflagged"] == [5]
     assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 4, 5, 6, 7]
     assert srv.folders[LATER_WIRE].messages == []
@@ -580,3 +582,111 @@ def test_sort_and_undo_end_to_end_through_the_worker_process(server, certs, tmp_
     assert all(m.flags == set() for m in srv.folders["INBOX"].messages)  # not flagged, not read
     assert srv.violations == []
     assert not any(c.split()[0] in ("EXPUNGE", "COPY", "DELETE", "APPEND") for c in srv.commands)
+
+
+# --- after the independent review (04.12.) --------------------------------------------------------------
+
+
+def test_guard_refuses_line_breaks_and_body_fetches_hidden_in_the_uid_set(server, certs):
+    for name, args in (("UID", ("FETCH", "1 BODY[]", "(UID)")), ("UID", ("SEARCH", "ALL\r\nA1 UID STORE 1 +FLAGS (\\Seen)")),
+                       ("STATUS", ('"INBOX"\r\n', "(MESSAGES)")), ("UID", ("FETCH", "1", "(UID)\n"))):
+        with pytest.raises(ProtocolGuard):
+            check_command(READ_MODE, name, args)
+    srv = server(folders=sort_folders(), modes={"sort"})
+    imap = GuardedIMAP("127.0.0.1", srv.port, context=tls_context(certs.ca.read_bytes()), timeout_s=5,
+                       mode="sort", sort_folder="Später")
+    try:
+        imap.login('"me@example.org"', PASSWORD)
+        imap.select('"INBOX"')
+        for attempt in (lambda: imap.uid("SEARCH", "ALL"), lambda: imap.uid("FETCH", "1", "(UID FLAGS RFC822.SIZE)"),
+                        lambda: imap.uid("FETCH", "1:*", "(UID FLAGS)"), lambda: imap.subscribe('"Other"')):
+            with pytest.raises(ProtocolGuard):
+                attempt()
+        assert imap.select('"Sp&AOQ-ter"')[0] == "NO"  # not there yet: nothing is selected afterwards
+        assert imap._pa_selected is None
+        with pytest.raises((ProtocolGuard, imaplib.IMAP4.error)):
+            imap.uid("STORE", "1", "+FLAGS.SILENT", "(\\Flagged)")
+    finally:
+        imap.logout()
+    assert srv.violations == []
+
+
+def test_sort_refuses_a_special_use_folder_and_subscribes_a_new_one(server, certs):
+    srv = server(folders=sort_folders(), modes={"sort", "special"})
+    result = sort(sort_cfg(srv, certs), later=[2])
+    assert result["errors"] == [{"account": "work", "code": "sort_folder_special"}] and result["moved"] == []
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 2, 3, 4, 5]
+    fresh = server(folders=sort_folders(), modes={"sort"})
+    assert sort(sort_cfg(fresh, certs), later=[2])["ok"]
+    assert f"SUBSCRIBE {LATER_WIRE}" in fresh.writes
+
+
+def test_copyuid_parsing_edge_cases():
+    from personal_agent.mail_worker import _copyuid
+
+    assert _copyuid([b"9 4:2 7:9"], [], [2, 3, 4]) == (9, {2: 7, 3: 8, 4: 9})  # a range may count down
+    assert _copyuid([b"9 2 7", b"9 3 8"], [], [2, 3]) == (9, {2: 7, 3: 8})  # several partial answers
+    assert _copyuid([b"9 2,3 7,7"], [], [2, 3]) == (None, {})  # two mails, one new UID: no mapping
+    assert _copyuid([b"9 2 7", b"8 3 8"], [], [2, 3]) == (None, {})  # answers that disagree
+    assert _copyuid([b"9 5 7"], [], [2]) == (None, {})  # a UID we did not move
+    assert _copyuid([], [b"[COPYUID 9 2 7] done"], [2]) == (9, {2: 7})
+    assert _copyuid([b"9 1:4294967295 1:4294967295"], [], [2]) == (None, {})  # no giant expansion
+
+
+class StubIMAP:
+    """Answers UID FETCH/STORE from a script, for the worker's batch logic."""
+
+    def __init__(self, fetch=None, store=None):
+        self.fetch, self.store = fetch, list(store or [])
+        self.untagged_responses = {}
+
+    def set_timeout(self, seconds):
+        pass
+
+    def uid(self, command, *args):
+        if command == "FETCH":
+            return "OK", self.fetch
+        return self.store.pop(0)
+
+
+def test_a_mail_without_flags_in_the_answer_is_skipped_and_partial_stores_are_reported(monkeypatch):
+    from personal_agent.mail_worker import Deadline, _current_flags, _store
+
+    deadline = Deadline(time.monotonic() + 30)
+    found = _current_flags(StubIMAP(fetch=[b"1 (UID 2 FLAGS (\\Seen))", b"2 (UID 3)"]), [2, 3], deadline)
+    assert found == {2: {"\\seen"}}  # 3 came without FLAGS: whether the person flagged it is unknown
+    monkeypatch.setattr(mail_worker, "MOVE_BATCH", 2)
+    done, uncertain = [], []
+    with pytest.raises(mail_worker.WorkerFailure):
+        _store(StubIMAP(store=[("OK", [None]), ("NO", [b"no"])]), [1, 2, 3, 4], "+", deadline, done, uncertain)
+    assert done == [1, 2] and uncertain == []
+
+    class Broken(StubIMAP):
+        def uid(self, command, *args):
+            raise TimeoutError()
+
+    with pytest.raises(TimeoutError):
+        _store(Broken(), [5, 6], "+", deadline, done, uncertain)
+    assert uncertain == [5, 6]  # sent, answer lost: reported as maybe done
+
+
+def test_unsort_runs_each_side_on_its_own_and_checks_the_folder_name(server, certs):
+    srv = server(folders=sort_folders(), modes={"sort"})
+    cfg = sort_cfg(srv, certs)
+    first = sort(cfg, flag=[5], later=[2])
+    assert first["ok"]
+    result = unsort(cfg, back=[1], later_uidvalidity=1700000100, folder="Alt", unflag=[5], uidvalidity=1700000000)
+    assert result["back_code"] == "sort_folder_changed" and result["unflag_code"] == "ok"
+    assert result["unflagged"] == [5] and result["returned"] == []
+    result = unsort(cfg, back=[1], later_uidvalidity=1, folder="Später")
+    assert result["back_code"] == "stale" and result["errors"] == [{"account": "work", "code": "stale"}]
+
+
+def test_inbox_twice_and_special_sort_folder_names_are_config_errors():
+    from personal_agent.mailconfig import MailConfigError
+
+    for extra in ({"folders": ["INBOX", "Inbox"]}, {"sort_folder": "Papierkorb"}, {"sort_folder": "SPAM"},
+                  {"sort_folder": "Gelöschte Elemente"}, {"sort_folder": "drafts", "drafts_folder": "Drafts"},
+                  {"sort_folder": "Entwurf"}):
+        with pytest.raises(MailConfigError):
+            config_for(account(**extra))

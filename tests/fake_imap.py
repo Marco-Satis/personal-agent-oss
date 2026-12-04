@@ -15,7 +15,7 @@ UID that disagree), no_imap4rev1, drafts (LIST and APPEND are served: appended m
 land in `appended` and in their folder; without this mode both are violations), sort
 (MOVE and UIDPLUS after login; SELECT, LIST, CREATE, UID MOVE and UID STORE are served and
 recorded in `writes`; COPYUID comes untagged, or tagged with copyuid_tagged, or not at all
-with no_copyuid).
+with no_copyuid; special makes LIST call every folder \\Trash).
 """
 
 from __future__ import annotations
@@ -261,7 +261,7 @@ class FakeIMAP:
                 self._no(conn, tag, "[AUTHENTICATIONFAILED] invalid credentials")
         elif command in ("LIST", "APPEND") and "drafts" in self.modes and state["auth"]:
             return self._drafts(conn, tag, command, rest, state)
-        elif command in ("SELECT", "CREATE", "LIST") and "sort" in self.modes and state["auth"]:
+        elif command in ("SELECT", "CREATE", "LIST", "SUBSCRIBE") and "sort" in self.modes and state["auth"]:
             return self._sort_command(conn, tag, command, rest, state)
         elif command in FORBIDDEN_COMMANDS:
             self.violations.append(command)
@@ -382,10 +382,14 @@ class FakeIMAP:
         name = args[-1] if args else ""
         if command == "LIST":
             if name in self.folders:
-                self._send(conn, f'* LIST (\\HasNoChildren) "/" "{name}"\r\n'.encode())
+                attrs = "\\HasNoChildren \\Trash" if "special" in self.modes else "\\HasNoChildren"
+                self._send(conn, f'* LIST ({attrs}) "/" "{name}"\r\n'.encode())
             self._ok(conn, tag)
             return True
         self.writes.append(f"{command} {name}")
+        if command == "SUBSCRIBE":
+            self._ok(conn, tag, "subscribed")
+            return True
         if command == "CREATE":
             if name in self.folders:
                 self._no(conn, tag, "[ALREADYEXISTS] exists")

@@ -731,11 +731,17 @@ confidential) and how many would move to a "later" folder (newsletters and autom
 
 `personal-agent mail sort` does it for real. It needs two switches: `PA_MAIL_SORT=on`, and per account
 `"sort_folder": "<name>"` with `"allow_sort": true` in the connector file. The server must support MOVE and UIDPLUS.
-That worker session may additionally create and list that one folder, select INBOX or that folder, move mail between
-the two and set or remove the `\Flagged` flag in INBOX; nothing else (no copy, no delete, no expunge, no other flag
-or folder). Every change goes into an undo log (`mail-sort-log.json` in the state folder, 0600), and
-`personal-agent mail undo [<run>]` moves the mails of a run back to INBOX and takes the flags off again; undo also
-works after sorting has been switched off. At most 200 changes per account and run.
+The sort folder must be a plain folder of its own: INBOX, the drafts folder, names like Sent, Trash, Spam or Junk and
+any folder the server marks as a special-use folder (RFC 6154) are refused; a missing folder is created and subscribed.
+That worker session may additionally create, subscribe and list that one folder, select INBOX or that folder, move
+mail between the two and set or remove the `\Flagged` flag in INBOX; nothing else (no search, no copy, no delete, no
+expunge, no other flag or folder, no line breaks in any argument). Every change goes into an undo log
+(`mail-sort-log.json` in the state folder, 0600, the last 200 account runs); each account is written there as pending before
+the worker starts, so a crash leaves a trace. A mail that sorting has decided on once (up to the last 5000 per account) is never decided on again,
+so undo and your own changes are not reverted by the next run. `personal-agent mail undo [<run>]` moves the mails of a
+run back to INBOX and takes the flags off again; undo works while `PA_MAIL_SORT` is off but still needs `allow_sort`
+for the account and the same sort folder. At most 200 changes per account and run, of which at most 100 flags.
+Paused accounts are never logged in to, and a damaged undo log stops both sort and undo until it is checked by hand.
 
 ### Voice messages
 

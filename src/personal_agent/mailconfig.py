@@ -53,6 +53,16 @@ _ACCOUNT_KEYS = frozenset(("name", "host", "port", "user", "password", "folders"
 _CALENDAR_KEYS = frozenset(("name", "url", "ca_file"))
 
 
+# Folder names (casefolded) that the sort folder must never be: inbox, drafts, sent, trash, junk, outbox
+# in the languages the providers use. The worker also refuses RFC 6154 special-use folders by attribute.
+_SPECIAL_FOLDER_NAMES = frozenset((
+    "inbox", "drafts", "draft", "entwurf", "entwürfe", "sent", "sent items", "sent messages", "gesendet",
+    "gesendete objekte", "gesendete elemente", "trash", "deleted", "deleted items", "deleted messages", "papierkorb",
+    "gelöscht", "gelöschte objekte", "gelöschte elemente", "spam", "junk", "junk e-mail", "junk-e-mail",
+    "bulk mail", "unbekannt", "outbox", "postausgang", "all mail", "alle nachrichten",
+))
+
+
 class MailConfigError(ValueError):
     """The connector config is unusable. The message names a key path, never a value."""
 
@@ -256,8 +266,8 @@ def _account(obj: object, index: int) -> MailAccount:
     if not isinstance(raw_folders, list) or not 1 <= len(raw_folders) <= MAX_FOLDERS:
         raise MailConfigError(f"{where}.folders must be a list of 1-{MAX_FOLDERS} folder names")
     folders = tuple(_folder(f, f"{where}.folders[{i}]") for i, f in enumerate(raw_folders))
-    if len(set(folders)) != len(folders):
-        raise MailConfigError(f"{where}.folders has a folder twice")
+    if len({"INBOX" if f.upper() == "INBOX" else f for f in folders}) != len(folders):
+        raise MailConfigError(f"{where}.folders has a folder twice")  # INBOX in any case is one folder
     address = data.get("address")
     if address is not None and (not isinstance(address, str) or len(address) > 254
                                 or not ADDRESS_RE.fullmatch(address)):
@@ -273,8 +283,10 @@ def _account(obj: object, index: int) -> MailAccount:
     sort_folder = data.get("sort_folder")
     if sort_folder is not None:
         sort_folder = _folder(sort_folder, f"{where}.sort_folder")
-        if sort_folder.upper() == "INBOX" or sort_folder == drafts:
-            raise MailConfigError(f"{where}.sort_folder must be its own folder, not INBOX or the drafts folder")
+        if sort_folder.casefold() in _SPECIAL_FOLDER_NAMES or (drafts and sort_folder.casefold() == drafts.casefold()):
+            # trash and junk get emptied by the provider: moving mail there would delete it
+            raise MailConfigError(f"{where}.sort_folder must be its own folder, not INBOX, trash, junk, sent "
+                                  "or drafts")
         if any(ch in sort_folder for ch in "/.*%\\\"") or sort_folder != sort_folder.strip():
             # a top-level name: no hierarchy separator, no LIST wildcard that could match other folders
             raise MailConfigError(f"{where}.sort_folder must be a plain top-level name")

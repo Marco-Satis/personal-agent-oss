@@ -47,7 +47,7 @@ def test_cli_has_no_command_that_sends_to_a_session():
     assert set(_subcommands(commands["watch"])) == {"check"}  # alerts to the owner's channel, never to a session
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}
-    # read-only: nothing that sends, moves or deletes mail
+    # nothing sends or deletes mail; sort/undo only move between INBOX and one sort folder, off unless switched on
     assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show", "sort", "undo"}
 
 
