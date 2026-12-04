@@ -509,7 +509,26 @@ def test_sort_preview_counts_names_senders_and_changes_nothing(config, monkeypat
     assert "me@own.example" not in text and "spam@x.example" not in text  # kept sender, Spam folder left alone
     flagged = text.split("Would be flagged as important:")[1]
     assert "Shop Billing" in flagged and "Bob" not in flagged
-    assert [command for command, _ in worker.calls] == ["scan"]  # read only
+    assert [command for command, _ in worker.calls if command != "describe"] == ["scan"]  # read only, no login
+
+
+class AddressWorker(StubWorker):
+    def call(self, command, payload, timeout_s=None):
+        if command == "describe":
+            self.calls.append((command, payload))
+            return {"accounts": [{"name": "webde1", "address": "first@mail.example"}, {"name": "webde2"}]}
+        return super().call(command, payload, timeout_s)
+
+
+def test_accounts_are_named_by_their_address_on_the_console(config):
+    worker = AddressWorker(scan=sort_scan())
+    svc = service(config, worker)
+    preview = svc.sort_preview(force=True)
+    assert "first@mail.example: flag 2" in preview and "webde1" not in preview
+    assert "webde2: flag 0" in preview  # no address configured: the name stays
+    overview, _ = svc.command(parse_mail_command("mail"))
+    assert "first@mail.example · INBOX" in overview
+    assert sum(1 for command, _ in worker.calls if command == "describe") == 1  # once per config state
 
 
 def test_cli_mail_sort_is_off_until_switched_on(config, capsys):

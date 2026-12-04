@@ -704,6 +704,9 @@ over implicit TLS only, with `EXAMINE` and `BODY.PEEK` so nothing changes on the
                "address": "me@example.org", "drafts_folder": "Drafts", "allow_draft_append": true}]}
 ```
 
+Every output (commands, sort runs, notices, the MCP server) names an account by its `address`; an account
+without one keeps its name.
+
 | Command | What it does |
 |---|---|
 | `mail` | counts per folder, mails per category (call back from a phone service, deadline/legal, invoice/payment, complaint, request, confidential, newsletter), the latest mails, and mailbox problems |
