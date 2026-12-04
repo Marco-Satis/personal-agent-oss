@@ -255,5 +255,6 @@ def start_mail_poll_thread(config: "Config", stop: threading.Event,
     thread = threading.Thread(target=_poll_loop, args=(poller, stop, config.mail_poll_min * 60.0),
                               daemon=True, name="mail-poll")
     thread.start()
-    log.info("mail check every %d min (push: %s)", config.mail_poll_min, config.mail_push)
+    log.info("mail check every %d min (push: %s, sort: %s)", config.mail_poll_min, config.mail_push,
+             "on" if config.mail_sort else "off")
     return thread
