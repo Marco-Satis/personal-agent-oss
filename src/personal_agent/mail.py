@@ -79,6 +79,9 @@ LOCK_WAIT_S = 5.0
 SCAN_GAP_S = 60.0
 SPAWNS_PER_HOUR = 30
 TELEGRAM_SPAWNS_PER_HOUR = 10
+MCP_SPAWNS_PER_HOUR = 10   # a Claude session through the pa-mail MCP: its own share, never all of them
+ORIGINS = ("console", "telegram", "mcp")
+SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR}
 
 SHOW_CHARS_CONSOLE = 4000
 SHOW_CHARS_TELEGRAM = 1500
@@ -502,7 +505,7 @@ def validate_cache(data: object) -> dict:
         spawns = limits.get("spawns")
         for entry in spawns[-200:] if isinstance(spawns, list) else ():
             if isinstance(entry, list) and len(entry) == 2 and _number(entry[0]) is not None \
-                    and entry[1] in ("console", "telegram"):
+                    and entry[1] in ORIGINS:
                 result["limits"]["spawns"].append([float(entry[0]), entry[1]])
         scans = limits.get("scans")
         for name, at in scans.items() if isinstance(scans, dict) else ():
@@ -589,16 +592,17 @@ class MailCache:
         """Count one worker start (and, for a scan, one scan per account) against the limits.
 
         Returns (allowed, accounts that may be scanned now). Not allowed: more than
-        SPAWNS_PER_HOUR starts in the last hour (TELEGRAM_SPAWNS_PER_HOUR from Telegram),
-        or every named account was scanned less than SCAN_GAP_S ago."""
-        origin = "telegram" if origin == "telegram" else "console"
+        SPAWNS_PER_HOUR starts in the last hour (TELEGRAM_SPAWNS_PER_HOUR from Telegram,
+        MCP_SPAWNS_PER_HOUR from a Claude session), or every named account was scanned less than
+        SCAN_GAP_S ago."""
+        origin = origin if origin in SUB_LIMITS else "console"
         now = self.clock()
         with self._locked():
             data = self._read()
             limits = data["limits"]
             spawns = [s for s in limits["spawns"] if 0 <= now - s[0] < 3600]
             if len(spawns) >= SPAWNS_PER_HOUR or (
-                    origin == "telegram" and sum(1 for s in spawns if s[1] == "telegram") >= TELEGRAM_SPAWNS_PER_HOUR):
+                    origin in SUB_LIMITS and sum(1 for s in spawns if s[1] == origin) >= SUB_LIMITS[origin]):
                 return False, []
             allowed: list[str] = []
             if scan_accounts is not None:
@@ -808,6 +812,8 @@ class MailService:
         self.problem = problem
         self.clock = clock
         self._since = since
+        self._addresses: dict[str, str] = {}
+        self._addresses_stamp: str | None = None
 
     def __repr__(self) -> str:
         return "MailService()"
@@ -822,6 +828,30 @@ class MailService:
         return cls(config, worker, MailCache(config.state_dir), problem=problem)
 
     # --- helpers ---
+
+    def account_addresses(self) -> dict[str, str]:
+        """{name: the account's own address} from the mail config through the worker's describe (no login),
+        asked again only when the connector file changes. Accounts are named to the owner by address (bb64)."""
+        stamp = config_stamp(self.config.mail_config)
+        if stamp == self._addresses_stamp and self._addresses:
+            return dict(self._addresses)
+        if self.worker is None or self.problem:
+            return dict(self._addresses)
+        try:
+            described = self.worker.call("describe", {})
+        except WorkerError as exc:
+            log.warning("mail: account addresses unavailable (%s)", exc.code)
+            return dict(self._addresses)
+        addresses: dict[str, str] = {}
+        for item in described.get("accounts") or []:
+            if not isinstance(item, dict):
+                continue
+            name, address = item.get("name"), item.get("address")
+            if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(address, str) \
+                    and len(address) <= 254 and ADDRESS_RE.fullmatch(address):
+                addresses[name] = address
+        self._addresses, self._addresses_stamp = addresses, stamp
+        return dict(addresses)
 
     def forbidden_roots(self) -> list[str]:
         roots = [self.config.vault_path, self.config.state_dir]
@@ -1387,6 +1417,14 @@ class MailService:
             text += f" · stopped: {hint}; run mail undo {entry['id']} again"
         return text, bool(code) or bool(notes)
 
+    def read_for_model(self, ref: str, chars: int = SHOW_CHARS_CONSOLE) -> tuple[str, bool]:
+        """One mail for a Claude session (pa-mail MCP): framed as data, one-time codes masked."""
+        meta, item, error = self._fetch(ref, "mcp", chars)
+        if error:
+            return error, True
+        assert meta is not None and item is not None
+        return self._render_show(meta, item, chars, False, mask=True), False
+
     def _show(self, ref: str, channel: str) -> tuple[str, bool]:
         telegram = channel == "telegram"
         chars = SHOW_CHARS_TELEGRAM if telegram else SHOW_CHARS_CONSOLE
@@ -1477,13 +1515,6 @@ class MailService:
         meta = self.cache.find(ref)
         if meta is None:
             return "unknown mail id; run mail", True
-        if not meta.from_addr:
-            return "this mail has no valid sender address to reply to", True
-        if self.problem or self.worker is None:
-            return f"draft not saved: {self.problem or 'mail worker unavailable'}", True
-        paused = self._paused_now()
-        if paused is None or meta.account in paused:
-            return f"draft not saved ({PAUSED_TEXT if paused else 'mail cache unreadable'})", True
         path, error = self._draft_file(ref)
         if error:
             return error, True
@@ -1491,8 +1522,31 @@ class MailService:
             body = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             return f"draft not saved: the file could not be read ({type(exc).__name__})", True
+        return self.draft_reply(ref, body)
+
+    def draft_reply(self, ref: str, body: str, origin: str = "console") -> tuple[str, bool]:
+        """A complete reply to one cached mail (to its sender, subject "Re: ...", this body) in the drafts
+        folder of the same account. Never sends; the person sends it from their mail program."""
+        meta = self.cache.find(ref)
+        if meta is None:
+            return "unknown mail id; run mail", True
+        if not meta.from_addr:
+            return "this mail has no valid sender address to reply to", True
+        if not isinstance(body, str) or not body.strip():
+            return "draft not saved: the reply text is empty", True
         if len(body) > MAX_DRAFT_FILE:
-            return "draft not saved: the file is longer than 20000 characters", True
+            return "draft not saved: the reply is longer than 20000 characters", True
+        if self.problem or self.worker is None:
+            return f"draft not saved: {self.problem or 'mail worker unavailable'}", True
+        paused = self._paused_now()
+        if paused is None or meta.account in paused:
+            return f"draft not saved ({PAUSED_TEXT if paused else 'mail cache unreadable'})", True
+        try:
+            allowed, _ = self.cache.reserve(origin)  # a draft is a login too: it counts against the limits
+        except (OSError, TimeoutError) as exc:
+            return f"draft not saved (cache {type(exc).__name__})", True
+        if not allowed:
+            return "draft not saved now (too many mail requests this hour; try later)", True
         subject = meta.subject if meta.subject.lower().startswith(("re:", "aw:")) else f"Re: {meta.subject}"
         try:
             response = self.worker.call("draft", {"account": meta.account, "to": meta.from_addr,
@@ -1513,7 +1567,7 @@ class MailService:
         return (f"draft saved in {clean_line(meta.account, 24)}/{folder}: to {meta.from_addr}, "
                 f"subject {clean_line(subject, 80)}. Nothing was sent; send it from your mail program."), False
 
-    def _render_show(self, meta: MessageMeta, item: dict, chars: int, telegram: bool) -> str:
+    def _render_show(self, meta: MessageMeta, item: dict, chars: int, telegram: bool, mask: bool = False) -> str:
         from_name = clean_line(item.get("from_name") if isinstance(item.get("from_name"), str) else "", 60)
         from_addr = _address(item.get("from_addr"))
         reply_to = _address(item.get("reply_to_addr"))
@@ -1539,7 +1593,8 @@ class MailService:
         except (OverflowError, OSError, ValueError):
             when = "unknown"
         lines.append(f"Date: {when}")
-        lines.append(f"Subject: {inert(mask_codes(subject) if telegram else subject, 200)}")
+        mask = mask or telegram  # one-time codes never go to a phone notice or a model
+        lines.append(f"Subject: {inert(mask_codes(subject) if mask else subject, 200)}")
         notes = []
         if attachments:
             notes.append(f"Attachments: {attachments} (not shown)")
@@ -1555,7 +1610,7 @@ class MailService:
                 lines.append("Payment check: " + line)
         lines.append("---")
         gutter = TELEGRAM_GUTTER if telegram else CONSOLE_GUTTER
-        if telegram:
+        if mask:
             text = mask_codes(text)  # the whole text: a code on the line after "Your code:" is masked too (T-09)
         for line in text.split("\n") if text else ["(empty)"]:
             if telegram:

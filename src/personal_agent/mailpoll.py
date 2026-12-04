@@ -26,8 +26,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Callable
 
-from .mail import CacheView, MailService, MessageMeta, WorkerError, config_stamp
-from .mailconfig import ADDRESS_RE, NAME_RE
+from .mail import CacheView, MailService, MessageMeta, config_stamp
+from .mailconfig import NAME_RE
 from .mailparse import mask_codes
 from .mailtriage import IMPORTANT, classify, label
 from .notify import mail_notice
@@ -96,8 +96,7 @@ class MailPoller:
         self.service = service
         self.notifier = notifier
         self.clock = clock
-        self._addresses: dict[str, str] = {}
-        self._addresses_stamp: str | None = None
+        self._labels: dict[str, str] = {}
 
     def __repr__(self) -> str:
         return "MailPoller()"
@@ -116,36 +115,13 @@ class MailPoller:
     # --- account names ---
 
     def account_label(self, name: str) -> str:
-        return self._addresses.get(name, name)
-
-    def _refresh_addresses(self, stamp: str | None) -> None:
-        """The addresses from the mail config, through the worker's describe (no login, no mailbox)."""
-        if stamp == self._addresses_stamp and self._addresses:
-            return
-        worker = self.service.worker
-        if worker is None or self.service.problem:
-            return
-        try:
-            described = worker.call("describe", {})
-        except WorkerError as exc:
-            log.warning("mail poll: account addresses unavailable (%s)", exc.code)
-            return
-        addresses: dict[str, str] = {}
-        for item in described.get("accounts") or []:
-            if not isinstance(item, dict):
-                continue
-            name, address = item.get("name"), item.get("address")
-            if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(address, str) \
-                    and len(address) <= 254 and ADDRESS_RE.fullmatch(address):
-                addresses[name] = address
-        self._addresses = addresses
-        self._addresses_stamp = stamp
+        return self._labels.get(name, name)
 
     # --- one check ---
 
     def tick(self) -> None:
         stamp = config_stamp(self.config.mail_config)
-        self._refresh_addresses(stamp)
+        self._labels = self.service.account_addresses()  # describe only when the mail config changed
         view, note = self.service.refresh(True, "poll")
         if note:
             log.info("mail poll: %s", note.strip("()")[:200])

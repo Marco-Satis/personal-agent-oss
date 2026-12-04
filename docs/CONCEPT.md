@@ -115,6 +115,14 @@ Later versions split the agent into processes with different rights:
 The mail reader cannot reach the session controller's interface, and the session controller never
 receives raw mail text, only a short structured summary that you confirmed.
 
+One deliberate, opt-in exception: the `pa-mail` MCP server (`mail_mcp.py`) lets your own Claude Code
+sessions read mail and save reply drafts. A crafted mail can then influence such a session, so the server
+is built to limit what that can achieve: it has no tool that sends, deletes, moves or flags mail and none
+that names a free recipient (a draft always answers the sender of a cached mail), every answer frames mail
+text as data written by others, one-time codes are masked before any text reaches the session, the
+worker's warning signals are shown, the passwords stay in the worker, and Claude sessions get their own
+share of worker starts (10 per hour). Sending stays a separate, approved step outside the session.
+
 ### 3. Approval before anything leaves
 
 Nothing is sent on your behalf without an explicit approval: no e-mail, no customer reply, no message

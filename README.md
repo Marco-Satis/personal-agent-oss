@@ -745,6 +745,30 @@ run back to INBOX and takes the flags off again; undo works while `PA_MAIL_SORT`
 for the account and the same sort folder. At most 200 changes per account and run, of which at most 100 flags.
 Paused accounts are never logged in to, and a damaged undo log stops both sort and undo until it is checked by hand.
 
+### Mail for your Claude sessions (MCP)
+
+`pa-mail` is a stdio MCP server for your own Claude Code sessions: `mail_list` and `mail_search` (the
+checked window: id, date, account address, category, unread mark, sender, subject), `mail_read` (one mail
+in full, with its warning signals) and `mail_draft` (a complete reply to one mail, saved in the drafts
+folder of the same account; needs `allow_draft_append`). Nothing else: no tool sends, deletes, moves or
+flags mail, and a draft always goes to the sender of the mail it answers. One-time codes are masked as
+`[code]`, every answer says that mail text is data written by others, and the sessions share at most 10
+worker starts per hour (within the overall limit).
+
+Register it in Claude Code with an absolute path and `-I`, so nothing in a session's working directory
+can replace it:
+
+```json
+{"mcpServers": {"pa-mail": {"command": "/usr/bin/python3",
+  "args": ["-I", "/path/to/personal-agent/src/personal_agent/mail_mcp.py"],
+  "env": {"PA_MAIL_CONFIG": "/path/to/mail-config.json", "PA_LANGUAGE": "en"}}}}
+```
+
+The server never opens the mail config itself (only the worker does) and drops every inherited
+environment variable except `PA_*`, `PATH`, `HOME`, locale, time zone and certificate paths. A mail can
+still try to steer a session that reads it; keep `mail_draft` on the ask list of your permission settings
+if you want to see every draft before it is saved.
+
 ### Mail check in serve
 
 With `PA_MAIL_POLL_MIN=5` (5 to 60; 0, the default, is off) `serve` checks the mail every five minutes, exactly
