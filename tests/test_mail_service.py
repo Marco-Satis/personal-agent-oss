@@ -485,7 +485,8 @@ def sort_scan():
                    record(2, "Neue Angebote", sender="news@shop.example", name="Shop", lst=True),
                    record(3, "Systemmeldung", sender="me@own.example", name="Ich", lst=True),
                    record(4, "Mahnung zur Rechnung 4711", sender="bill@shop.example", name="Shop Billing",
-                          date=NOW - 60)],
+                          date=NOW - 60),
+                   record(7, "Ihr Verification Code ist 303047", sender="noreply@host.example", name="Host")],
         "webde2": [record(5, "Hallo", sender="bob@example.org", name="Bob")],
     })
     scan["accounts"][1]["folders"]["Spam"] = {"uidvalidity": 3, "uidnext": 9, "messages": 1, "unseen": 1,
@@ -499,7 +500,8 @@ def test_sort_preview_counts_names_senders_and_changes_nothing(config, monkeypat
     svc = service(Config.from_env(), worker)
     text = svc.sort_preview(force=True)
     assert "nothing was changed" in text.splitlines()[0]
-    assert "webde1: flag 1 · later 2 · keep 1" in text
+    assert "webde1: flag 2 · later 2 · keep 1" in text
+    assert "303047" not in text  # the list gets passed on, so codes are masked on the console too
     assert "webde2: flag 0 · later 0 · keep 1" in text
     assert "    2  news@shop.example" in text  # sender totals point at a wrong rule
     assert "me@own.example" not in text and "spam@x.example" not in text  # kept sender, Spam folder left alone

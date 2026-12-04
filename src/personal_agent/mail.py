@@ -1040,7 +1040,8 @@ class MailService:
             for m in sorted(flagged, key=lambda m: -(m.date or 0.0))[:SEARCH_HITS]:
                 category = classify(m.subject, is_list=m.is_list, is_auto=m.is_auto)
                 lines.append(f"  {m.ref} {_when(m.date, now)} {_pad(m.account, 12)} {_pad(names(m), 20)} "
-                             f"{_pad(display_subject(m.subject, 40), 40)}  {category_label(category, self.config.language)}")
+                             f"{_pad(display_subject(mask_codes(m.subject), 40), 40)}  "
+                             f"{category_label(category, self.config.language)}")  # a review list gets passed on
         lines.append("Keep a sender out of the later folder: PA_MAIL_KEEP_SENDERS=address,@domain")
         return "\n".join(lines)
 
