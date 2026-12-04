@@ -235,6 +235,8 @@ class FakeIMAP:
             caps = "IMAP4" if "no_imap4rev1" in self.modes else "IMAP4rev1 AUTH=PLAIN"
             if "logindisabled" in self.modes:
                 caps += " LOGINDISABLED"
+            if "move" in self.modes and state.get("auth"):
+                caps += " MOVE UIDPLUS"
             self._send(conn, f"* CAPABILITY {caps}\r\n".encode())
             self._ok(conn, tag)
         elif command == "NOOP":

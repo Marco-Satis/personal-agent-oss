@@ -106,6 +106,8 @@ ERROR_CODES = frozenset((
     "internal", "bad_request",
 ))
 COMMANDS = ("describe", "check", "scan", "bodies", "draft")
+# server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
+FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
 
 SCAN_FIELDS = "FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED"
@@ -865,12 +867,18 @@ def _check(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     results: list[dict] = []
     for account in accounts:
         code = "ok"
+        features: list[str] = []
         imap = None
         try:
             context = tls_context(read_ca_file(account.ca_file, roots))
             if connect_now:
                 share = deadline.share(max(MIN_ACCOUNT_SHARE_S, deadline.remaining() / len(accounts)))
                 imap = connect(account, context, share)
+                imap.set_timeout(share.op_timeout())
+                typ, data = imap.capability()  # after login: many servers announce more than in the greeting
+                if typ == "OK":
+                    words = b" ".join(d for d in data or () if isinstance(d, bytes)).decode("ascii", "replace")
+                    features = sorted(FEATURES & set(words.upper().split()))
                 for folder in account.folders:
                     imap.set_timeout(share.op_timeout())
                     typ, _ = imap.status(quote_mailbox(folder), "(MESSAGES)")
@@ -881,7 +889,7 @@ def _check(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
             code = error_code(exc)
         finally:
             close_quietly(imap)
-        results.append({"account": account.name, "code": code})
+        results.append({"account": account.name, "code": code, **({"features": features} if features else {})})
     calendars = [{"calendar": c.name, "code": "not_checked"} for c in config.calendars]
     errors = [{"account": r["account"], "code": r["code"]} for r in results if r["code"] != "ok"]
     return {"ok": not errors, "errors": errors, "accounts": results, "calendars": calendars}

@@ -412,3 +412,14 @@ def test_client_failures(tmp_path, monkeypatch, body, code):
         client.call("scan", {}, timeout_s=0.5)
     assert info.value.code == code
     assert time.monotonic() - started < 8
+
+
+def test_check_reports_server_features_after_login(server, certs):
+    srv = server(modes={"move"})
+    cfg = config_for(account(port=srv.port, ca_file=certs.ca))
+    online = handle({"protocol": 1, "command": "check", "connect": True}, cfg, time.monotonic())
+    assert online["accounts"] == [{"account": "work", "code": "ok", "features": ["MOVE", "UIDPLUS"]}]
+    plain = server()
+    cfg = config_for(account(port=plain.port, ca_file=certs.ca))
+    online = handle({"protocol": 1, "command": "check", "connect": True}, cfg, time.monotonic())
+    assert online["accounts"] == [{"account": "work", "code": "ok"}]  # no feature list without features

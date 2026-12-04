@@ -842,7 +842,8 @@ def _cmd_mail(config: Config, args: argparse.Namespace) -> int:
         if isinstance(entry, dict):
             code = clean_text(entry.get("code"), 24)
             ok = ok and code == "ok"
-            print(f"{clean_text(entry.get('account'), 24)}: {code}")
+            features = [clean_text(f, 16) for f in entry.get("features") or [] if isinstance(f, str)][:8]
+            print(f"{clean_text(entry.get('account'), 24)}: {code}" + (f" ({', '.join(features)})" if features else ""))
     if cache is not None:
         cache.record_logins({"accounts": [{"name": e.get("account"), "error": None if e.get("code") == "ok"
                                            else e.get("code")} for e in result.get("accounts") or []
