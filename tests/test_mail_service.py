@@ -787,6 +787,9 @@ def test_sort_never_logs_in_to_an_account_without_allow_sort(config, monkeypatch
     assert not any(command == "sort" for command, _ in worker.calls)
     spawns = json.loads((config.state_dir / "mail-cache.json").read_text())["limits"]["spawns"]
     assert [origin for _, origin in spawns] == ["sort"]  # the refresh counted in the sort share
+    preview = svc.sort_preview()
+    assert "webde1: flag 2 · later 2 · keep 1 · only shown (no allow_sort)" in preview
+    assert "webde2: flag 0 · later 0 · keep 1\n" in preview
 
 
 def test_sort_without_account_settings_changes_nothing(config, monkeypatch):

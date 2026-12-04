@@ -1167,10 +1167,12 @@ class MailService:
                  f"nothing was changed){(' ' + note) if note else ''}"]
         if state is None:
             lines.append(self._damaged_log())
+        sortable = self.sortable_accounts()
         for account in sorted({m.account for m, _ in plan}):
             counts = Counter(action for m, action in plan if m.account == account)
+            only_shown = "" if sortable is None or account in sortable else " · only shown (no allow_sort)"
             lines.append(f"{clean_line(self._label(account), 254)}: flag {counts['flag']} · later {counts['later']} · "
-                         f"keep {counts['keep']}")
+                         f"keep {counts['keep']}{only_shown}")
         later = Counter((m.from_addr or m.from_name or "?").lower() for m, action in plan if action == "later")
         if later:
             lines.append("Would go to the later folder, by sender:")
