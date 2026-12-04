@@ -510,12 +510,134 @@ def test_sort_preview_counts_names_senders_and_changes_nothing(config, monkeypat
     assert [command for command, _ in worker.calls] == ["scan"]  # read only
 
 
-def test_cli_mail_sort_needs_dry_run(config, capsys):
+def test_cli_mail_sort_is_off_until_switched_on(config, capsys):
     from personal_agent.cli import main
 
     svc = service(config, StubWorker(scan=sort_scan()), clock=time.time)
     svc.refresh(True, "console")
-    assert main(["mail", "sort"]) == 2
-    assert "--dry-run" in capsys.readouterr().out
+    assert main(["mail", "sort"]) == 1
+    assert "PA_MAIL_SORT=on" in capsys.readouterr().out
     assert main(["mail", "sort", "--dry-run"]) == 0
     assert "nothing was changed" in capsys.readouterr().out
+    assert main(["mail", "undo"]) == 1
+    assert "nothing to undo" in capsys.readouterr().out
+    assert main(["mail", "undo", "xyz"]) == 1
+    assert "six hex" in capsys.readouterr().out
+
+
+class SortWorker(StubWorker):
+    """Answers scan from sort_scan() and sort/unsort from scripted answers (default: all done)."""
+
+    def __init__(self, sort_answers=None, unsort_answers=None):
+        super().__init__(scan=sort_scan())
+        self.sort_answers = list(sort_answers or [])
+        self.unsort_answers = list(unsort_answers or [])
+
+    def call(self, command, payload, timeout_s=None):
+        if command == "sort":
+            self.calls.append((command, payload))
+            if self.sort_answers:
+                return self.sort_answers.pop(0)
+            moved = [[u, 100 + u] for u in payload["later"]]
+            return {"ok": True, "errors": [], "account": payload["account"], "folder": "Später",
+                    "flagged": payload["flag"], "moved": moved, "later_uidvalidity": 555, "skipped": 0}
+        if command == "unsort":
+            self.calls.append((command, payload))
+            if self.unsort_answers:
+                return self.unsort_answers.pop(0)
+            return {"ok": True, "errors": [], "returned": [[u, 200 + u] for u in payload.get("back", [])],
+                    "unflagged": payload.get("unflag", []), "skipped": 0}
+        return super().call(command, payload, timeout_s)
+
+
+def sort_service(config, monkeypatch, worker):
+    monkeypatch.setenv("PA_MAIL_SORT", "on")
+    monkeypatch.setenv("PA_MAIL_KEEP_SENDERS", "me@own.example")
+    return service(Config.from_env(), worker)
+
+
+def test_sort_apply_sends_the_plan_logs_every_change_and_undo_reverses_it(config, monkeypatch):
+    worker = SortWorker()
+    svc = sort_service(config, monkeypatch, worker)
+    text, error = svc.sort_apply(force=True)
+    assert not error
+    sorts = [payload for command, payload in worker.calls if command == "sort"]
+    assert [p["account"] for p in sorts] == ["webde1"]  # webde2 has nothing to sort
+    assert sorts[0]["flag"] == [4, 7] and sorts[0]["later"] == [1, 2]  # the kept sender (3) is not sent
+    assert sorts[0]["uidvalidity"] == 7
+    run = text.splitlines()[0].split()[2]
+    assert "webde1: flagged 2 · moved 2 to Später · skipped 0" in text and f"mail undo {run}" in text
+    log = svc._sort_log()
+    assert len(log) == 1 and log[0]["moved"] == [[1, 101], [2, 102]] and log[0]["later_uidvalidity"] == 555
+    assert oct(os.stat(config.state_dir / "mail-sort-log.json").st_mode & 0o777) == "0o600"
+
+    text, error = svc.sort_undo()
+    assert not error and "back in INBOX 2 · flag removed 2" in text
+    unsort = [payload for command, payload in worker.calls if command == "unsort"][0]
+    assert unsort["back"] == [101, 102] and unsort["later_uidvalidity"] == 555
+    assert unsort["unflag"] == [4, 7] and unsort["uidvalidity"] == 7
+    assert svc._sort_log()[0]["undone"] is True
+    text, error = svc.sort_undo()
+    assert error and "nothing to undo" in text
+
+
+def test_sort_keeps_partial_results(config, monkeypatch):
+    partial = {"ok": False, "errors": [{"account": "webde1", "code": "protocol"}], "account": "webde1",
+               "folder": "Später", "flagged": [4], "moved": [[1, None]], "later_uidvalidity": None, "skipped": 0,
+               "code": "protocol"}
+    worker = SortWorker(sort_answers=[partial])
+    svc = sort_service(config, monkeypatch, worker)
+    text, error = svc.sort_apply(force=True)
+    assert error and "flagged 1 · moved 1" in text and "stopped: protocol" in text
+    assert "no new UIDs" in text
+    entry = svc._sort_log()[0]
+    assert entry["flagged"] == [4] and entry["moved"] == [[1, None]]
+    text, error = svc.sort_undo()
+    unsort = [payload for command, payload in worker.calls if command == "unsort"][0]
+    assert "back" not in unsort and unsort["unflag"] == [4]  # a move without a new UID cannot be undone
+    assert "by hand" in text
+
+
+def test_undo_that_stops_halfway_can_run_again(config, monkeypatch):
+    half = {"ok": False, "errors": [{"account": "webde1", "code": "stale"}], "returned": [[101, 201]],
+            "unflagged": [], "skipped": 0, "code": "stale"}
+    worker = SortWorker(unsort_answers=[half])
+    svc = sort_service(config, monkeypatch, worker)
+    svc.sort_apply(force=True)
+    text, error = svc.sort_undo()
+    assert error and "back in INBOX 1" in text and "inbox changed" in text
+    entry = svc._sort_log()[0]
+    assert entry["undone"] is False and entry["moved"] == [[2, 102]] and entry["flagged"] == [4, 7]
+    text, error = svc.sort_undo()
+    assert not error and svc._sort_log()[0]["undone"] is True
+    second = [payload for command, payload in worker.calls if command == "unsort"][1]
+    assert second["back"] == [102]
+
+
+def test_sort_log_drops_damaged_entries(config, monkeypatch):
+    from personal_agent.statefiles import write_private_json
+    good = {"id": "a1b2c3", "at": NOW, "account": "webde1", "folder": "Später", "uidvalidity": 7,
+            "later_uidvalidity": 5, "flagged": [1], "moved": [[2, 3]], "undone": False}
+    bad = [dict(good, id="../x"), dict(good, account="Bad Name"), dict(good, moved=[[2, "3"]]),
+           dict(good, flagged=[0]), dict(good, uidvalidity=True), "text"]
+    write_private_json(config.state_dir, "mail-sort-log.json", {"version": 1, "runs": bad + [good]})
+    svc = sort_service(config, monkeypatch, SortWorker())
+    assert [e["id"] for e in svc._sort_log()] == ["a1b2c3"]
+
+
+def test_sort_apply_is_off_without_the_switch(config):
+    worker = SortWorker()
+    text, error = service(config, worker).sort_apply(force=True)
+    assert error and "PA_MAIL_SORT=on" in text and worker.calls == []
+
+
+def test_sort_never_logs_in_to_a_paused_account(config, monkeypatch):
+    from personal_agent.mail import config_stamp
+
+    worker = SortWorker()
+    svc = sort_service(config, monkeypatch, worker)
+    svc.refresh(True, "console")
+    svc.cache.record_logins({"accounts": [{"name": "webde1", "error": "auth"}]}, config_stamp(config.mail_config))
+    text, error = svc.sort_apply()
+    assert "webde1: paused" in text and "Nothing to sort" in text
+    assert not any(command == "sort" for command, _ in worker.calls)

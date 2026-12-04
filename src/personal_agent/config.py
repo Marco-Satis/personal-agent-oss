@@ -397,6 +397,7 @@ class Config:
     mail_cache_s: int = 300          # PA_MAIL_CACHE_S: `mail` reuses a fresher cache
     mail_telegram: str = "counts"    # PA_MAIL_TELEGRAM: off | counts | subjects | full
     mail_keep_senders: tuple[str, ...] = ()  # PA_MAIL_KEEP_SENDERS: addresses or @domains never sorted away
+    mail_sort: bool = False  # PA_MAIL_SORT: `mail sort` may change the mailbox (plus allow_sort per account)
 
     def route(self, kind: str) -> tuple[str, ...] | None:
         """The explicit PA_NOTIFY_<KIND> channels, or None for the default rule (notify.resolve_route)."""
@@ -691,6 +692,7 @@ class Config:
             mail_cache_s=mail_cache_s,
             mail_telegram=mail_telegram,
             mail_keep_senders=mail_keep_senders,
+            mail_sort=_env_bool("PA_MAIL_SORT", False),
         )
 
     def validate_for_serve(self) -> None:

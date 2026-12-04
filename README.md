@@ -727,8 +727,15 @@ On the server console the read-only commands also run without a chat: `personal-
 per account how many mails would be flagged as important (call back, deadline, payment, complaint, request,
 confidential) and how many would move to a "later" folder (newsletters and automated mail), the senders behind the
 "later" count, and every mail that would be flagged. Senders listed in `PA_MAIL_KEEP_SENDERS` (up to 50 addresses or
-`@domains`, comma-separated, e.g. your own addresses) are never moved. Sorting in the mailbox itself is not switched on
-yet.
+`@domains`, comma-separated, e.g. your own addresses) are never moved, and neither is a mail you flagged yourself.
+
+`personal-agent mail sort` does it for real. It needs two switches: `PA_MAIL_SORT=on`, and per account
+`"sort_folder": "<name>"` with `"allow_sort": true` in the connector file. The server must support MOVE and UIDPLUS.
+That worker session may additionally create and list that one folder, select INBOX or that folder, move mail between
+the two and set or remove the `\Flagged` flag in INBOX; nothing else (no copy, no delete, no expunge, no other flag
+or folder). Every change goes into an undo log (`mail-sort-log.json` in the state folder, 0600), and
+`personal-agent mail undo [<run>]` moves the mails of a run back to INBOX and takes the flags off again; undo also
+works after sorting has been switched off. At most 200 changes per account and run.
 
 ### Voice messages
 

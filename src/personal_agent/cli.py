@@ -756,8 +756,9 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
 
 
 def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
-    """mail list | search | show: the read-only tier-1 commands of the chat, on the console.
-    Nothing is marked as read, moved or sent; subjects and senders are third-party text."""
+    """mail list | search | show | sort | undo on the console. list, search, show and sort --dry-run
+    only read; sort and undo change the mailbox (flag, move) when switched on. Nothing is ever
+    marked as read, deleted or sent; subjects and senders are third-party text."""
     from .mail import REF_RE, SEARCH_MAX, SEARCH_MIN, MailCommand, MailService
 
     service = MailService.from_config(config)
@@ -765,11 +766,16 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
         print("mail is not configured (PA_MAIL_CONFIG)")
         return 2
     if args.mail_command == "sort":
-        if not args.dry_run:
-            print("sorting changes the mailbox and is not switched on yet: use --dry-run to see what it would do")
-            return 2
-        print(service.sort_preview(force=args.refresh))
-        return 0
+        if args.dry_run:
+            print(service.sort_preview(force=args.refresh))
+            return 0
+        text, error = service.sort_apply(force=args.refresh)
+        print(text)
+        return 1 if error else 0
+    if args.mail_command == "undo":
+        text, error = service.sort_undo(args.run.strip().lower() if args.run else None)
+        print(text)
+        return 1 if error else 0
     if args.mail_command == "list":
         command = MailCommand("mail_refresh" if args.refresh else "mail_overview")
     elif args.mail_command == "search":
@@ -991,9 +997,12 @@ def build_parser() -> argparse.ArgumentParser:
     mail_search.add_argument("--refresh", action="store_true", help="check the mailboxes first")
     mail_show = mail_sub.add_parser("show", help="one mail as plain text (read-only, never marked as read)")
     mail_show.add_argument("id")
-    mail_sort = mail_sub.add_parser("sort", help="sort the inbox (for now only --dry-run: shows, changes nothing)")
+    mail_sort = mail_sub.add_parser("sort", help="flag important mail, move automated mail to the sort folder "
+                                                 "(needs PA_MAIL_SORT=on; --dry-run changes nothing)")
     mail_sort.add_argument("--dry-run", action="store_true", help="show what sorting would do")
     mail_sort.add_argument("--refresh", action="store_true", help="check the mailboxes first")
+    mail_undo = mail_sub.add_parser("undo", help="undo a sort run: mails back to INBOX, flags off")
+    mail_undo.add_argument("run", nargs="?", help="the run id from mail sort (default: the latest)")
     return parser
 
 

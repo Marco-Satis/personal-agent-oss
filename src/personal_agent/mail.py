@@ -52,7 +52,7 @@ from .mailtriage import PayeeStore, category_counts, classify, find_ibans, healt
 from .mailtriage import label as category_label
 from .timeaware import record_event
 from .notify import telegram_untrusted
-from .statefiles import read_private_json, write_private_json
+from .statefiles import file_lock, read_private_json, write_private_json
 
 if TYPE_CHECKING:
     from .config import Config
@@ -89,6 +89,65 @@ REF_RE = re.compile(r"[0-9a-f]{6}")
 _FOLDER_OK = re.compile(r"[^\x00-\x1f\x7f]{1,100}")
 _STAMP_RE = re.compile(r"[0-9]{1,24}(?::[0-9]{1,24}){3}")
 PAUSE_CODES = ("auth", "login_disabled")  # a retried wrong password can get the account locked
+
+SORT_LOG = "mail-sort-log.json"   # the undo log: one entry per account and sort run, newest last
+SORT_LOG_ENTRIES = 60
+SORT_LOG_CAP = 512 * 1024
+SORT_MAX = 200                    # changes per account and run (the worker's cap); the rest waits for the next run
+_RUN_RE = re.compile(r"[0-9a-f]{6}")
+SORT_HINTS = {
+    "sort_disabled": "sorting is off for this account (allow_sort and sort_folder in the mail config)",
+    "no_move": "the server cannot move mails (it needs MOVE and UIDPLUS)",
+    "stale": "the inbox changed on the server; run mail sort again",
+    "sort_folder_missing": "the sort folder could not be created",
+}
+
+
+def _uid_value(value: object) -> int | None:
+    return value if type(value) is int and 0 < value < 2 ** 32 else None
+
+
+def _uid_values(value: object, cap: int = 1000) -> list[int] | None:
+    if not isinstance(value, list) or len(value) > cap:
+        return None
+    out = [_uid_value(v) for v in value]
+    return None if None in out else out
+
+
+def _uid_pairs(value: object, cap: int = 1000) -> list[list] | None:
+    """[[old uid, new uid or None], ...] as the worker reports moves."""
+    if not isinstance(value, list) or len(value) > cap:
+        return None
+    pairs = []
+    for item in value:
+        if not isinstance(item, list) or len(item) != 2 or _uid_value(item[0]) is None:
+            return None
+        if item[1] is not None and _uid_value(item[1]) is None:
+            return None
+        pairs.append([item[0], item[1]])
+    return pairs
+
+
+def _sort_entry(raw: object) -> dict | None:
+    """One validated undo-log entry, or None."""
+    if not isinstance(raw, dict):
+        return None
+    entry = {
+        "id": raw.get("id") if isinstance(raw.get("id"), str) and _RUN_RE.fullmatch(raw["id"]) else None,
+        "at": _number(raw.get("at")),
+        "account": raw.get("account") if isinstance(raw.get("account"), str) and NAME_RE.fullmatch(raw["account"])
+        else None,
+        "folder": clean_line(raw["folder"], 100) if isinstance(raw.get("folder"), str) else "",
+        "uidvalidity": _uid_value(raw.get("uidvalidity")),
+        "later_uidvalidity": _uid_value(raw.get("later_uidvalidity")),
+        "flagged": _uid_values(raw.get("flagged")),
+        "moved": _uid_pairs(raw.get("moved")),
+        "undone": raw.get("undone") is True,
+    }
+    if None in (entry["id"], entry["at"], entry["account"], entry["uidvalidity"], entry["flagged"], entry["moved"]):
+        return None
+    return entry
+
 _LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 
 MAIL_WORDS = ("mail",)
@@ -1044,6 +1103,174 @@ class MailService:
                              f"{category_label(category, self.config.language)}")  # a review list gets passed on
         lines.append("Keep a sender out of the later folder: PA_MAIL_KEEP_SENDERS=address,@domain")
         return "\n".join(lines)
+
+    # --- sorting in the mailbox (Mail-Hub stage 2): PA_MAIL_SORT=on and allow_sort per account ---
+
+    def _sort_log(self) -> list[dict]:
+        data = read_private_json(self.config.state_dir, SORT_LOG, SORT_LOG_CAP, 1) or {}
+        runs = data.get("runs")
+        if not isinstance(runs, list):
+            return []
+        return [e for e in (_sort_entry(r) for r in runs[-SORT_LOG_ENTRIES:]) if e is not None]
+
+    def _save_sort_log(self, entries: list[dict]) -> bool:
+        return write_private_json(self.config.state_dir, SORT_LOG,
+                                  {"version": 1, "runs": entries[-SORT_LOG_ENTRIES:]})
+
+    def _sort_lock(self):
+        self.config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return file_lock(self.config.state_dir / SORT_LOG)
+
+    def _reserve_start(self) -> str | None:
+        """None when a worker start is allowed, else why not."""
+        try:
+            allowed, _ = self.cache.reserve("console")
+        except (OSError, TimeoutError) as exc:
+            return f"cache {type(exc).__name__}"
+        return None if allowed else "worker limit reached, try again in a while"
+
+    def sort_apply(self, force: bool = False) -> tuple[str, bool]:
+        """Sort the cached INBOX mails for real: flag the important ones, move automated mail to the
+        account's sort folder. Every change goes into the undo log first thing after the worker answers."""
+        if not self.config.mail_sort:
+            return ("sorting the mailbox is off (PA_MAIL_SORT=on switches it on); "
+                    "mail sort --dry-run shows what it would do"), True
+        if self.problem or self.worker is None:
+            return f"not sorted: {self.problem or 'mail worker unavailable'}", True
+        view, note = self.refresh(force, "console")
+        try:
+            paused = set(self.cache.paused(config_stamp(self.config.mail_config)))
+        except (OSError, TimeoutError) as exc:
+            return f"not sorted: cache {type(exc).__name__}", True
+        jobs: dict[str, dict] = {}
+        for meta, action in self.sort_plan(view):
+            if action == "keep" or meta.account in paused:
+                continue
+            job = jobs.setdefault(meta.account, {"uidvalidity": meta.uidvalidity, "flag": [], "later": []})
+            if meta.uidvalidity == job["uidvalidity"]:
+                job["flag" if action == "flag" else "later"].append(meta.uid)
+        run = os.urandom(3).hex()
+        lines = [f"Sort run {run} ({_hhmm(view.checked_at)} · INBOX only){(' ' + note) if note else ''}"]
+        lines += [f"{name}: paused (login refused), not sorted" for name in sorted(paused)]
+        if not jobs:
+            lines.append("Nothing to sort in the checked window.")
+            return "\n".join(lines), False
+        failed = False
+        stamp = config_stamp(self.config.mail_config)
+        with self._sort_lock():
+            entries = self._sort_log()
+            for account, job in sorted(jobs.items()):
+                flag = sorted(job["flag"])[:SORT_MAX]
+                later = sorted(job["later"])[:SORT_MAX - len(flag)]
+                waiting = len(job["flag"]) + len(job["later"]) - len(flag) - len(later)
+                why = self._reserve_start()
+                if why:
+                    lines.append(f"{account}: not sorted ({why})")
+                    failed = True
+                    continue
+                try:
+                    response = self.worker.call("sort", {"account": account, "uidvalidity": job["uidvalidity"],
+                                                         "flag": flag, "later": later,
+                                                         "forbidden_roots": self.forbidden_roots()})
+                except WorkerError as exc:
+                    lines.append(f"{account}: not sorted ({exc.code})")
+                    failed = True
+                    continue
+                errors = response.get("errors") or []
+                code = next((_code(e.get("code")) for e in errors if isinstance(e, dict)), None) if errors else None
+                flagged = [u for u in (_uid_values(response.get("flagged"), SORT_MAX) or []) if u in flag]
+                moved = [pair for pair in (_uid_pairs(response.get("moved"), SORT_MAX) or []) if pair[0] in later]
+                if flagged or moved:
+                    entries.append({"id": run, "at": self.clock(), "account": account,
+                                    "folder": clean_line(str(response.get("folder") or ""), 100),
+                                    "uidvalidity": job["uidvalidity"],
+                                    "later_uidvalidity": _uid_value(response.get("later_uidvalidity")),
+                                    "flagged": flagged, "moved": moved, "undone": False})
+                try:
+                    self.cache.record_logins({"accounts": [{"name": account, "error": code}]}, stamp)
+                except (OSError, TimeoutError):
+                    pass
+                skipped = _count(response.get("skipped"), 10_000) or 0
+                folder = clean_line(str(response.get("folder") or "the sort folder"), 60)
+                text = f"{account}: flagged {len(flagged)} · moved {len(moved)} to {folder} · skipped {skipped}"
+                if waiting:
+                    text += f" · {waiting} wait for the next run"
+                if any(new is None for _, new in moved):
+                    text += " · the server gave no new UIDs: undo cannot bring these back"
+                if code:
+                    failed = True
+                    text += f" · stopped: {SORT_HINTS.get(code, code)}"
+                lines.append(text)
+            saved = self._save_sort_log(entries)
+        if any(e["id"] == run for e in entries):
+            lines.append(f"Undo: personal-agent mail undo {run}" if saved else
+                         "WARNING: the undo log could not be saved; undo is not possible for this run")
+        return "\n".join(lines), failed
+
+    def sort_undo(self, run: str | None = None) -> tuple[str, bool]:
+        """Move the mails of one sort run (default: the latest one not undone) back to INBOX and take
+        the flags off again. Works while sorting is switched off, so a switch-off never strands mail."""
+        if run is not None and not _RUN_RE.fullmatch(run):
+            return "run: six hex characters from mail sort", True
+        if self.problem or self.worker is None:
+            return f"not undone: {self.problem or 'mail worker unavailable'}", True
+        lines: list[str] = []
+        failed = False
+        with self._sort_lock():
+            entries = self._sort_log()
+            open_runs = [e for e in entries if not e["undone"]]
+            if run is None and open_runs:
+                run = open_runs[-1]["id"]
+            targets = [e for e in open_runs if e["id"] == run]
+            if not targets:
+                return ("nothing to undo" if run is None else f"run {run}: nothing to undo (unknown or done)"), True
+            lines.append(f"Undo of sort run {run}")
+            for entry in targets:
+                back = [new for _, new in entry["moved"] if new is not None]
+                lost = len(entry["moved"]) - len(back)
+                payload: dict = {"account": entry["account"], "forbidden_roots": self.forbidden_roots()}
+                if back and entry["later_uidvalidity"]:
+                    payload.update(back=back, later_uidvalidity=entry["later_uidvalidity"])
+                if entry["flagged"]:
+                    payload.update(unflag=entry["flagged"], uidvalidity=entry["uidvalidity"])
+                if "back" not in payload and "unflag" not in payload:
+                    entry["undone"] = True
+                    lines.append(f"{entry['account']}: {lost} mails without a new UID: move them back from "
+                                 f"{entry['folder']} by hand")
+                    continue
+                why = self._reserve_start()
+                if why:
+                    lines.append(f"{entry['account']}: not undone ({why})")
+                    failed = True
+                    continue
+                try:
+                    response = self.worker.call("unsort", payload)
+                except WorkerError as exc:
+                    lines.append(f"{entry['account']}: not undone ({exc.code})")
+                    failed = True
+                    continue
+                errors = response.get("errors") or []
+                code = next((_code(e.get("code")) for e in errors if isinstance(e, dict)), None) if errors else None
+                returned = {old for old, _ in (_uid_pairs(response.get("returned"), SORT_MAX) or [])}
+                unflagged = set(_uid_values(response.get("unflagged"), SORT_MAX) or [])
+                if code is None and not (response.get("ok") is False):
+                    entry["undone"] = True
+                else:  # keep what is still open, so the undo can run again
+                    failed = True
+                    entry["moved"] = [pair for pair in entry["moved"] if pair[1] not in returned]
+                    entry["flagged"] = [u for u in entry["flagged"] if u not in unflagged]
+                skipped = _count(response.get("skipped"), 10_000) or 0
+                text = (f"{entry['account']}: back in INBOX {len(returned)} · flag removed {len(unflagged)} · "
+                        f"skipped {skipped}")
+                if lost:
+                    text += f" · {lost} without a new UID: move them back from {entry['folder']} by hand"
+                if code:
+                    text += f" · stopped: {SORT_HINTS.get(code, code)}"
+                lines.append(text)
+            if not self._save_sort_log(entries):
+                lines.append("WARNING: the undo log could not be saved")
+                failed = True
+        return "\n".join(lines), failed
 
     def _show(self, ref: str, channel: str) -> tuple[str, bool]:
         telegram = channel == "telegram"

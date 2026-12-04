@@ -542,3 +542,41 @@ def test_sort_folder_config_rules():
             config_for(account(**extra))
     cfg = config_for(account(sort_folder="Später", allow_sort=True))
     assert cfg.accounts[0].sort_folder == "Später" and cfg.accounts[0].allow_sort
+
+
+def test_sort_and_undo_end_to_end_through_the_worker_process(server, certs, tmp_path, monkeypatch):
+    """MailService -> WorkerClient -> worker subprocess -> fake server: sort, then undo, and the
+    inbox is as before (UIDs aside). Nothing is ever marked as read, deleted or copied."""
+    from personal_agent.config import Config
+    from personal_agent.mail import MailCache, MailService
+
+    now = date.today()
+    recent = f"{now.day:02d}-{MONTHS[now.month - 1]}-{now.year} 08:12:00 +0100"
+    news = plain(subject="Neue Angebote", sender="Shop <news@shop.example>", List_Id="<news.shop.example>")
+    srv = server(folders={"INBOX": inbox(Msg(1, plain(), internaldate=recent),
+                                         Msg(2, news, internaldate=recent),
+                                         Msg(3, plain(subject="Mahnung zur Rechnung 4711"), internaldate=recent))},
+                 modes={"sort"})
+    path = write_config(tmp_path / "mail.json", [account(port=srv.port, ca_file=certs.ca, sort_folder="Später",
+                                                         allow_sort=True)])
+    for name, value in (("HOME", str(tmp_path)), ("PA_STATE_DIR", str(tmp_path / "state")),
+                        ("PA_VAULT_DIR", str(tmp_path / "vault")), ("PA_MAIL_CONFIG", str(path)),
+                        ("PA_MAIL_SORT", "on")):
+        monkeypatch.setenv(name, value)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "vault").mkdir()
+    config = Config.from_env()
+    svc = MailService(config, WorkerClient(path, 20, run_dir=tmp_path / "state" / "run"),
+                      MailCache(config.state_dir))
+    text, error = svc.sort_apply(force=True)
+    assert not error, text
+    assert "work: flagged 1 · moved 1 to Später" in text
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 3]
+    assert srv.folders["INBOX"].messages[1].flags == {"\\Flagged"}
+    assert len(srv.folders[LATER_WIRE].messages) == 1
+    text, error = svc.sort_undo()
+    assert not error, text
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 3, 4]
+    assert all(m.flags == set() for m in srv.folders["INBOX"].messages)  # not flagged, not read
+    assert srv.violations == []
+    assert not any(c.split()[0] in ("EXPUNGE", "COPY", "DELETE", "APPEND") for c in srv.commands)
