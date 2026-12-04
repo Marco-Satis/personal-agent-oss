@@ -47,7 +47,8 @@ def test_cli_has_no_command_that_sends_to_a_session():
     assert set(_subcommands(commands["watch"])) == {"check"}  # alerts to the owner's channel, never to a session
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}
-    assert set(_subcommands(commands["mail"])) == {"check"}  # read-only: nothing that sends mail
+    # read-only: nothing that sends, moves or deletes mail
+    assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show"}
 
 
 def test_chat_commands_have_no_session_send_kind():
@@ -66,9 +67,9 @@ def test_mail_commands_have_no_send_or_reply_kind():
 
     corpus = ["mail", "mail refresh", "mail show 3f2a9c", "mail send 3f2a9c", "mail reply 3f2a9c ok",
               "reply 3f2a9c ok", "mail forward 3f2a9c x@example.org", "mail delete 3f2a9c", "mail move 3f2a9c x",
-              "mail zeige 3f2a9c", "mail show 3F2A9C", "mail show xyz"]
+              "mail zeige 3f2a9c", "mail show 3F2A9C", "mail show xyz", "mail search tf bank"]
     kinds = {cmd.kind for cmd in map(parse_mail_command, corpus) if cmd is not None}
-    assert kinds == {"mail_overview", "mail_refresh", "mail_show", "mail_usage"}
+    assert kinds == {"mail_overview", "mail_refresh", "mail_show", "mail_search", "mail_usage"}
     assert not any(word in kind for kind in kinds for word in ("send", "reply", "forward", "delete", "move"))
 
 

@@ -755,11 +755,45 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     return 0 if check.ok else 1
 
 
+def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
+    """mail list | search | show: the read-only tier-1 commands of the chat, on the console.
+    Nothing is marked as read, moved or sent; subjects and senders are third-party text."""
+    from .mail import REF_RE, SEARCH_MAX, SEARCH_MIN, MailCommand, MailService
+
+    service = MailService.from_config(config)
+    if service is None:
+        print("mail is not configured (PA_MAIL_CONFIG)")
+        return 2
+    if args.mail_command == "list":
+        command = MailCommand("mail_refresh" if args.refresh else "mail_overview")
+    elif args.mail_command == "search":
+        query = " ".join(" ".join(args.text).split())
+        if not SEARCH_MIN <= len(query) <= SEARCH_MAX:
+            print(f"search text: {SEARCH_MIN} to {SEARCH_MAX} characters")
+            return 2
+        if args.refresh:
+            _, note = service.refresh(True, "console")
+            if note:
+                print(note)
+        command = MailCommand("mail_search", query)
+    else:
+        ref = args.id.strip().lower()
+        if not REF_RE.fullmatch(ref):
+            print("id: six hex characters from mail list or mail search")
+            return 2
+        command = MailCommand("mail_show", ref)
+    text, error = service.command(command, "console")
+    print(text)
+    return 1 if error else 0
+
+
 def _cmd_mail(config: Config, args: argparse.Namespace) -> int:
     """Check the mail setup: names, folders and switches, never a user, address, URL or password."""
     from .mail import WorkerClient, WorkerError
     from .mailconfig import file_problem
 
+    if args.mail_command != "check":
+        return _cmd_mail_read(config, args)
     if config.mail_config is None:
         print("mail is not configured (PA_MAIL_CONFIG)")
         return 2
@@ -928,6 +962,13 @@ def build_parser() -> argparse.ArgumentParser:
     mail_check = mail_sub.add_parser("check", help="check the mail config (names only; --connect logs in)")
     mail_check.add_argument("--connect", action="store_true",
                             help="log in to every account and check every folder (read-only)")
+    mail_list = mail_sub.add_parser("list", help="counts, categories and the latest mails (read-only)")
+    mail_list.add_argument("--refresh", action="store_true", help="check the mailboxes now")
+    mail_search = mail_sub.add_parser("search", help="find sender or subject in the checked window (read-only)")
+    mail_search.add_argument("text", nargs="+")
+    mail_search.add_argument("--refresh", action="store_true", help="check the mailboxes first")
+    mail_show = mail_sub.add_parser("show", help="one mail as plain text (read-only, never marked as read)")
+    mail_show.add_argument("id")
     return parser
 
 

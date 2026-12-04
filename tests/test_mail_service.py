@@ -280,3 +280,92 @@ def test_brief_mail_summary_names_a_dead_login(config):
 
     service(config, StubWorker(scan=scan_response([], error="auth"))).refresh(True, "console")
     assert "login failed" in mail_summary(config, NOW)
+
+
+# --- search (Mail-Hub 04.12.2026: read path for other sessions until the MCP server exists) ---------------
+
+
+def multi_scan(records_by_account):
+    accounts = []
+    for name, records in records_by_account.items():
+        folder = {"uidvalidity": 7, "uidnext": 99, "messages": len(records), "unseen": 0, "records": records}
+        accounts.append({"name": name, "error": None, "folders": {"INBOX": folder}})
+    return {"ok": True, "errors": [], "accounts": accounts}
+
+
+@pytest.mark.parametrize("text,kind,arg", [
+    ("mail search TF Bank", "mail_search", "TF Bank"), ("mail suche  tf   bank ", "mail_search", "tf bank"),
+    ("mail search x", "mail_usage", ""), ("mail search", "mail_usage", ""),
+    ("mail search " + "a" * 65, "mail_usage", ""), ("!mail search tf", None, None),
+])
+def test_parse_search(text, kind, arg):
+    command = parse_mail_command(text)
+    assert (command.kind if command else None) == kind
+    if command and arg is not None and kind == "mail_search":
+        assert command.arg == arg
+
+
+def test_search_finds_sender_name_address_and_subject_in_every_account(config):
+    scan = multi_scan({
+        "webde1": [record(1, "Ihre Kreditkartenabrechnung", sender="service@tfbank.de", name="TF Bank",
+                          date=NOW - 7200),
+                   record(2, "Hallo", sender="bob@example.org", name="Bob")],
+        "webde2": [record(3, "Frage zu TF BANK Karte", sender="carol@example.org", name="Carol", date=NOW - 60),
+                   record(4, "Rechnung", sender="noreply@tfbank.de", name="", date=NOW - 3600)],
+    })
+    svc = service(config, StubWorker(scan=scan))
+    svc.refresh(True, "console")
+    text, error = svc.command(parse_mail_command("mail search tf bank"))
+    assert not error
+    assert '"tf bank"' in text and "2 found" in text  # name and subject, case-insensitive
+    lines = [line for line in text.splitlines() if line.startswith("  ")]
+    assert "webde2" in lines[0] and "Carol" in lines[0]  # newest first
+    assert "webde1" in lines[1] and "TF Bank" in lines[1]
+    text, _ = svc.command(parse_mail_command("mail search tfbank.de"))
+    assert "2 found" in text  # the address counts too
+    assert "Bob" not in text and "mail show <id>" in text
+
+
+def test_search_without_hits_names_the_window(config):
+    svc = service(config, StubWorker(scan=scan_response([record(1, "Hallo")])))
+    svc.refresh(True, "console")
+    text, error = svc.command(parse_mail_command("mail search tf bank"))
+    assert not error and "0 found" in text and "PA_MAIL_DAYS" in text
+
+
+def test_search_cleans_third_party_text(config):
+    svc = service(config, StubWorker(scan=scan_response([record(1, "TF Bank\x1b[31m rot\nzweite Zeile")])))
+    svc.refresh(True, "console")
+    text, _ = svc.command(parse_mail_command("mail search tf bank"))
+    assert "\x1b" not in text and "zweite Zeile" in text.splitlines()[1]
+
+
+def test_search_over_telegram_needs_full_mode_and_masks_codes(config, monkeypatch):
+    monkeypatch.setenv("PA_MAIL_TELEGRAM", "subjects")
+    svc = service(Config.from_env(), StubWorker(scan=scan_response([record(1, "TF Bank Code 482913")])))
+    svc.refresh(True, "console")
+    text, _ = svc.command(parse_mail_command("mail search tf bank"), "telegram")
+    assert "PA_MAIL_TELEGRAM=full" in text
+    monkeypatch.setenv("PA_MAIL_TELEGRAM", "full")
+    svc = service(Config.from_env(), StubWorker(scan=scan_response([record(1, "TF Bank Code 482913")])))
+    svc.refresh(True, "console")
+    text, _ = svc.command(parse_mail_command("mail search tf bank"), "telegram")
+    assert "1 found" in text and "482913" not in text
+
+
+def test_cli_mail_list_search_show_read_the_cache(config, capsys):
+    from personal_agent.cli import main
+
+    now = time.time()
+    svc = service(config, StubWorker(scan=scan_response([record(1, "Kreditkarte TF Bank", date=now - 60)])),
+                  clock=time.time)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    assert main(["mail", "search", "tf", "bank"]) == 0
+    out = capsys.readouterr().out
+    assert "1 found" in out and ref in out
+    assert main(["mail", "list"]) == 0
+    assert ref in capsys.readouterr().out
+    assert main(["mail", "search", "x"]) == 2
+    assert main(["mail", "show", "nothex"]) == 2
+    assert "six hex" in capsys.readouterr().out

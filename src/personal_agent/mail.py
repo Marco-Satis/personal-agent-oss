@@ -93,6 +93,9 @@ REFRESH_WORDS = ("refresh", "aktualisieren")
 SHOW_WORDS = ("show", "zeige")
 DRAFT_WORDS = ("draft", "entwurf")
 TRUST_WORDS = ("trust", "vertrauen")
+SEARCH_WORDS = ("search", "suche")
+SEARCH_MIN, SEARCH_MAX = 2, 64  # characters of a search text
+SEARCH_HITS = 30
 DRAFTS_DIR = ("outputs", "drafts")  # vault folder the assistant writes reply drafts to: <id>.md
 MAX_DRAFT_FILE = 20_000
 
@@ -613,7 +616,7 @@ def _bound(data: dict) -> None:
 
 @dataclass(frozen=True)
 class MailCommand:
-    kind: str  # mail_overview, mail_refresh, mail_show, mail_draft, mail_trust, mail_usage
+    kind: str  # mail_overview, mail_refresh, mail_show, mail_search, mail_draft, mail_trust, mail_usage
     arg: str = ""
     pick: str = ""  # mail trust <id> <last 4>: the one bank account of several that was checked (review M-M4)
 
@@ -631,6 +634,10 @@ def parse_mail_command(text: str) -> MailCommand | None:
     second = tokens[1].lower()
     if len(tokens) == 2 and second in REFRESH_WORDS:
         return MailCommand("mail_refresh")
+    if second in SEARCH_WORDS:
+        query = " ".join(tokens[2:])
+        return MailCommand("mail_search", query) if SEARCH_MIN <= len(query) <= SEARCH_MAX \
+            else MailCommand("mail_usage")
     if len(tokens) == 3 and REF_RE.fullmatch(tokens[2].lower()):
         for words, kind in ((SHOW_WORDS, "mail_show"), (DRAFT_WORDS, "mail_draft"), (TRUST_WORDS, "mail_trust")):
             if second in words:
@@ -723,7 +730,7 @@ class MailService:
         mode = self.telegram_mode()
         if mode == "off":
             return False
-        if kind in ("mail_show", "mail_draft", "mail_trust"):
+        if kind in ("mail_show", "mail_search", "mail_draft", "mail_trust"):
             return mode == "full"
         return True
 
@@ -735,7 +742,8 @@ class MailService:
             show = " · mail show <id>" if mode == "full" else ""
             return f"Mail (read-only, PA_MAIL_TELEGRAM={mode}): mail · mail refresh{show}."
         return ("Mail (nothing is sent, nothing is marked as read): mail lists counts, categories and the latest "
-                "mails; mail refresh checks now; mail show <id> shows one mail as plain text; mail draft <id> puts "
+                "mails; mail refresh checks now; mail search <text> finds sender or subject in the checked window; "
+                "mail show <id> shows one mail as plain text; mail draft <id> puts "
                 "the reply in outputs/drafts/<id>.md into the account's drafts folder; mail trust <id> confirms "
                 "the bank account in a mail after you checked it (mail trust <id> <last 4> when it has several).")
 
@@ -745,14 +753,17 @@ class MailService:
         if not self.available(cmd.kind, channel):
             if self.telegram_mode() == "off":
                 return "Mail is not available over Telegram (PA_MAIL_TELEGRAM=off).", False
-            return "Not available over Telegram: mail show, draft and trust need PA_MAIL_TELEGRAM=full.", False
+            return "Not available over Telegram: mail show, search, draft and trust need PA_MAIL_TELEGRAM=full.", False
         if cmd.kind == "mail_usage":
             usage = "usage: mail · mail refresh"
             if self.available("mail_show", channel):
-                usage += " · mail show <id> · mail draft <id> · mail trust <id>"
+                usage += (f" · mail search <text, {SEARCH_MIN}–{SEARCH_MAX} characters> · mail show <id>"
+                          " · mail draft <id> · mail trust <id>")
             return usage, False
         if cmd.kind == "mail_show":
             return self._show(cmd.arg, channel)
+        if cmd.kind == "mail_search":
+            return self._search(cmd.arg, channel)
         if cmd.kind == "mail_draft":
             return self._draft(cmd.arg)
         if cmd.kind == "mail_trust":
@@ -891,6 +902,39 @@ class MailService:
             return base
 
         return name
+
+    def _search(self, query: str, channel: str) -> tuple[str, bool]:
+        """Sender name, address or subject containing the text, in the checked window only (no
+        server-side search: the worker stays read-only and the cache holds no bodies)."""
+        view, note = self.refresh(False, channel)
+        telegram = channel == "telegram"
+        now = self.clock()
+        needle = query.casefold()
+        messages = view.messages()
+        hits = [m for m in messages
+                if any(needle in (part or "").casefold() for part in (m.subject, m.from_name, m.from_addr))]
+        hits.sort(key=lambda m: -(m.date or 0.0))
+        shown = self._inert(query, SEARCH_MAX, telegram)
+        head = (f"Mail search \"{shown}\" (as of {_hhmm(view.checked_at)} · last {self.config.mail_days} days): "
+                f"{len(hits)} found")
+        lines = [head + (f" {note}" if note else "")]
+        names = self._sender_names(messages)
+        for message in hits[:SEARCH_HITS]:
+            account = self._inert(message.account, 12, telegram)
+            if telegram:
+                sender = telegram_untrusted(names(message), 24)
+                subject = telegram_untrusted(display_subject(mask_codes(message.subject), 60), 60)
+                lines.append(f"  {message.ref} {_when(message.date, now)} {account} · {sender} · {subject}")
+            else:
+                lines.append(f"  {message.ref} {_when(message.date, now)} {_pad(message.account, 12)} "
+                             f"{_pad(names(message), 20)} {display_subject(message.subject, 60)}".rstrip())
+        if len(hits) > SEARCH_HITS:
+            lines.append(f"  … {len(hits) - SEARCH_HITS} more; narrow the text")
+        if not hits:
+            lines.append("Older mail is not in the window: PA_MAIL_DAYS (up to 60) widens it.")
+        else:
+            lines.append("mail show <id>")
+        return "\n".join(lines), False
 
     def _show(self, ref: str, channel: str) -> tuple[str, bool]:
         telegram = channel == "telegram"
