@@ -20,12 +20,19 @@ IMAP is read-only, with one narrow exception (`draft`, below):
   by position, so an unsolicited response for another message cannot lend its
   sender to the wrong mail.
 
-The one write is `draft`: for an account with "allow_draft_append": true it builds a
+The first write is `draft`: for an account with "allow_draft_append": true it builds a
 plain-text message from our own fields (From is always the account's address) and
 APPENDs it with the \\Draft flag to the configured drafts folder, after LIST shows
 that folder exists. That session's guard allows LIST and APPEND on top of the read
 commands and nothing else; nothing is ever sent, moved or deleted. The person sends
 the draft from their own mail program.
+
+The second is `sort` (and its undo, `unsort`), only for an account with "allow_sort": true
+and a "sort_folder". Its guard adds exactly this: LIST and CREATE of that one folder,
+SELECT of INBOX or that folder, UID MOVE from INBOX to that folder (and back, for undo),
+and UID STORE of +FLAGS.SILENT/-FLAGS.SILENT (\\Flagged) in INBOX. No COPY, no EXPUNGE,
+no \\Deleted, no other folder, no other flag. A mail the person flagged is never moved.
+The server must offer MOVE and UIDPLUS, so every move returns the new UIDs for the undo.
 
 Errors are fixed codes. Exceptions are reported by type name only: the text of an
 imaplib or ssl exception can contain server text or host names. imaplib's
@@ -98,14 +105,21 @@ MAX_PAREN_DEPTH = 16
 
 READ_MODE = frozenset({"CAPABILITY", "LOGIN", "STATUS", "EXAMINE", "UID", "NOOP", "LOGOUT"})
 APPEND_MODE = READ_MODE | {"LIST", "APPEND"}
-MODES = {"read": READ_MODE, "append": APPEND_MODE}
+SORT_MODE = READ_MODE | {"LIST", "CREATE", "SELECT"}
+MODES = {"read": READ_MODE, "append": APPEND_MODE, "sort": SORT_MODE}
+READ_UID = ("SEARCH", "FETCH")
+SORT_UID = ("SEARCH", "FETCH", "MOVE", "STORE")
+SORT_FLAG = "(\\Flagged)"
+MAX_SORT_ITEMS = 200
+MOVE_BATCH = 50
+_UID_SET_RE = re.compile(r"[0-9]{1,10}(?:,[0-9]{1,10}){0,99}")  # plain UIDs only: no ranges, no *
 
 ERROR_CODES = frozenset((
     "config", "connect", "tls", "timeout", "auth", "login_disabled", "folder_missing", "protocol", "too_large",
     "append_disabled", "drafts_folder_missing", "mismatch", "http_status", "redirect_refused", "not_calendar",
-    "internal", "bad_request",
+    "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing",
 ))
-COMMANDS = ("describe", "check", "scan", "bodies", "draft")
+COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
 FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
@@ -266,16 +280,20 @@ def tls_context(ca_data: bytes | None) -> ssl.SSLContext:
 # --- the guarded IMAP client -----------------------------------------------------------
 
 
-def check_command(allowed: frozenset[str], name: str, args: tuple) -> None:
-    """Refuse any command outside the mode, any UID sub-command but SEARCH/FETCH, and any
-    FETCH item that could set \\Seen. Raises ProtocolGuard; nothing is sent."""
+def _texts(args: tuple) -> list[str]:
+    return [a.decode("ascii", "replace") if isinstance(a, bytes) else str(a) for a in args if a is not None]
+
+
+def check_command(allowed: frozenset[str], name: str, args: tuple, uid_subs: tuple[str, ...] = READ_UID) -> None:
+    """Refuse any command outside the mode, any UID sub-command outside uid_subs (SEARCH/FETCH
+    unless sorting), and any FETCH item that could set \\Seen. Raises ProtocolGuard; nothing is sent."""
     upper = str(name).upper()
     if upper not in allowed:
         raise ProtocolGuard(upper)
     if upper == "UID":
-        texts = [a.decode("ascii", "replace") if isinstance(a, bytes) else str(a) for a in args if a is not None]
+        texts = _texts(args)
         sub = texts[0].upper() if texts else ""
-        if sub not in ("SEARCH", "FETCH"):
+        if sub not in uid_subs:
             raise ProtocolGuard(f"UID {sub}")
         if sub == "FETCH" and _FETCH_FORBIDDEN.search(" ".join(texts[2:])):
             raise ProtocolGuard("FETCH without PEEK")
@@ -284,17 +302,46 @@ def check_command(allowed: frozenset[str], name: str, args: tuple) -> None:
 class GuardedIMAP(imaplib.IMAP4_SSL):
     """imaplib over implicit TLS with a command allowlist and byte caps."""
 
-    def __init__(self, host: str, port: int, *, context: ssl.SSLContext, timeout_s: float, mode: str) -> None:
-        if mode not in MODES:
+    def __init__(self, host: str, port: int, *, context: ssl.SSLContext, timeout_s: float, mode: str,
+                 sort_folder: str | None = None) -> None:
+        if mode not in MODES or (mode == "sort") != bool(sort_folder):
             raise ValueError("unknown mode")
         # IMAP4.__init__ already sends CAPABILITY: the guard and the budget come first.
         self._pa_allowed = MODES[mode]
+        self._pa_uid = SORT_UID if mode == "sort" else READ_UID
+        self._pa_later = quote_mailbox(sort_folder) if sort_folder else None
+        self._pa_selected: tuple[str, bool] | None = None  # (quoted mailbox, writable) as last asked for
         self._pa_budget = MAX_SESSION_BYTES
         super().__init__(host, port, ssl_context=context, timeout=timeout_s)
 
     def _command(self, name, *args):  # noqa: ANN001 - imaplib's signature
-        check_command(self._pa_allowed, name, args)
+        check_command(self._pa_allowed, name, args, self._pa_uid)
+        if self._pa_later is not None:
+            self._check_sort(str(name).upper(), _texts(args))
         return super()._command(name, *args)
+
+    def _check_sort(self, name: str, texts: list[str]) -> None:
+        """The sort session: one folder, INBOX <-> that folder, \\Flagged only. Raises ProtocolGuard."""
+        inbox, later = '"INBOX"', self._pa_later
+        if name in ("SELECT", "EXAMINE"):
+            if texts not in ([inbox], [later]):
+                raise ProtocolGuard(f"{name} of another folder")
+            # A failed SELECT leaves nothing selected on the server: the guard may stay stricter.
+            self._pa_selected = (texts[0], name == "SELECT")
+        elif name in ("CREATE", "LIST"):
+            if texts != ([later] if name == "CREATE" else ['""', later]):
+                raise ProtocolGuard(f"{name} of another folder")
+        elif name == "UID" and texts[0].upper() in ("MOVE", "STORE"):
+            box, writable = self._pa_selected or ("", False)
+            if not writable or len(texts) < 3 or not _UID_SET_RE.fullmatch(texts[1]):
+                raise ProtocolGuard(f"UID {texts[0].upper()}")
+            if texts[0].upper() == "MOVE":
+                target = later if box == inbox else inbox if box == later else None
+                if len(texts) != 3 or target is None or texts[2] != target:
+                    raise ProtocolGuard("UID MOVE to another folder")
+            elif (len(texts) != 4 or box != inbox or texts[2].upper() not in ("+FLAGS.SILENT", "-FLAGS.SILENT")
+                  or texts[3] != SORT_FLAG):
+                raise ProtocolGuard("UID STORE of another flag")
 
     def _log(self, line):  # noqa: ANN001 - never keep a command log (it would hold LOGIN)
         pass
@@ -350,7 +397,8 @@ def error_code(exc: BaseException) -> str:
 
 def connect(account: MailAccount, context: ssl.SSLContext, deadline: Deadline, mode: str = "read") -> GuardedIMAP:
     """Connect, check capabilities and log in. Raises WorkerFailure or a mapped exception."""
-    imap = GuardedIMAP(account.host, account.port, context=context, timeout_s=deadline.op_timeout(), mode=mode)
+    imap = GuardedIMAP(account.host, account.port, context=context, timeout_s=deadline.op_timeout(), mode=mode,
+                       sort_folder=account.sort_folder if mode == "sort" else None)
     try:
         capabilities = tuple(str(c).upper() for c in getattr(imap, "capabilities", ()))
         if "IMAP4REV1" not in capabilities:
@@ -995,6 +1043,229 @@ def _draft(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     return {"ok": True, "errors": [], "account": account.name, "folder": account.drafts_folder}
 
 
+# --- sorting (Mail-Hub stage 2): flag important mail, move automated mail to one folder ----------
+
+
+_COPYUID_UNTAGGED = re.compile(rb"\s*([0-9]{1,10}) ([0-9:,]{1,2000}) ([0-9:,]{1,2000})\s*")
+_COPYUID_TAGGED = re.compile(rb"\[COPYUID ([0-9]{1,10}) ([0-9:,]{1,2000}) ([0-9:,]{1,2000})\]")
+
+
+def _uid_list(value: object) -> list[int]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_SORT_ITEMS:
+        raise WorkerFailure("bad_request")
+    if not all(type(u) is int and 0 < u < 2 ** 32 for u in value) or len(set(value)) != len(value):
+        raise WorkerFailure("bad_request")
+    return sorted(value)
+
+
+def _validity_field(request: dict, key: str) -> int:
+    value = request.get(key)
+    if type(value) is not int or not 0 < value < 2 ** 32:
+        raise WorkerFailure("bad_request")
+    return value
+
+
+def _sort_account(request: dict, config: ConnectorConfig) -> MailAccount:
+    name = request.get("account")
+    account = config.account(name) if isinstance(name, str) else None
+    if account is None:
+        raise WorkerFailure("bad_request")
+    if not account.allow_sort or not account.sort_folder:
+        raise WorkerFailure("sort_disabled")
+    return account
+
+
+def _expand(text: bytes, cap: int) -> list[int] | None:
+    """A UID set from COPYUID as a list in order, or None when it is not plain or too large."""
+    out: list[int] = []
+    for part in text.split(b","):
+        low_text, _, high_text = part.partition(b":")
+        if not low_text.isdigit() or (high_text and not high_text.isdigit()):
+            return None
+        low = int(low_text)
+        high = int(high_text) if high_text else low
+        if low > high or len(out) + high - low + 1 > cap:
+            return None
+        out.extend(range(low, high + 1))
+    return out
+
+
+def _copyuid(untagged: list, tagged: list, batch: list[int]) -> tuple[int | None, dict[int, int]]:
+    """(destination UIDVALIDITY, {old uid: new uid}) from the COPYUID answer of one MOVE (RFC 4315:
+    source and destination sets correspond in order). Empty when the server sent none."""
+    raws = [(_COPYUID_UNTAGGED.fullmatch(r) if isinstance(r, bytes) else None) for r in untagged or ()]
+    raws += [(_COPYUID_TAGGED.search(r) if isinstance(r, bytes) else None) for r in tagged or ()]
+    for match in raws:
+        if match is None:
+            continue
+        source, target = _expand(match.group(2), len(batch)), _expand(match.group(3), len(batch))
+        if source is None or target is None or len(source) != len(target) or not set(source) <= set(batch):
+            continue
+        return int(match.group(1)), dict(zip(source, target))
+    return None, {}
+
+
+def _features(imap: GuardedIMAP, deadline: Deadline) -> set[str]:
+    imap.set_timeout(deadline.op_timeout())
+    typ, data = imap.capability()
+    if typ != "OK":
+        return set()
+    return set(b" ".join(d for d in data or () if isinstance(d, bytes)).decode("ascii", "replace").upper().split())
+
+
+def _open_folder(imap: GuardedIMAP, folder: str, deadline: Deadline) -> int:
+    """SELECT (read-write) and return the UIDVALIDITY. Only INBOX and the sort folder pass the guard."""
+    imap.set_timeout(deadline.op_timeout())
+    imap.untagged_responses.pop("UIDVALIDITY", None)
+    typ, _ = imap.select(quote_mailbox(folder))
+    if typ != "OK":
+        raise WorkerFailure("folder_missing")
+    uidvalidity = _uidvalidity(imap)
+    if uidvalidity is None:
+        raise WorkerFailure("protocol")
+    return uidvalidity
+
+
+def _ensure_sort_folder(imap: GuardedIMAP, folder: str, deadline: Deadline) -> bool:
+    """The sort folder exists afterwards; True when this call created it."""
+    def listed() -> bool:
+        imap.set_timeout(deadline.op_timeout())
+        typ, data = imap.list('""', quote_mailbox(folder))
+        return typ == "OK" and any(isinstance(d, bytes) and d.strip() for d in data or ())
+
+    if listed():
+        return False
+    imap.set_timeout(deadline.op_timeout())
+    typ, _ = imap.create(quote_mailbox(folder))
+    if typ != "OK" or not listed():
+        raise WorkerFailure("sort_folder_missing")
+    return True
+
+
+def _current_flags(imap: GuardedIMAP, uids: list[int], deadline: Deadline) -> dict[int, set[str]]:
+    """{uid: lower-case flags} for the UIDs that still exist in the selected folder. A UID with
+    conflicting answers is left out: it is not touched."""
+    found: dict[int, set[str]] = {}
+    for start in range(0, len(uids), FETCH_BATCH):
+        batch = uids[start:start + FETCH_BATCH]
+        imap.set_timeout(deadline.op_timeout())
+        typ, data = imap.uid("FETCH", ",".join(map(str, batch)), "(UID FLAGS)")
+        if typ != "OK":
+            raise WorkerFailure("protocol")
+        items, conflicts = collect_fetch(data, set(batch))
+        for uid, fields in items.items():
+            if uid in conflicts:
+                continue
+            flags = fields.get("FLAGS")
+            found[uid] = {str(f).lower() for f in flags} if isinstance(flags, list) else set()
+    return found
+
+
+def _store(imap: GuardedIMAP, uids: list[int], sign: str, deadline: Deadline) -> list[int]:
+    done: list[int] = []
+    for start in range(0, len(uids), MOVE_BATCH):
+        batch = uids[start:start + MOVE_BATCH]
+        imap.set_timeout(deadline.op_timeout())
+        typ, _ = imap.uid("STORE", ",".join(map(str, batch)), f"{sign}FLAGS.SILENT", SORT_FLAG)
+        if typ != "OK":
+            raise WorkerFailure("protocol")
+        done.extend(batch)
+    return done
+
+
+def _move(imap: GuardedIMAP, uids: list[int], target: str, deadline: Deadline, done: list) -> int | None:
+    """UID MOVE in batches; appends [old uid, new uid or None] to done as each batch completes,
+    so a later failure still reports what already moved. Returns the target UIDVALIDITY."""
+    validity: int | None = None
+    for start in range(0, len(uids), MOVE_BATCH):
+        batch = uids[start:start + MOVE_BATCH]
+        imap.set_timeout(deadline.op_timeout())
+        imap.untagged_responses.pop("COPYUID", None)
+        # _simple_command (not uid()) keeps the tagged text, where some servers put COPYUID.
+        typ, tagged = imap._simple_command("UID", "MOVE", ",".join(map(str, batch)), quote_mailbox(target))
+        if typ != "OK":
+            raise WorkerFailure("protocol")
+        batch_validity, mapping = _copyuid(imap.untagged_responses.pop("COPYUID", None) or [], tagged, batch)
+        validity = batch_validity or validity
+        done.extend([uid, mapping.get(uid)] for uid in batch)
+    return validity
+
+
+def _sort(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
+    """Flag the given INBOX UIDs and move the others to the sort folder. Mails that are gone or
+    that the person flagged are skipped. The answer lists every change, for the undo log."""
+    roots = _forbidden_roots(request)
+    account = _sort_account(request, config)
+    inbox_validity = _validity_field(request, "uidvalidity")
+    flag, later = _uid_list(request.get("flag")), _uid_list(request.get("later"))
+    if set(flag) & set(later) or len(flag) + len(later) > MAX_SORT_ITEMS:
+        raise WorkerFailure("bad_request")
+    result: dict = {"account": account.name, "folder": account.sort_folder, "code": "ok", "created": False,
+                    "uidvalidity": inbox_validity, "flagged": [], "moved": [], "later_uidvalidity": None,
+                    "skipped": 0}
+    imap = None
+    try:
+        context = tls_context(read_ca_file(account.ca_file, roots))
+        imap = connect(account, context, deadline, mode="sort")
+        if not {"MOVE", "UIDPLUS"} <= _features(imap, deadline):
+            raise WorkerFailure("no_move")
+        result["created"] = _ensure_sort_folder(imap, account.sort_folder, deadline)
+        if _open_folder(imap, "INBOX", deadline) != inbox_validity:
+            raise WorkerFailure("stale")
+        present = _current_flags(imap, flag + later, deadline)
+        to_flag = [u for u in flag if u in present and "\\flagged" not in present[u]]
+        to_move = [u for u in later if u in present and "\\flagged" not in present[u]]
+        result["skipped"] = len(flag) + len(later) - len(to_flag) - len(to_move)
+        result["flagged"] = _store(imap, to_flag, "+", deadline)
+        result["later_uidvalidity"] = _move(imap, to_move, account.sort_folder, deadline, result["moved"])
+    except Exception as exc:  # noqa: BLE001 - what already changed is still reported
+        result["code"] = error_code(exc)
+    finally:
+        close_quietly(imap)
+    errors = [] if result["code"] == "ok" else [{"account": account.name, "code": result["code"]}]
+    return {"ok": not errors, "errors": errors, **result}
+
+
+def _unsort(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
+    """The undo: move the given sort-folder UIDs back to INBOX and remove \\Flagged from the given
+    INBOX UIDs. A changed UIDVALIDITY on either side stops that side (code stale)."""
+    roots = _forbidden_roots(request)
+    account = _sort_account(request, config)
+    back, unflag = _uid_list(request.get("back")), _uid_list(request.get("unflag"))
+    if not back and not unflag:
+        raise WorkerFailure("bad_request")
+    later_validity = _validity_field(request, "later_uidvalidity") if back else None
+    inbox_validity = _validity_field(request, "uidvalidity") if unflag else None
+    result: dict = {"account": account.name, "code": "ok", "returned": [], "unflagged": [], "skipped": 0}
+    imap = None
+    try:
+        context = tls_context(read_ca_file(account.ca_file, roots))
+        imap = connect(account, context, deadline, mode="sort")
+        if back:
+            if "MOVE" not in _features(imap, deadline):
+                raise WorkerFailure("no_move")
+            if _open_folder(imap, account.sort_folder, deadline) != later_validity:
+                raise WorkerFailure("stale")
+            present = _current_flags(imap, back, deadline)
+            result["skipped"] += len(back) - len(present)
+            _move(imap, [u for u in back if u in present], "INBOX", deadline, result["returned"])
+        if unflag:
+            if _open_folder(imap, "INBOX", deadline) != inbox_validity:
+                raise WorkerFailure("stale")
+            present = _current_flags(imap, unflag, deadline)
+            flagged = [u for u in unflag if "\\flagged" in present.get(u, set())]
+            result["skipped"] += len(unflag) - len(flagged)
+            result["unflagged"] = _store(imap, flagged, "-", deadline)
+    except Exception as exc:  # noqa: BLE001
+        result["code"] = error_code(exc)
+    finally:
+        close_quietly(imap)
+    errors = [] if result["code"] == "ok" else [{"account": account.name, "code": result["code"]}]
+    return {"ok": not errors, "errors": errors, **result}
+
+
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
            clock=time.monotonic) -> dict:
     """One request -> one response dict (protocol, ok, errors, ...)."""
@@ -1016,6 +1287,10 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
             body = _scan(request, config, deadline, today or date.today())
         elif command == "draft":
             body = _draft(request, config, deadline)
+        elif command == "sort":
+            body = _sort(request, config, deadline)
+        elif command == "unsort":
+            body = _unsort(request, config, deadline)
         else:
             body = _bodies(request, config, deadline)
     except WorkerFailure as exc:

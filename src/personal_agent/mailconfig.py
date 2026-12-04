@@ -13,6 +13,7 @@ Format (version 1), a JSON object, mode 0600, owned by the user:
                    "user": "me@example.org", "password": "<app password>",
                    "folders": ["INBOX"], "address": "me@example.org",
                    "drafts_folder": "Drafts", "allow_draft_append": false,
+                   "sort_folder": "Later", "allow_sort": false,
                    "ca_file": null}],
      "calendars": [{"name": "personal", "url": "https://.../basic.ics", "ca_file": null}]}
 
@@ -48,7 +49,7 @@ FILE_PROBLEM = "the mail config file must be a regular 0600 file owned by you"
 
 _TOP_KEYS = frozenset(("version", "accounts", "calendars"))
 _ACCOUNT_KEYS = frozenset(("name", "host", "port", "user", "password", "folders", "address", "drafts_folder",
-                           "allow_draft_append", "ca_file"))
+                           "allow_draft_append", "sort_folder", "allow_sort", "ca_file"))
 _CALENDAR_KEYS = frozenset(("name", "url", "ca_file"))
 
 
@@ -67,6 +68,8 @@ class MailAccount:
     address: str | None = field(default=None, repr=False)
     drafts_folder: str | None = None
     allow_draft_append: bool = False
+    sort_folder: str | None = None   # the one folder sorting may create and move automated mail into
+    allow_sort: bool = False
     ca_file: str | None = None
 
 
@@ -267,8 +270,22 @@ def _account(obj: object, index: int) -> MailAccount:
         raise MailConfigError(f"{where}.allow_draft_append must be true or false")
     if allow and (address is None or drafts is None):
         raise MailConfigError(f"{where}.allow_draft_append needs address and drafts_folder")
+    sort_folder = data.get("sort_folder")
+    if sort_folder is not None:
+        sort_folder = _folder(sort_folder, f"{where}.sort_folder")
+        if sort_folder.upper() == "INBOX" or sort_folder == drafts:
+            raise MailConfigError(f"{where}.sort_folder must be its own folder, not INBOX or the drafts folder")
+        if any(ch in sort_folder for ch in "/.*%\\\"") or sort_folder != sort_folder.strip():
+            # a top-level name: no hierarchy separator, no LIST wildcard that could match other folders
+            raise MailConfigError(f"{where}.sort_folder must be a plain top-level name")
+    allow_sort = data.get("allow_sort", False)
+    if type(allow_sort) is not bool:
+        raise MailConfigError(f"{where}.allow_sort must be true or false")
+    if allow_sort and sort_folder is None:
+        raise MailConfigError(f"{where}.allow_sort needs sort_folder")
     return MailAccount(name=name, host=host, port=port, user=user, password=password, folders=folders,
                        address=address, drafts_folder=drafts, allow_draft_append=allow,
+                       sort_folder=sort_folder, allow_sort=allow_sort,
                        ca_file=_ca_file(data.get("ca_file"), f"{where}.ca_file"))
 
 

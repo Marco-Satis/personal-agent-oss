@@ -12,7 +12,10 @@ Modes (a set of strings) simulate hostile or broken servers: logindisabled, slow
 interleaved FETCH for an unrequested UID with another sender), reorder (literal items
 first), split (one message's items in two responses), conflict (two responses for one
 UID that disagree), no_imap4rev1, drafts (LIST and APPEND are served: appended messages
-land in `appended` and in their folder; without this mode both are violations).
+land in `appended` and in their folder; without this mode both are violations), sort
+(MOVE and UIDPLUS after login; SELECT, LIST, CREATE, UID MOVE and UID STORE are served and
+recorded in `writes`; COPYUID comes untagged, or tagged with copyuid_tagged, or not at all
+with no_copyuid).
 """
 
 from __future__ import annotations
@@ -140,6 +143,7 @@ class FakeIMAP:
         self.commands: list[str] = []
         self.violations: list[str] = []
         self.appended: list[tuple[str, str, bytes]] = []  # (folder, flags, raw)
+        self.writes: list[str] = []  # sort mode: every served SELECT/CREATE/MOVE/STORE
         self.logins = 0
         self.context: ssl.SSLContext | None = None
         if certfile:
@@ -235,7 +239,7 @@ class FakeIMAP:
             caps = "IMAP4" if "no_imap4rev1" in self.modes else "IMAP4rev1 AUTH=PLAIN"
             if "logindisabled" in self.modes:
                 caps += " LOGINDISABLED"
-            if "move" in self.modes and state.get("auth"):
+            if ("move" in self.modes or "sort" in self.modes) and state.get("auth"):
                 caps += " MOVE UIDPLUS"
             self._send(conn, f"* CAPABILITY {caps}\r\n".encode())
             self._ok(conn, tag)
@@ -257,6 +261,8 @@ class FakeIMAP:
                 self._no(conn, tag, "[AUTHENTICATIONFAILED] invalid credentials")
         elif command in ("LIST", "APPEND") and "drafts" in self.modes and state["auth"]:
             return self._drafts(conn, tag, command, rest, state)
+        elif command in ("SELECT", "CREATE", "LIST") and "sort" in self.modes and state["auth"]:
+            return self._sort_command(conn, tag, command, rest, state)
         elif command in FORBIDDEN_COMMANDS:
             self.violations.append(command)
             self._no(conn, tag, "not allowed in this fake")
@@ -277,7 +283,7 @@ class FakeIMAP:
             if folder is None:
                 self._no(conn, tag, "no such mailbox")
                 return True
-            state["selected"] = folder
+            state["selected"], state["writable"] = folder, False
             self._send(conn, (f"* {len(folder.messages)} EXISTS\r\n* 0 RECENT\r\n"
                               f"* OK [UIDVALIDITY {folder.uidvalidity}] UIDs valid\r\n"
                               f"* OK [UIDNEXT {folder.uidnext}] next\r\n"
@@ -333,6 +339,8 @@ class FakeIMAP:
             self._send(conn, ("* SEARCH" + "".join(f" {u}" for u in chosen) + "\r\n").encode())
             self._ok(conn, tag)
             return True
+        if sub in ("MOVE", "STORE") and "sort" in self.modes and state.get("writable"):
+            return self._sort_uid(conn, tag, sub, args, folder)
         if sub != "FETCH":
             self.violations.append(f"UID {sub}")
             self._no(conn, tag)
@@ -367,6 +375,65 @@ class FakeIMAP:
                 self._send(conn, self._response(seq, [b"UID %d" % msg.uid, b"FLAGS (\\Deleted)",
                                                       b"RFC822.SIZE %d" % (len(msg.raw) + 1)]))
         self._ok(conn, tag)
+        return True
+
+    def _sort_command(self, conn: socket.socket, tag: str, command: str, rest: str, state: dict) -> bool:
+        args = [_unquote(a) for a in _split_args(rest)]
+        name = args[-1] if args else ""
+        if command == "LIST":
+            if name in self.folders:
+                self._send(conn, f'* LIST (\\HasNoChildren) "/" "{name}"\r\n'.encode())
+            self._ok(conn, tag)
+            return True
+        self.writes.append(f"{command} {name}")
+        if command == "CREATE":
+            if name in self.folders:
+                self._no(conn, tag, "[ALREADYEXISTS] exists")
+            else:
+                self.folders[name] = Folder(name, uidvalidity=1700000100)
+                self._ok(conn, tag, "created")
+            return True
+        folder = self.folders.get(name)
+        if folder is None:
+            state["selected"] = None
+            self._no(conn, tag, "no such mailbox")
+            return True
+        state["selected"], state["writable"] = folder, True
+        self._send(conn, (f"* {len(folder.messages)} EXISTS\r\n* 0 RECENT\r\n"
+                          f"* OK [UIDVALIDITY {folder.uidvalidity}] UIDs valid\r\n"
+                          f"* OK [UIDNEXT {folder.uidnext}] next\r\n").encode())
+        self._ok(conn, tag, "[READ-WRITE] SELECT completed")
+        return True
+
+    def _sort_uid(self, conn: socket.socket, tag: str, sub: str, args: str, folder: Folder) -> bool:
+        parts = _split_args(args)
+        uids = _uid_set(parts[0], [m.uid for m in folder.messages]) if parts else []
+        self.writes.append(f"{sub} {args}")
+        if sub == "STORE":
+            add = parts[1].upper().startswith("+")
+            for msg in folder.messages:
+                if msg.uid in uids:
+                    (msg.flags.add if add else msg.flags.discard)("\\Flagged")
+            self._ok(conn, tag, "stored")
+            return True
+        target = self.folders.get(_unquote(parts[1])) if len(parts) > 1 else None
+        if target is None:
+            self._no(conn, tag, "[TRYCREATE] no such mailbox")
+            return True
+        moved = [m for m in folder.messages if m.uid in uids]
+        pairs = []
+        for msg in moved:
+            new_uid = target.uidnext
+            target.messages.append(Msg(new_uid, msg.raw, set(msg.flags), msg.internaldate))
+            pairs.append((msg.uid, new_uid))
+        code = (f"[COPYUID {target.uidvalidity} {','.join(str(a) for a, _ in pairs)} "
+                f"{','.join(str(b) for _, b in pairs)}]") if pairs else ""
+        if pairs and "no_copyuid" not in self.modes and "copyuid_tagged" not in self.modes:
+            self._send(conn, f"* OK {code} moved\r\n".encode())
+        for msg in reversed(moved):
+            self._send(conn, f"* {folder.messages.index(msg) + 1} EXPUNGE\r\n".encode())
+            folder.messages.remove(msg)
+        self._ok(conn, tag, f"{code} done" if "copyuid_tagged" in self.modes and pairs else "done")
         return True
 
     @staticmethod

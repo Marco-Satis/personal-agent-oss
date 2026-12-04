@@ -423,3 +423,122 @@ def test_check_reports_server_features_after_login(server, certs):
     cfg = config_for(account(port=plain.port, ca_file=certs.ca))
     online = handle({"protocol": 1, "command": "check", "connect": True}, cfg, time.monotonic())
     assert online["accounts"] == [{"account": "work", "code": "ok"}]  # no feature list without features
+
+
+# --- sort (Mail-Hub stage 2): the only writes besides draft, each one guarded ---------------------------
+
+
+LATER_WIRE = "Sp&AOQ-ter"  # "Später" in modified UTF-7
+
+
+def sort_folders():
+    return {"INBOX": inbox(Msg(1, plain()), Msg(2, plain(subject="News")), Msg(3, plain(subject="Promo")),
+                           Msg(4, plain(subject="Mine"), {"\\Flagged"}), Msg(5, plain(subject="Bill")))}
+
+
+def sort_cfg(srv, certs, **extra):
+    return config_for(account(port=srv.port, ca_file=certs.ca, sort_folder="Später", allow_sort=True, **extra))
+
+
+def sort(cfg, **request):
+    return handle({"protocol": 1, "command": "sort", "deadline_s": 20, "account": "work",
+                   "uidvalidity": 1700000000, **request}, cfg, time.monotonic())
+
+
+def unsort(cfg, **request):
+    return handle({"protocol": 1, "command": "unsort", "deadline_s": 20, "account": "work", **request},
+                  cfg, time.monotonic())
+
+
+def test_sort_guard_allows_one_folder_one_flag_and_inbox_moves_only(server, certs):
+    srv = server(folders=sort_folders(), modes={"sort"})
+    imap = GuardedIMAP("127.0.0.1", srv.port, context=tls_context(certs.ca.read_bytes()), timeout_s=5,
+                       mode="sort", sort_folder="Später")
+    later = f'"{LATER_WIRE}"'
+    try:
+        imap.login('"me@example.org"', PASSWORD)
+        refused = [lambda: imap.create('"Other"'), lambda: imap.list('""', "*"), lambda: imap.select('"Other"'),
+                   lambda: imap.uid("MOVE", "1", later),  # nothing selected yet
+                   lambda: imap.expunge(), lambda: imap.uid("COPY", "1", later), lambda: imap.delete(later)]
+        imap.select('"INBOX"', readonly=True)
+        refused += [lambda: imap.uid("MOVE", "1", later),  # EXAMINE is read-only
+                    lambda: imap.uid("STORE", "1", "+FLAGS.SILENT", "(\\Flagged)")]
+        for attempt in refused:
+            with pytest.raises(ProtocolGuard):
+                attempt()
+        imap.select('"INBOX"')
+        for attempt in (lambda: imap.uid("MOVE", "1", '"Trash"'), lambda: imap.uid("MOVE", "1", '"INBOX"'),
+                        lambda: imap.uid("MOVE", "1:*", later), lambda: imap.uid("MOVE", "*", later),
+                        lambda: imap.uid("STORE", "1", "+FLAGS.SILENT", "(\\Deleted)"),
+                        lambda: imap.uid("STORE", "1", "+FLAGS.SILENT", "(\\Seen)"),
+                        lambda: imap.uid("STORE", "1", "+FLAGS", "(\\Flagged)"),
+                        lambda: imap.uid("STORE", "1", "FLAGS.SILENT", "(\\Flagged)"),
+                        lambda: imap.uid("STORE", "1", "+FLAGS.SILENT", "(\\Flagged \\Deleted)"),
+                        lambda: imap.store("1", "+FLAGS.SILENT", "(\\Flagged)"),
+                        lambda: imap.uid("FETCH", "1", "(BODY[])")):
+            with pytest.raises(ProtocolGuard):
+                attempt()
+    finally:
+        imap.logout()
+    assert srv.violations == [] and srv.writes == ["SELECT INBOX"]
+    with pytest.raises(ValueError):
+        GuardedIMAP("127.0.0.1", srv.port, context=tls_context(certs.ca.read_bytes()), timeout_s=5, mode="sort")
+
+
+@pytest.mark.parametrize("modes", [{"sort"}, {"sort", "copyuid_tagged"}])
+def test_sort_flags_moves_and_undo_brings_everything_back(server, certs, modes):
+    srv = server(folders=sort_folders(), modes=modes)
+    cfg = sort_cfg(srv, certs)
+    result = sort(cfg, flag=[5], later=[2, 3, 4, 99])
+    assert result["ok"] and result["created"] is True and result["folder"] == "Später"
+    assert result["flagged"] == [5]
+    assert result["moved"] == [[2, 1], [3, 2]] and result["later_uidvalidity"] == 1700000100
+    assert result["skipped"] == 2  # 4 is flagged by the person, 99 is gone
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 4, 5]
+    assert "\\Flagged" in srv.folders["INBOX"].messages[2].flags
+    assert [m.uid for m in srv.folders[LATER_WIRE].messages] == [1, 2]
+    assert srv.violations == []
+    assert not any(c.split()[0] in ("EXPUNGE", "COPY", "DELETE", "APPEND") for c in srv.commands)
+    assert all("\\Deleted" not in c and "\\Seen" not in c for c in srv.commands if c.startswith("UID STORE"))
+
+    back = unsort(cfg, back=[1, 2], later_uidvalidity=1700000100, unflag=[5], uidvalidity=1700000000)
+    assert back["ok"] and back["returned"] == [[1, 6], [2, 7]] and back["unflagged"] == [5]
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 4, 5, 6, 7]
+    assert srv.folders[LATER_WIRE].messages == []
+    assert "\\Flagged" not in srv.folders["INBOX"].messages[2].flags
+    assert "\\Flagged" in srv.folders["INBOX"].messages[1].flags  # the person's own flag stays
+    again = sort(cfg, flag=[], later=[1])
+    assert again["ok"] and again["created"] is False
+
+
+def test_sort_without_copyuid_still_reports_the_moves(server, certs):
+    srv = server(folders=sort_folders(), modes={"sort", "no_copyuid"})
+    result = sort(sort_cfg(srv, certs), later=[2])
+    assert result["ok"] and result["moved"] == [[2, None]]
+
+
+def test_sort_refuses_without_permission_move_or_with_a_changed_inbox(server, certs):
+    srv = server(folders=sort_folders(), modes={"sort"})
+    plain_cfg = config_for(account(port=srv.port, ca_file=certs.ca, sort_folder="Später"))
+    assert sort(plain_cfg, later=[2])["errors"] == [{"code": "sort_disabled"}]
+    assert sort(sort_cfg(srv, certs), later=[2], uidvalidity=1)["errors"] == [{"account": "work", "code": "stale"}]
+    assert srv.folders["INBOX"].messages[1].uid == 2  # nothing moved
+    old = server(folders=sort_folders(), modes={"drafts"})  # a server without MOVE/UIDPLUS
+    result = sort(sort_cfg(old, certs), later=[2])
+    assert result["errors"] == [{"account": "work", "code": "no_move"}] and result["moved"] == []
+    for bad in ({"later": [2], "flag": [2]}, {"later": [0]}, {"later": ["2"]}, {"later": list(range(1, 202))},
+                {"later": [2, 2]}, {"later": [2], "uidvalidity": True}):
+        assert sort(sort_cfg(srv, certs), **bad)["errors"] == [{"code": "bad_request"}]
+    assert unsort(sort_cfg(srv, certs))["errors"] == [{"code": "bad_request"}]
+
+
+def test_sort_folder_config_rules():
+    from personal_agent.mailconfig import MailConfigError
+
+    for extra in ({"allow_sort": True}, {"sort_folder": "INBOX"}, {"sort_folder": "a/b"}, {"sort_folder": "Sp*"},
+                  {"sort_folder": "x", "allow_sort": "yes"}, {"sort_folder": " x"},
+                  {"sort_folder": "Drafts", "drafts_folder": "Drafts"}):
+        with pytest.raises(MailConfigError):
+            config_for(account(**extra))
+    cfg = config_for(account(sort_folder="Später", allow_sort=True))
+    assert cfg.accounts[0].sort_folder == "Später" and cfg.accounts[0].allow_sort
