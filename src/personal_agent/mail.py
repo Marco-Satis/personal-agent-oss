@@ -969,7 +969,7 @@ class MailService:
             paused = self.cache.paused(stamp)
         except (OSError, TimeoutError) as exc:
             return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
-        pause_note = (f"login refused for {', '.join(paused)}: paused until the mail config file is renewed"
+        pause_note = (f"login refused for {', '.join(self._label(n) for n in paused)}: paused until the mail config file is renewed"
                       if paused else "")
         names = known
         if paused and not set(paused) <= set(known):
@@ -1014,7 +1014,7 @@ class MailService:
                    and NAME_RE.fullmatch(r["name"])]
         notes = [f"refresh failed: {', '.join(failed)}"] if failed else []
         if refused:
-            notes.append(f"login refused for {', '.join(refused)}: not retried until the mail config file is renewed")
+            notes.append(f"login refused for {', '.join(self._label(n) for n in refused)}: not retried until the mail config file is renewed")
         if pause_note:
             notes.append(pause_note)
         return view, f"({'; '.join(notes)})" if notes else ""

@@ -384,6 +384,8 @@ class SequenceWorker(StubWorker):
         self.scans = list(scans)
 
     def call(self, command, payload, timeout_s=None):
+        if command == "describe":  # names the accounts in notes (no login)
+            return {"accounts": [{"name": "webde1", "address": "first@mail.example"}, {"name": "webde2"}]}
         self.calls.append((command, payload))
         assert command == "scan"
         return self.scans.pop(0)
@@ -401,7 +403,7 @@ def test_refused_login_pauses_the_account_until_the_config_file_changes(config):
     svc.refresh(True, "console")
     clock[0] += 120
     _, note = svc.refresh(True, "console")
-    assert "login refused for webde1" in note and "renewed" in note
+    assert "login refused for first@mail.example" in note and "renewed" in note  # by address (bb64)
     clock[0] += 120
     _, note = svc.refresh(True, "console")
     assert worker.calls[-1][1]["accounts"] == ["webde2"]  # webde1 is not tried again
