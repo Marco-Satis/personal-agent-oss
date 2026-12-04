@@ -115,6 +115,9 @@ SORT_FETCH = "(UID FLAGS)"
 SPECIAL_USE_REFUSED = frozenset(("\\all", "\\drafts", "\\flagged", "\\junk", "\\sent", "\\trash", "\\noselect",
                                  "\\nonexistent"))
 SORT_FLAG = "(\\Flagged)"
+# The person's own marks (lower case): a mail with one of them never leaves INBOX. $Important is
+# RFC 8457, $label1..$label5 are the default tags of common mail apps ("Important", "Work", ...).
+OWNER_MARKS = frozenset({"\\flagged", "$important"} | {f"$label{n}" for n in range(1, 6)})
 MAX_SORT_ITEMS = 200
 MOVE_BATCH = 50
 _UID_SET_RE = re.compile(r"[0-9]{1,10}(?:,[0-9]{1,10}){0,99}")  # plain UIDs only: no ranges, no *
@@ -1261,7 +1264,8 @@ def _move(imap: GuardedIMAP, uids: list[int], target: str, deadline: Deadline, d
 
 def _sort(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     """Flag the given INBOX UIDs and move the others to the sort folder. Mails that are gone or
-    that the person flagged are skipped. The answer lists every change, for the undo log."""
+    that the person flagged are skipped, and so is a mail to move that carries one of the person's
+    tags (OWNER_MARKS). The answer lists every change, for the undo log."""
     roots = _forbidden_roots(request)
     account = _sort_account(request, config)
     inbox_validity = _validity_field(request, "uidvalidity")
@@ -1282,7 +1286,7 @@ def _sort(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
             raise WorkerFailure("stale")
         present = _current_flags(imap, flag + later, deadline)
         to_flag = [u for u in flag if u in present and "\\flagged" not in present[u]]
-        to_move = [u for u in later if u in present and "\\flagged" not in present[u]]
+        to_move = [u for u in later if u in present and not present[u] & OWNER_MARKS]
         result["skipped"] = len(flag) + len(later) - len(to_flag) - len(to_move)
         _store(imap, to_flag, "+", deadline, result["flagged"], result["uncertain_flag"])
         result["later_uidvalidity"] = _move(imap, to_move, account.sort_folder, deadline, result["moved"],

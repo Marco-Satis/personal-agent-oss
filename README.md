@@ -732,7 +732,9 @@ On the server console the read-only commands also run without a chat: `personal-
 per account how many mails would be flagged to look at (call back, deadline, payment, complaint, request,
 confidential; a flag only means "look at this", never that the mail is trustworthy) and how many would move to a "later" folder (newsletters and automated mail), the senders behind the
 "later" count, and every mail that would be flagged. Senders listed in `PA_MAIL_KEEP_SENDERS` (up to 50 addresses or
-`@domains`, comma-separated, e.g. your own addresses) are never moved, and neither is a mail you flagged yourself.
+`@domains`, comma-separated, e.g. your own addresses) are never moved, and neither is a mail you flagged or tagged
+yourself (`\Flagged`, `$Important`, or the default tags `$label1`–`$label5` of common mail apps; the run counts it as
+skipped).
 
 `personal-agent mail sort` does it for real. It needs two switches: `PA_MAIL_SORT=on`, and per account
 `"sort_folder": "<name>"` with `"allow_sort": true` in the connector file; an account without it is never logged

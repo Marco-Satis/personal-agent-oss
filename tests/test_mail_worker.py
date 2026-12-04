@@ -523,6 +523,21 @@ def test_sort_flags_moves_and_undo_brings_everything_back(server, certs, modes):
     assert again["ok"] and again["created"] is False
 
 
+def test_sort_never_moves_a_mail_the_person_tagged(server, certs):
+    srv = server(folders={"INBOX": inbox(Msg(1, plain()), Msg(2, plain(subject="Tagged"), {"$label1"}),
+                                         Msg(3, plain(subject="Important"), {"$Important", "\\Seen"}),
+                                         Msg(4, plain(subject="Work"), {"$Label2"}),
+                                         Msg(5, plain(subject="Junk mark only"), {"$NotJunk"}),
+                                         Msg(6, plain(subject="Flag me"), {"$label1"}))},
+                 modes={"sort"})
+    result = sort(sort_cfg(srv, certs), flag=[6], later=[2, 3, 4, 5])
+    assert result["ok"] and result["skipped"] == 3
+    assert result["flagged"] == [6]  # a tag does not stop a flag: flagging hides nothing
+    assert [old for old, _ in result["moved"]] == [5]  # a mail app's own mark is no tag of the person
+    assert [m.uid for m in srv.folders["INBOX"].messages] == [1, 2, 3, 4, 6]
+    assert srv.violations == []
+
+
 def test_sort_without_copyuid_still_reports_the_moves(server, certs):
     srv = server(folders=sort_folders(), modes={"sort", "no_copyuid"})
     result = sort(sort_cfg(srv, certs), later=[2])
