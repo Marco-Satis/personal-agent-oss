@@ -47,7 +47,8 @@ from typing import TYPE_CHECKING, Callable, Iterator, Mapping
 from .mailconfig import ADDRESS_RE, NAME_RE, file_problem
 from .mailparse import SIGNAL_CODES, SIGNAL_TEXTS, clean_block, clean_line, display_subject, domain_of, \
     mask_codes, message_ref
-from .mailtriage import PayeeStore, category_counts, classify, find_ibans, health_notes, mask_iban, payee_lines
+from .mailtriage import PayeeStore, category_counts, classify, find_ibans, health_notes, mask_iban, payee_lines, \
+    sort_action
 from .mailtriage import label as category_label
 from .timeaware import record_event
 from .notify import telegram_untrusted
@@ -1007,6 +1008,41 @@ class MailService:
         else:
             lines.append("mail show <id>")
         return "\n".join(lines), False
+
+    def sort_plan(self, view: CacheView) -> list[tuple[MessageMeta, str]]:
+        """(mail, action) for every cached INBOX mail: what sorting would do. Nothing is changed."""
+        keep = self.config.mail_keep_senders
+        return [(m, sort_action(classify(m.subject, is_list=m.is_list, is_auto=m.is_auto), m.from_addr, keep))
+                for m in view.messages() if m.folder.upper() == "INBOX"]
+
+    def sort_preview(self, force: bool = False) -> str:
+        """The dry run for the owner: counts per account, the senders that would go to the later
+        folder (to spot a wrong rule) and every mail that would be flagged."""
+        view, note = self.refresh(force, "console")
+        plan = self.sort_plan(view)
+        lines = [f"Sort dry run (as of {_hhmm(view.checked_at)} · last {self.config.mail_days} days · INBOX only; "
+                 f"nothing was changed){(' ' + note) if note else ''}"]
+        for account in sorted({m.account for m, _ in plan}):
+            counts = Counter(action for m, action in plan if m.account == account)
+            lines.append(f"{clean_line(account, 24)}: flag {counts['flag']} · later {counts['later']} · "
+                         f"keep {counts['keep']}")
+        later = Counter((m.from_addr or m.from_name or "?").lower() for m, action in plan if action == "later")
+        if later:
+            lines.append("Would go to the later folder, by sender:")
+            lines.extend(f"  {count:>3}  {clean_line(sender, 60)}" for sender, count in later.most_common(40))
+            if len(later) > 40:
+                lines.append(f"  … {len(later) - 40} more senders")
+        flagged = [m for m, action in plan if action == "flag"]
+        if flagged:
+            lines.append("Would be flagged as important:")
+            names = self._sender_names([m for m, _ in plan])
+            now = self.clock()
+            for m in sorted(flagged, key=lambda m: -(m.date or 0.0))[:SEARCH_HITS]:
+                category = classify(m.subject, is_list=m.is_list, is_auto=m.is_auto)
+                lines.append(f"  {m.ref} {_when(m.date, now)} {_pad(m.account, 12)} {_pad(names(m), 20)} "
+                             f"{_pad(display_subject(m.subject, 40), 40)}  {category_label(category, self.config.language)}")
+        lines.append("Keep a sender out of the later folder: PA_MAIL_KEEP_SENDERS=address,@domain")
+        return "\n".join(lines)
 
     def _show(self, ref: str, channel: str) -> tuple[str, bool]:
         telegram = channel == "telegram"

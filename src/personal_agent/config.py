@@ -262,6 +262,7 @@ TASK_DISCORD_MODES = ("off", "counts")
 TASK_DETAIL_MODES = ("counts", "title")
 TELEGRAM_TASK_MODES = ("queue", "off")
 MAIL_TELEGRAM_MODES = ("off", "counts", "subjects", "full")
+_KEEP_SENDER_RE = re.compile(r"(?:[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64})?@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _TRUE = ("1", "true", "yes", "on")
 _FALSE = ("0", "false", "no", "off")
 
@@ -395,6 +396,7 @@ class Config:
     mail_timeout_s: int = 45         # PA_MAIL_TIMEOUT_S: one worker call
     mail_cache_s: int = 300          # PA_MAIL_CACHE_S: `mail` reuses a fresher cache
     mail_telegram: str = "counts"    # PA_MAIL_TELEGRAM: off | counts | subjects | full
+    mail_keep_senders: tuple[str, ...] = ()  # PA_MAIL_KEEP_SENDERS: addresses or @domains never sorted away
 
     def route(self, kind: str) -> tuple[str, ...] | None:
         """The explicit PA_NOTIFY_<KIND> channels, or None for the default rule (notify.resolve_route)."""
@@ -597,6 +599,10 @@ class Config:
         mail_telegram = (_env("PA_MAIL_TELEGRAM", "counts") or "counts").lower()
         if mail_telegram not in MAIL_TELEGRAM_MODES:
             raise ConfigError("PA_MAIL_TELEGRAM must be 'off', 'counts', 'subjects' or 'full'")
+        mail_keep_senders = tuple(dict.fromkeys(
+            item.strip().lower() for item in (_env("PA_MAIL_KEEP_SENDERS", "") or "").split(",") if item.strip()))
+        if len(mail_keep_senders) > 50 or not all(_KEEP_SENDER_RE.fullmatch(item) for item in mail_keep_senders):
+            raise ConfigError("PA_MAIL_KEEP_SENDERS must be up to 50 comma-separated addresses or @domains")
         web_port = _env_int("PA_WEB_PORT", 8788)
         if not 1 <= web_port <= 65535:
             raise ConfigError("PA_WEB_PORT must be between 1 and 65535")
@@ -684,6 +690,7 @@ class Config:
             mail_timeout_s=mail_timeout_s,
             mail_cache_s=mail_cache_s,
             mail_telegram=mail_telegram,
+            mail_keep_senders=mail_keep_senders,
         )
 
     def validate_for_serve(self) -> None:

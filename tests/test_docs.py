@@ -48,7 +48,7 @@ def test_cli_has_no_command_that_sends_to_a_session():
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}
     # read-only: nothing that sends, moves or deletes mail
-    assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show"}
+    assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show", "sort"}
 
 
 def test_chat_commands_have_no_session_send_kind():

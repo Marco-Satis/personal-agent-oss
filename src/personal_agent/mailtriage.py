@@ -78,6 +78,28 @@ def classify(subject: str, *, is_list: bool = False, is_auto: bool = False) -> s
     return "other"
 
 
+IMPORTANT = ("call", "deadline", "payment", "complaint", "confidential", "request")
+SORT_ACTIONS = ("flag", "later", "keep")  # flag: mark as important · later: move to the later folder · keep
+
+
+def sender_kept(address: str | None, keep: tuple[str, ...]) -> bool:
+    """True for an address listed in PA_MAIL_KEEP_SENDERS, as itself or by its @domain."""
+    if not address or "@" not in address:
+        return False
+    address = address.lower()
+    return address in keep or address[address.rindex("@"):] in keep
+
+
+def sort_action(category: str, address: str | None, keep: tuple[str, ...] = ()) -> str:
+    """What sorting does with one inbox mail: fixed rules only, a mail cannot argue its way out.
+    Kept senders (e.g. the owner's own addresses) are never moved, only flagged when important."""
+    if category in IMPORTANT:
+        return "flag"
+    if category == "automated" and not sender_kept(address, keep):
+        return "later"
+    return "keep"
+
+
 def label(category: str, language: str = "en") -> str:
     return LABELS.get(language, LABELS["en"]).get(category, category)
 

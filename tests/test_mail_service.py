@@ -450,3 +450,70 @@ def test_a_pause_holds_even_when_the_cache_does_not_know_the_account(config):
     view, note = svc.refresh(True, "console")
     assert [c[0] for c in worker.calls] == ["describe", "scan"]
     assert worker.calls[1][1]["accounts"] == ["webde1"] and "webde3" in note
+
+
+# --- sort dry run (Mail-Hub stage 2: Marco checks the rules before anything moves in web.de) ----------------
+
+
+@pytest.mark.parametrize("category,address,keep,expected", [
+    ("payment", "noreply@bank.example", (), "flag"), ("deadline", None, (), "flag"),
+    ("request", "bob@example.org", (), "flag"), ("call", "x@y.example", ("@y.example",), "flag"),
+    ("automated", "news@shop.example", (), "later"),
+    ("automated", "Me@Own.Example", ("me@own.example",), "keep"),
+    ("automated", "alerts@own.example", ("@own.example",), "keep"),
+    ("automated", "alerts@sub.own.example", ("@own.example",), "later"),  # a subdomain is not the domain
+    ("automated", None, ("@own.example",), "later"), ("other", "bob@example.org", (), "keep"),
+])
+def test_sort_action(category, address, keep, expected):
+    from personal_agent.mailtriage import sort_action
+    assert sort_action(category, address, keep) == expected
+
+
+def test_keep_senders_from_env(config, monkeypatch):
+    from personal_agent.config import ConfigError
+    monkeypatch.setenv("PA_MAIL_KEEP_SENDERS", " Me@Own.Example, @Family.Example ,me@own.example,")
+    assert Config.from_env().mail_keep_senders == ("me@own.example", "@family.example")
+    for bad in ("own.example", "a@b", "@", "x@y.example,../z", ",".join(f"u{i}@x.example" for i in range(51))):
+        monkeypatch.setenv("PA_MAIL_KEEP_SENDERS", bad)
+        with pytest.raises(ConfigError):
+            Config.from_env()
+
+
+def sort_scan():
+    scan = multi_scan({
+        "webde1": [record(1, "Newsletter Dezember", sender="news@shop.example", name="Shop", lst=True),
+                   record(2, "Neue Angebote", sender="news@shop.example", name="Shop", lst=True),
+                   record(3, "Systemmeldung", sender="me@own.example", name="Ich", lst=True),
+                   record(4, "Mahnung zur Rechnung 4711", sender="bill@shop.example", name="Shop Billing",
+                          date=NOW - 60)],
+        "webde2": [record(5, "Hallo", sender="bob@example.org", name="Bob")],
+    })
+    scan["accounts"][1]["folders"]["Spam"] = {"uidvalidity": 3, "uidnext": 9, "messages": 1, "unseen": 1,
+                                              "records": [record(6, "Gewinn!", sender="spam@x.example", lst=True)]}
+    return scan
+
+
+def test_sort_preview_counts_names_senders_and_changes_nothing(config, monkeypatch):
+    monkeypatch.setenv("PA_MAIL_KEEP_SENDERS", "me@own.example")
+    worker = StubWorker(scan=sort_scan())
+    svc = service(Config.from_env(), worker)
+    text = svc.sort_preview(force=True)
+    assert "nothing was changed" in text.splitlines()[0]
+    assert "webde1: flag 1 · later 2 · keep 1" in text
+    assert "webde2: flag 0 · later 0 · keep 1" in text
+    assert "    2  news@shop.example" in text  # sender totals point at a wrong rule
+    assert "me@own.example" not in text and "spam@x.example" not in text  # kept sender, Spam folder left alone
+    flagged = text.split("Would be flagged as important:")[1]
+    assert "Shop Billing" in flagged and "Bob" not in flagged
+    assert [command for command, _ in worker.calls] == ["scan"]  # read only
+
+
+def test_cli_mail_sort_needs_dry_run(config, capsys):
+    from personal_agent.cli import main
+
+    svc = service(config, StubWorker(scan=sort_scan()), clock=time.time)
+    svc.refresh(True, "console")
+    assert main(["mail", "sort"]) == 2
+    assert "--dry-run" in capsys.readouterr().out
+    assert main(["mail", "sort", "--dry-run"]) == 0
+    assert "nothing was changed" in capsys.readouterr().out

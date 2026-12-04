@@ -764,6 +764,12 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
     if service is None:
         print("mail is not configured (PA_MAIL_CONFIG)")
         return 2
+    if args.mail_command == "sort":
+        if not args.dry_run:
+            print("sorting changes the mailbox and is not switched on yet: use --dry-run to see what it would do")
+            return 2
+        print(service.sort_preview(force=args.refresh))
+        return 0
     if args.mail_command == "list":
         command = MailCommand("mail_refresh" if args.refresh else "mail_overview")
     elif args.mail_command == "search":
@@ -985,6 +991,9 @@ def build_parser() -> argparse.ArgumentParser:
     mail_search.add_argument("--refresh", action="store_true", help="check the mailboxes first")
     mail_show = mail_sub.add_parser("show", help="one mail as plain text (read-only, never marked as read)")
     mail_show.add_argument("id")
+    mail_sort = mail_sub.add_parser("sort", help="sort the inbox (for now only --dry-run: shows, changes nothing)")
+    mail_sort.add_argument("--dry-run", action="store_true", help="show what sorting would do")
+    mail_sort.add_argument("--refresh", action="store_true", help="check the mailboxes first")
     return parser
 
 
