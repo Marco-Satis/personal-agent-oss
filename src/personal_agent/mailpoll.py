@@ -1,0 +1,262 @@
+"""Mail check on a timer in `serve` (Mail-Hub stage 3), off unless PA_MAIL_POLL_MIN is set.
+
+Every PA_MAIL_POLL_MIN minutes (5-60) the poller refreshes the mail cache through the worker, the same
+way `mail refresh` does: within the worker start limit, never logging in to a paused account. That keeps
+the cache fresh for the morning brief, which only reads the cache.
+
+After each check it sends at most two kinds of push (notice kind "mail", ntfy by default):
+
+- new important mail: unread mail in INBOX that arrived since the poller last looked and whose subject
+  falls into an important category (call back, deadline, payment, complaint, request, confidential).
+  PA_MAIL_PUSH=count says how many per account and their categories; detail adds sender and subject
+  (one-time codes masked, made inert per channel); off sends none. The first check of an account only
+  notes where INBOX stands, so switching the poller on never floods the phone with old mail.
+- a paused account: once per pause, "mail access expired, renew the mail config file". The pause ends
+  when the file changes (renewed password), so a new pause pushes again.
+
+Accounts are named by their address from the mail config (the worker's `describe`, no login), else by
+their name. What was pushed is kept in `mail-poll.json` (0600) in the state folder; a push that reached
+no channel is tried again after the next check. Nothing here changes the mailbox.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import TYPE_CHECKING, Callable
+
+from .mail import CacheView, MailService, MessageMeta, WorkerError, config_stamp
+from .mailconfig import ADDRESS_RE, NAME_RE
+from .mailparse import mask_codes
+from .mailtriage import IMPORTANT, classify, label
+from .notify import mail_notice
+from .statefiles import read_private_json, write_private_json
+
+if TYPE_CHECKING:
+    from .config import Config
+    from .notify import Notifier
+
+log = logging.getLogger(__name__)
+
+POLL_STATE = "mail-poll.json"
+POLL_STATE_CAP = 64 * 1024
+POLL_STATE_VERSION = 1
+DETAIL_PER_ACCOUNT = 5  # PA_MAIL_PUSH=detail: senders and subjects listed per account and push
+FIRST_DELAY_S = 30.0  # serve starts first, then the first check
+
+TEXTS = {
+    "en": {"new": "New important mail", "more": "… and {n} more", "in": "{n} in {account}",
+           "paused": "Mail access expired",
+           "paused_line": "{account}: login refused, the account is paused. Renew the password in the mail "
+                          "config file (pa_mail.json); nothing is retried until then."},
+    "de": {"new": "Neue wichtige Mail", "more": "… und {n} weitere", "in": "{n} in {account}",
+           "paused": "Mail-Zugang abgelaufen",
+           "paused_line": "{account}: Anmeldung abgelehnt, das Konto ist pausiert. Passwort in der "
+                          "Mail-Konfiguration (pa_mail.json) erneuern; bis dahin wird nichts wiederholt."},
+}
+
+
+def _texts(language: str) -> dict:
+    return TEXTS["de" if language == "de" else "en"]
+
+
+def _int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value < 2 ** 32 else None
+
+
+def _clean_state(raw: object) -> dict:
+    """The poller state, with anything unexpected dropped (a broken file only costs one silent check)."""
+    state: dict = {"inbox": {}, "paused": {}}
+    if not isinstance(raw, dict):
+        return state
+    inbox = raw.get("inbox")
+    for name, item in (inbox.items() if isinstance(inbox, dict) else ()):
+        if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(item, dict):
+            validity, nxt = _int(item.get("uidvalidity")), _int(item.get("uidnext"))
+            if validity and nxt:
+                state["inbox"][name] = {"uidvalidity": validity, "uidnext": nxt}
+    paused = raw.get("paused")
+    for name, stamp in (paused.items() if isinstance(paused, dict) else ()):
+        if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(stamp, str) and len(stamp) <= 100:
+            state["paused"][name] = stamp
+    return state
+
+
+def important(message: MessageMeta) -> bool:
+    return classify(message.subject, is_list=message.is_list, is_auto=message.is_auto) in IMPORTANT
+
+
+class MailPoller:
+    """One check: refresh the cache, then push new important mail and new pauses."""
+
+    def __init__(self, config: "Config", service: MailService, notifier: "Notifier", *,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.config = config
+        self.service = service
+        self.notifier = notifier
+        self.clock = clock
+        self._addresses: dict[str, str] = {}
+        self._addresses_stamp: str | None = None
+
+    def __repr__(self) -> str:
+        return "MailPoller()"
+
+    # --- state ---
+
+    def _load(self) -> dict:
+        # missing or unreadable: one check only notes where INBOX stands (no push), then it goes on
+        return _clean_state(read_private_json(self.config.state_dir, POLL_STATE, POLL_STATE_CAP, POLL_STATE_VERSION))
+
+    def _save(self, state: dict) -> None:
+        if not write_private_json(self.config.state_dir, POLL_STATE, {"version": POLL_STATE_VERSION, **state},
+                                  prefix=".mail-poll-"):
+            log.warning("mail poll: state not saved")
+
+    # --- account names ---
+
+    def account_label(self, name: str) -> str:
+        return self._addresses.get(name, name)
+
+    def _refresh_addresses(self, stamp: str | None) -> None:
+        """The addresses from the mail config, through the worker's describe (no login, no mailbox)."""
+        if stamp == self._addresses_stamp and self._addresses:
+            return
+        worker = self.service.worker
+        if worker is None or self.service.problem:
+            return
+        try:
+            described = worker.call("describe", {})
+        except WorkerError as exc:
+            log.warning("mail poll: account addresses unavailable (%s)", exc.code)
+            return
+        addresses: dict[str, str] = {}
+        for item in described.get("accounts") or []:
+            if not isinstance(item, dict):
+                continue
+            name, address = item.get("name"), item.get("address")
+            if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(address, str) \
+                    and len(address) <= 254 and ADDRESS_RE.fullmatch(address):
+                addresses[name] = address
+        self._addresses = addresses
+        self._addresses_stamp = stamp
+
+    # --- one check ---
+
+    def tick(self) -> None:
+        stamp = config_stamp(self.config.mail_config)
+        self._refresh_addresses(stamp)
+        view, note = self.service.refresh(True, "poll")
+        if note:
+            log.info("mail poll: %s", note.strip("()")[:200])
+        state = self._load()
+        changed = self._push_new(view, state)
+        changed = self._push_paused(stamp, state) or changed
+        if changed:
+            self._save(state)
+
+    def _push_new(self, view: CacheView, state: dict) -> bool:
+        """Push new important INBOX mail per account; advance the mark only once the push went out."""
+        changed = False
+        found: list[tuple[str, list[MessageMeta]]] = []
+        marks: dict[str, dict] = {}
+        for account in view.accounts:
+            if account.error:
+                continue
+            inbox = next((f for f in account.folders if f.name.upper() == "INBOX"), None)
+            if inbox is None or inbox.error or not inbox.uidvalidity or not inbox.uidnext:
+                continue
+            mark = state["inbox"].get(account.name)
+            current = {"uidvalidity": inbox.uidvalidity, "uidnext": inbox.uidnext}
+            if mark is None or mark["uidvalidity"] != inbox.uidvalidity:
+                state["inbox"][account.name] = current  # first look (or folder ids changed): no push
+                changed = True
+                continue
+            if inbox.uidnext <= mark["uidnext"]:
+                continue
+            new = sorted((m for m in inbox.window if m.uid >= mark["uidnext"] and not m.seen and important(m)),
+                         key=lambda m: m.uid)
+            marks[account.name] = current
+            if new:
+                found.append((account.name, new))
+        if not marks:
+            return changed
+        if found and self.config.mail_push != "off":
+            if not self.notifier.send_now("mail", mail_notice(_texts(self.config.language)["new"],
+                                                              self._new_lines(found))):
+                log.warning("mail poll: push about new mail not delivered; tried again after the next check")
+                return changed
+        state["inbox"].update(marks)
+        return True
+
+    def _new_lines(self, found: list[tuple[str, list[MessageMeta]]]) -> list[str]:
+        t = _texts(self.config.language)
+        lines: list[str] = []
+        for name, messages in found:
+            counts: dict[str, int] = {}
+            for m in messages:
+                category = classify(m.subject, is_list=m.is_list, is_auto=m.is_auto)
+                counts[category] = counts.get(category, 0) + 1
+            kinds = ", ".join(f"{label(c, self.config.language)} {n}" for c, n in sorted(counts.items()))
+            lines.append(f"{t['in'].format(n=len(messages), account=self.account_label(name))} ({kinds})")
+            if self.config.mail_push == "detail":
+                for m in messages[-DETAIL_PER_ACCOUNT:]:
+                    sender = m.from_addr or m.from_name or "?"
+                    lines.append(f"– {sender}: {mask_codes(m.subject)}")
+                if len(messages) > DETAIL_PER_ACCOUNT:
+                    lines.append(t["more"].format(n=len(messages) - DETAIL_PER_ACCOUNT))
+        return lines
+
+    def _push_paused(self, stamp: str | None, state: dict) -> bool:
+        """Once per pause: tell the owner which account needs a renewed password."""
+        try:
+            paused = self.service.cache.paused(stamp)
+        except (OSError, TimeoutError) as exc:
+            log.warning("mail poll: pause state unreadable (%s)", type(exc).__name__)
+            return False
+        changed = False
+        for name in [n for n in state["paused"] if n not in paused]:
+            del state["paused"][name]  # renewed: a later pause pushes again
+            changed = True
+        fresh = [n for n in paused if state["paused"].get(n) != stamp]
+        if not fresh or stamp is None:
+            return changed
+        t = _texts(self.config.language)
+        lines = [t["paused_line"].format(account=self.account_label(n)) for n in fresh]
+        if self.config.mail_push != "off" and not self.notifier.send_now("mail", mail_notice(t["paused"], lines)):
+            log.warning("mail poll: push about a paused account not delivered; tried again after the next check")
+            return changed
+        for name in fresh:
+            state["paused"][name] = stamp
+        return True
+
+
+def _poll_loop(poller: MailPoller, stop: threading.Event, interval_s: float,
+               first_delay_s: float = FIRST_DELAY_S) -> None:
+    """Check the mail until stop is set. A failed check never ends the loop."""
+    if stop.wait(first_delay_s):
+        return
+    while True:
+        try:
+            poller.tick()
+        except Exception as exc:  # noqa: BLE001 - log the type only, keep polling
+            log.error("mail poll failed: %s", type(exc).__name__)
+        if stop.wait(interval_s):
+            return
+
+
+def start_mail_poll_thread(config: "Config", stop: threading.Event,
+                           notifier: "Notifier") -> threading.Thread | None:
+    """The mail check every PA_MAIL_POLL_MIN minutes, or None when it is off or mail is not configured."""
+    if not config.mail_poll_min:
+        return None
+    service = MailService.from_config(config)
+    if service is None:
+        log.info("PA_MAIL_POLL_MIN is set but mail is not configured (PA_MAIL_CONFIG): no mail check")
+        return None
+    poller = MailPoller(config, service, notifier)
+    thread = threading.Thread(target=_poll_loop, args=(poller, stop, config.mail_poll_min * 60.0),
+                              daemon=True, name="mail-poll")
+    thread.start()
+    log.info("mail check every %d min (push: %s)", config.mail_poll_min, config.mail_push)
+    return thread

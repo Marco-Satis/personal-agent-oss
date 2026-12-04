@@ -1,0 +1,223 @@
+"""Mail-Hub stage 3: the mail check on a timer in serve, the push about new important mail and paused accounts."""
+
+import json
+import os
+import threading
+import time
+
+import pytest
+
+from personal_agent.config import Config, ConfigError
+from personal_agent.mail import MailCache, MailService
+from personal_agent.mailpoll import POLL_STATE, MailPoller, _poll_loop, start_mail_poll_thread
+from personal_agent.notify import resolve_route
+
+NOW = time.mktime((2026, 12, 4, 9, 0, 0, 0, 0, -1))
+OWNER = "owner@example.net"
+
+
+def rec(uid, subject, seen=False, lst=False, sender="bill@shop.example"):
+    return {"uid": uid, "date": NOW - 60, "flags": {"seen": seen, "answered": False}, "size": 100,
+            "from_name": "Shop", "from_addr": sender, "subject": subject, "list": lst, "auto": False}
+
+
+def scan(records, uidnext, uidvalidity=7, error=None):
+    folder = {"uidvalidity": uidvalidity, "uidnext": uidnext, "messages": len(records), "unseen": len(records),
+              "records": records}
+    return {"ok": True, "errors": [], "accounts": [{"name": "work", "error": error, "folders": {"INBOX": folder}}]}
+
+
+class Worker:
+    def __init__(self, answer, address=OWNER):
+        self.answer, self.address = answer, address
+        self.calls = []
+
+    def call(self, command, payload, timeout_s=None):
+        self.calls.append(command)
+        if command == "describe":
+            return {"accounts": [{"name": "work", "address": self.address}]}
+        if command == "scan":
+            return self.answer
+        raise AssertionError(command)
+
+
+class Target:
+    name = "ntfy"
+
+    @staticmethod
+    def inert(text, limit=160):
+        return str(text)[:limit]
+
+
+class Notifier:
+    def __init__(self, ok=True):
+        self.ok, self.sent = ok, []
+
+    def send_now(self, kind, build, *, key=None, exclude=()):
+        self.sent.append((kind, build(Target())))
+        return self.ok
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("PA_VAULT_DIR", str(tmp_path / "vault"))
+    conn = tmp_path / "secret" / "mail.json"
+    conn.parent.mkdir()
+    conn.write_text("{}")
+    os.chmod(conn, 0o600)
+    monkeypatch.setenv("PA_MAIL_CONFIG", str(conn))
+    monkeypatch.setenv("PA_MAIL_POLL_MIN", "5")
+    for name in ("PA_LANGUAGE", "PA_MODULES", "PA_MAIL_PUSH"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "vault").mkdir()
+    return Config.from_env()
+
+
+class Clock:
+    def __init__(self):
+        self.now = NOW
+
+    def __call__(self):
+        return self.now
+
+
+def poller(config, worker, notifier, clock):
+    svc = MailService(config, worker, MailCache(config.state_dir, clock=clock), clock=clock, since=lambda: NOW)
+    return MailPoller(config, svc, notifier, clock=clock)
+
+
+def step(clock, p):
+    clock.now += 300
+    p.tick()
+
+
+def test_switches_are_off_by_default_and_checked(tmp_path, monkeypatch, config):
+    assert config.mail_poll_min == 5 and config.mail_push == "count"
+    monkeypatch.delenv("PA_MAIL_POLL_MIN")
+    assert Config.from_env().mail_poll_min == 0
+    assert start_mail_poll_thread(Config.from_env(), threading.Event(), Notifier()) is None
+    for name, value in (("PA_MAIL_POLL_MIN", "3"), ("PA_MAIL_POLL_MIN", "61"), ("PA_MAIL_PUSH", "all")):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ConfigError):
+            Config.from_env()
+        monkeypatch.delenv(name)
+    assert resolve_route(config, "mail", False) == ()  # no ntfy server: no push at all
+    monkeypatch.setenv("PA_NTFY_URL", "https://ntfy.example.org/topic")
+    assert resolve_route(Config.from_env(), "mail", False) == ("ntfy",)
+
+
+def test_first_check_only_notes_where_inbox_stands(config):
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Ihre Rechnung Oktober")], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    assert notifier.sent == [] and worker.calls == ["describe", "scan"]
+    state = json.loads((config.state_dir / POLL_STATE).read_text())
+    assert state["inbox"] == {"work": {"uidvalidity": 7, "uidnext": 6}}
+    assert oct(os.stat(config.state_dir / POLL_STATE).st_mode)[-3:] == "600"
+
+
+def test_new_important_unread_mail_is_pushed_once_with_the_address(config):
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Rechnung Oktober"), rec(7, "Newsletter", lst=True),
+                          rec(8, "Mahnung 4711", seen=True), rec(9, "Ihr Sicherheitscode 123456")], uidnext=10)
+    step(clock, p)
+    assert len(notifier.sent) == 1
+    kind, text = notifier.sent[0]
+    assert kind == "mail" and text.splitlines()[0] == "New important mail"
+    assert f"2 in {OWNER}" in text and "invoice/payment 1" in text
+    assert "Rechnung" not in text and "shop.example" not in text  # count mode: no sender, no subject
+    step(clock, p)
+    assert len(notifier.sent) == 1  # nothing new: no second push
+    assert worker.calls.count("describe") == 1  # the addresses are asked for once per config file
+
+
+def test_detail_mode_names_sender_and_subject_with_codes_masked(config, monkeypatch):
+    monkeypatch.setenv("PA_MAIL_PUSH", "detail")
+    monkeypatch.setenv("PA_LANGUAGE", "de")
+    config = Config.from_env()
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(6, "Ihr Sicherheitscode 123456"), rec(7, "Rechnung 12")], uidnext=8)
+    step(clock, p)
+    text = notifier.sent[0][1]
+    assert text.startswith("Neue wichtige Mail") and f"2 in {OWNER}" in text
+    assert "– bill@shop.example: Rechnung 12" in text and "123456" not in text and "[code]" in text
+
+
+def test_a_push_that_reached_no_channel_is_tried_again(config):
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6)), Notifier(ok=False)
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(6, "Rechnung 12")], uidnext=7)
+    step(clock, p)
+    step(clock, p)
+    assert len(notifier.sent) == 2
+    notifier.ok = True
+    step(clock, p)
+    step(clock, p)
+    assert len(notifier.sent) == 3
+
+
+def test_push_off_still_moves_the_mark_and_new_folder_ids_push_nothing(config, monkeypatch):
+    monkeypatch.setenv("PA_MAIL_PUSH", "off")
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6)), Notifier()
+    p = poller(Config.from_env(), worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(6, "Rechnung 12")], uidnext=7)
+    step(clock, p)
+    assert notifier.sent == []
+    on = poller(config, worker, notifier, clock)
+    worker.answer = scan([rec(1, "Rechnung 1")], uidnext=2, uidvalidity=8)  # the folder was rebuilt
+    step(clock, on)
+    assert notifier.sent == []
+    assert json.loads((config.state_dir / POLL_STATE).read_text())["inbox"]["work"] == {"uidvalidity": 8,
+                                                                                       "uidnext": 2}
+
+
+def test_a_paused_account_is_pushed_once_and_again_after_renewal(config):
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6, error="auth")), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    assert [k for k, _ in notifier.sent] == ["mail"]
+    assert notifier.sent[0][1].startswith("Mail access expired") and OWNER in notifier.sent[0][1]
+    assert "pa_mail.json" in notifier.sent[0][1]
+    step(clock, p)
+    assert len(notifier.sent) == 1 and worker.calls.count("scan") == 1  # paused: no login, no second push
+    config.mail_config.write_text('{"renewed": 1}')  # the person renews the password
+    worker.answer = scan([], uidnext=6)
+    step(clock, p)
+    assert len(notifier.sent) == 1 and worker.calls.count("scan") == 2
+    assert json.loads((config.state_dir / POLL_STATE).read_text())["paused"] == {}
+    worker.answer = scan([], uidnext=6, error="auth")
+    step(clock, p)
+    assert len(notifier.sent) == 2  # a new pause pushes again
+
+
+def test_an_account_without_address_keeps_its_name_and_a_broken_state_starts_over(config):
+    (config.state_dir / POLL_STATE).write_text("{broken")
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6), address=None), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(6, "Rechnung 12")], uidnext=7)
+    step(clock, p)
+    assert "1 in work" in notifier.sent[0][1]
+
+
+def test_the_loop_survives_a_failed_check_and_stops():
+    stop, calls = threading.Event(), []
+
+    class Broken:
+        def tick(self):
+            calls.append(1)
+            if len(calls) == 2:
+                stop.set()
+            raise RuntimeError("boom")
+
+    _poll_loop(Broken(), stop, 0.01, first_delay_s=0)
+    assert len(calls) == 2

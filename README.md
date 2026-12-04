@@ -460,10 +460,11 @@ once (within an hour of its time), through the brief channels.
 
 ### Notifications
 
-All notices go through one notification layer. There are five kinds: `brief` (the morning brief),
+All notices go through one notification layer. There are six kinds: `brief` (the morning brief),
 `alert` (an escalation sent to `serve`, and whether it calls you), `approval` (the remote approval
-notice), `task_done` (background task counts) and `info` (fixed operational notices, e.g. "the morning
-brief gave up for today"). `PA_NOTIFY_<KIND>` picks the channels for a kind: a comma list of `telegram`,
+notice), `task_done` (background task counts), `info` (fixed operational notices, e.g. "the morning
+brief gave up for today") and `mail` (new important mail and paused mail accounts, see
+[Mail check in serve](#mail-check-in-serve)). `PA_NOTIFY_<KIND>` picks the channels for a kind: a comma list of `telegram`,
 `discord`, `ntfy` (never for approvals), or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
 silently falls back to another channel.
 
@@ -476,6 +477,7 @@ Without `PA_NOTIFY_<KIND>`, a kind goes to Telegram when a paired Telegram bot i
 | `task_done` | Discord only with `PA_TASK_DISCORD=counts` |
 | `alert` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere (opt-in on Discord with `PA_NOTIFY_ALERT=discord`) |
 | `info` | nowhere (opt-in, e.g. `PA_NOTIFY_INFO=ntfy` or `discord`) |
+| `mail` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere |
 
 So nothing changes for an existing Discord setup. Telegram is ready once a bot is [paired](#telegram);
 until then `telegram` routes are skipped with a log line. `personal-agent telegram status` prints the
@@ -488,13 +490,13 @@ characters), never results, errors, domains or paths. Info notices are fixed tex
 status files or events is made inert for the channel (no markup, no mentions, links shown as `https[:]//`).
 Each channel has its own size limit (Discord 1900 characters, Telegram 4000 UTF-16 units per message);
 longer notices are split at line boundaries into at most five messages and cut with a note. Alerts are
-limited to ten per ten minutes and the same event key to one per hour; info notices likewise. A notice
+limited to ten per ten minutes and the same event key to one per hour; info and mail notices likewise. A notice
 that reached no channel may try again after 10 minutes; once any channel took it, the key holds for the
 hour (a channel that failed then gets no second try).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (never `ntfy`) |
+| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO`, `PA_NOTIFY_MAIL` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (never `ntfy`) |
 | `PA_NOTIFY_TASK_DETAIL` | `counts` | `title` adds task id, status and cleaned title to task notices |
 | `PA_TELEGRAM_TOKEN` | – | Telegram bot token (a secret, never logged or shown); needed by any `telegram` route |
 
@@ -502,8 +504,8 @@ hour (a channel that failed then gets no second try).
 
 Set `PA_NTFY_URL` to the full topic URL of your own ntfy server (`https://host/topic`; plain `http` only
 on this machine) and, with access control, `PA_NTFY_TOKEN` (`tk_…`). Both are secrets and never logged.
-Alerts go to ntfy by default once `PA_NTFY_URL` is set (unless a paired Telegram bot is ready or
-`PA_NOTIFY_ALERT` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
+Alerts and mail notices go to ntfy by default once `PA_NTFY_URL` is set (unless a paired Telegram bot is
+ready or `PA_NOTIFY_ALERT`/`PA_NOTIFY_MAIL` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
 `PA_NOTIFY_TASK_DONE=ntfy` (or combined, e.g. `telegram,ntfy`). Approvals never go to ntfy: it has no
 approval buttons, use Telegram or the approval page. Messages are plain text (no markdown, links
 defanged), split at 3800 bytes, at most three per notice. The brief on ntfy follows `PA_BRIEF_TELEGRAM`.
@@ -742,6 +744,25 @@ so undo and your own changes are not reverted by the next run. `personal-agent m
 run back to INBOX and takes the flags off again; undo works while `PA_MAIL_SORT` is off but still needs `allow_sort`
 for the account and the same sort folder. At most 200 changes per account and run, of which at most 100 flags.
 Paused accounts are never logged in to, and a damaged undo log stops both sort and undo until it is checked by hand.
+
+### Mail check in serve
+
+With `PA_MAIL_POLL_MIN=5` (5 to 60; 0, the default, is off) `serve` checks the mail every five minutes, exactly
+like `mail refresh`: within the limit of worker starts per hour, never logging in to a paused account. The
+morning brief then reads a cache that is at most a few minutes old. After each check the `mail` notice kind
+(ntfy by default) tells you about:
+
+- **new important mail:** unread mail in INBOX that arrived since the last check and falls into call back,
+  deadline, payment, complaint, request or confidential. `PA_MAIL_PUSH=count` (default) says how many per
+  account and of which kind; `detail` adds sender and subject (one-time codes masked, at most five per
+  account); `off` sends nothing. The first check only notes where INBOX stands, so switching it on sends no
+  old mail. Everything else waits for the morning brief.
+- **a paused account:** once per pause, which account needs a renewed password in the mail config file.
+
+Accounts are named by their `address` from the mail config, else by their name. A push that reached no
+channel is tried again after the next check; what was pushed is kept in `mail-poll.json` (0600) in the
+state folder. Subjects are text from strangers: a subject that looks important (an invoice, a security
+code) can be phishing, so the push is a reason to look, never to act.
 
 ### Voice messages
 

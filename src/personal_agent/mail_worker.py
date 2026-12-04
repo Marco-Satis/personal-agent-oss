@@ -911,6 +911,7 @@ def _int_field(request: dict, key: str, low: int, high: int, default: int) -> in
 def _describe(config: ConnectorConfig) -> dict:
     return {
         "accounts": [{"name": a.name, "folders": list(a.folders), "has_address": a.address is not None,
+                      "address": a.address,  # the owner's own address, to name the account to the owner
                       "allow_draft_append": a.allow_draft_append, "drafts_folder": a.drafts_folder}
                      for a in config.accounts],
         "calendars": [{"name": c.name} for c in config.calendars],

@@ -662,6 +662,9 @@ def serve(config: Config) -> None:
     watcher.start()
     start_brief_thread(config, stop, notifier)
     start_rhythm_thread(config, stop, notifier)
+    from .mailpoll import start_mail_poll_thread
+
+    start_mail_poll_thread(config, stop, notifier)  # off unless PA_MAIL_POLL_MIN is set
     if telegram is not None:
         telegram.start(agent.approvals)
         log.info("telegram enabled: the assistant polls once the bot is paired (personal-agent telegram pair)")

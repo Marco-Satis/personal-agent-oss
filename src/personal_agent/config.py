@@ -206,7 +206,7 @@ def _parse_telegram_token(raw: str | None) -> str | None:
     return raw
 
 
-NOTIFY_KINDS = ("brief", "alert", "approval", "task_done", "info")
+NOTIFY_KINDS = ("brief", "alert", "approval", "task_done", "info", "mail")
 NOTIFY_TARGETS = ("telegram", "discord", "ntfy")
 
 
@@ -262,6 +262,7 @@ TASK_DISCORD_MODES = ("off", "counts")
 TASK_DETAIL_MODES = ("counts", "title")
 TELEGRAM_TASK_MODES = ("queue", "off")
 MAIL_TELEGRAM_MODES = ("off", "counts", "subjects", "full")
+MAIL_PUSH_MODES = ("off", "count", "detail")
 _KEEP_SENDER_RE = re.compile(r"(?:[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64})?@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _TRUE = ("1", "true", "yes", "on")
 _FALSE = ("0", "false", "no", "off")
@@ -398,6 +399,8 @@ class Config:
     mail_telegram: str = "counts"    # PA_MAIL_TELEGRAM: off | counts | subjects | full
     mail_keep_senders: tuple[str, ...] = ()  # PA_MAIL_KEEP_SENDERS: addresses or @domains never sorted away
     mail_sort: bool = False  # PA_MAIL_SORT: `mail sort` may change the mailbox (plus allow_sort per account)
+    mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
+    mail_push: str = "count"  # PA_MAIL_PUSH: off | count (number and account) | detail (plus sender, subject)
 
     def route(self, kind: str) -> tuple[str, ...] | None:
         """The explicit PA_NOTIFY_<KIND> channels, or None for the default rule (notify.resolve_route)."""
@@ -604,6 +607,12 @@ class Config:
             item.strip().lower() for item in (_env("PA_MAIL_KEEP_SENDERS", "") or "").split(",") if item.strip()))
         if len(mail_keep_senders) > 50 or not all(_KEEP_SENDER_RE.fullmatch(item) for item in mail_keep_senders):
             raise ConfigError("PA_MAIL_KEEP_SENDERS must be up to 50 comma-separated addresses or @domains")
+        mail_poll_min = _env_int("PA_MAIL_POLL_MIN", 0)
+        if mail_poll_min != 0 and not 5 <= mail_poll_min <= 60:
+            raise ConfigError("PA_MAIL_POLL_MIN must be 0 (off) or between 5 and 60 minutes")
+        mail_push = (_env("PA_MAIL_PUSH", "count") or "count").lower()
+        if mail_push not in MAIL_PUSH_MODES:
+            raise ConfigError("PA_MAIL_PUSH must be 'off', 'count' or 'detail'")
         web_port = _env_int("PA_WEB_PORT", 8788)
         if not 1 <= web_port <= 65535:
             raise ConfigError("PA_WEB_PORT must be between 1 and 65535")
@@ -693,6 +702,8 @@ class Config:
             mail_telegram=mail_telegram,
             mail_keep_senders=mail_keep_senders,
             mail_sort=_env_bool("PA_MAIL_SORT", False),
+            mail_poll_min=mail_poll_min,
+            mail_push=mail_push,
         )
 
     def validate_for_serve(self) -> None:

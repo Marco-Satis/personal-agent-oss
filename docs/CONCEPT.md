@@ -63,7 +63,7 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 | `vault.py` | The Markdown vault (the assistant's workspace): skeleton, note capture, relevant-note selection, safe fd-based file access |
 | `plugins.py` | Plugin checker (read-only, fd-based), enable/disable by checked copy plus digest registry, loading per chat start |
 | `brief.py` | Morning brief: deterministic content, rendering per channel (Discord markup-escaped, plain text), optional polish by the small model, once-per-day state per channel and scheduler |
-| `notify.py` | The notification layer: notice kinds (brief, alert, approval, task_done, info), `PA_NOTIFY_<KIND>` routes and defaults, channel limits and chunking, the only renderers notices may use (privacy by construction), async sender with per-kind limits |
+| `notify.py` | The notification layer: notice kinds (brief, alert, approval, task_done, info, mail), `PA_NOTIFY_<KIND>` routes and defaults, channel limits and chunking, the only renderers notices may use (privacy by construction), async sender with per-kind limits |
 | `statefiles.py` | Small private JSON files in the state directory: atomic 0600 writes, reads that refuse links, foreign owners, oversize files and other versions |
 | `tasks.py` | The task board (state_dir/tasks.json, atomic, flock, compare-and-set transitions), tier-1 task commands, helper prompt and result file rendering |
 | `coordinator.py` | Runs tasks in locked-down helper sessions (at most two), watchdog, cancel, quota and latch handling; the task facade for the router and delegation; task notices (counts, optionally id and title) through `notify.py` |
@@ -442,7 +442,7 @@ only **reads** about them:
 ### 3f. Notifications
 
 Every notice that leaves the machine goes through `notify.py`. Kinds: `brief`, `alert`, `approval`,
-`task_done`, `info`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (never for approvals), a comma list of
+`task_done`, `info`, `mail`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (never for approvals), a comma list of
 them, or `none`. Without a
 route a kind goes to a paired Telegram bot when one is ready, else to Discord exactly as before (brief with
 a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts
