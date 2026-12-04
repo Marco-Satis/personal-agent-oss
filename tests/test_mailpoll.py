@@ -260,3 +260,46 @@ def test_one_channel_down_does_not_repeat_the_push_on_the_other(config):
     for _ in range(3):
         step(clock, p)
     assert len(good.posts) == 1 and len(down.posts) == 1  # review N2: no push every 5 minutes
+
+
+def test_the_check_sorts_only_when_switched_on_and_logs_only_a_change(config, monkeypatch, caplog):
+    import logging
+
+    calls = []
+
+    def fake_sort(force=False, origin="console"):
+        calls.append((force, origin))
+        return answers.pop(0)
+
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    p.service.sort_apply = fake_sort
+    step(clock, p)
+    assert calls == []  # PA_MAIL_SORT off: the check never sorts
+
+    monkeypatch.setenv("PA_MAIL_SORT", "on")
+    p.config = Config.from_env()
+    answers = [("Sort run a1b2c3 (09:05 · INBOX only)\nNothing to sort in the checked window.", False),
+               ("Sort run d4e5f6 (09:10 · INBOX only)\nowner@example.net: flagged 1 · moved 2 to Später · "
+                "skipped 0\nUndo: personal-agent mail undo d4e5f6", False)]
+    with caplog.at_level(logging.INFO, logger="personal_agent.mailpoll"):
+        step(clock, p)
+        assert "mail sort" not in caplog.text  # a quiet run is not logged every 5 minutes
+        step(clock, p)
+    assert calls == [(False, "sort"), (False, "sort")]  # the fresh cache, the sort share
+    assert "mail undo d4e5f6" in caplog.text
+
+
+def test_a_failing_sort_does_not_stop_the_check(config, monkeypatch, caplog):
+    monkeypatch.setenv("PA_MAIL_SORT", "on")
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
+    p = poller(Config.from_env(), worker, notifier, clock)
+
+    def broken(force=False, origin="console"):
+        raise OSError("disk")
+
+    p.service.sort_apply = broken
+    step(clock, p)
+    worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Rechnung Oktober")], uidnext=7)
+    step(clock, p)
+    assert len(notifier.sent) == 1 and "sorting failed: OSError" in caplog.text

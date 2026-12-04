@@ -133,6 +133,20 @@ class MailPoller:
         changed = self._push_paused(stamp, state) or changed
         if changed:
             self._save(state)
+        if self.config.mail_sort:
+            self._sort()
+
+    def _sort(self) -> None:
+        """Sort after the check (PA_MAIL_SORT=on): only accounts with allow_sort, from the fresh
+        cache; a quiet run is not logged."""
+        try:
+            text, failed = self.service.sort_apply(False, "sort")
+        except Exception as exc:  # noqa: BLE001 - the next check must still run
+            log.warning("mail poll: sorting failed: %s", type(exc).__name__)
+            return
+        if failed or not text.rstrip().endswith("Nothing to sort in the checked window."):
+            for line in text.splitlines()[:20]:
+                (log.warning if failed else log.info)("mail sort: %s", clean_line(line, 300))
 
     def _push_new(self, view: CacheView, state: dict) -> bool:
         """Push new important INBOX mail per account; advance the mark only once the push went out."""

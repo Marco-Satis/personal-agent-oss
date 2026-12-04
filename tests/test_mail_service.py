@@ -1,12 +1,13 @@
 """M1: MailService with a stub worker: overview, categories, health, show, payment check, draft, trust."""
 
+import json
 import os
 import time
 from pathlib import Path
 
 import pytest
 
-from personal_agent.config import Config
+from personal_agent.config import Config, ConfigError
 from personal_agent.mail import MailCache, MailService, WorkerError, parse_mail_command
 from personal_agent.mailtriage import (PayeeStore, category_counts, classify, find_ibans, health_notes, mask_iban,
                                        payee_lines)
@@ -507,7 +508,7 @@ def test_sort_preview_counts_names_senders_and_changes_nothing(config, monkeypat
     assert "webde2: flag 0 · later 0 · keep 1" in text
     assert "    2  news@shop.example" in text  # sender totals point at a wrong rule
     assert "me@own.example" not in text and "spam@x.example" not in text  # kept sender, Spam folder left alone
-    flagged = text.split("Would be flagged as important:")[1]
+    flagged = text.split("Would be flagged to look at (a flag is no sign of trust):")[1]
     assert "Shop Billing" in flagged and "Bob" not in flagged
     assert [command for command, _ in worker.calls if command != "describe"] == ["scan"]  # read only, no login
 
@@ -549,12 +550,16 @@ def test_cli_mail_sort_is_off_until_switched_on(config, capsys):
 class SortWorker(StubWorker):
     """Answers scan from sort_scan() and sort/unsort from scripted answers (default: all done)."""
 
-    def __init__(self, sort_answers=None, unsort_answers=None):
+    def __init__(self, sort_answers=None, unsort_answers=None, sortable=("webde1", "webde2")):
         super().__init__(scan=sort_scan())
         self.sort_answers = list(sort_answers or [])
         self.unsort_answers = list(unsort_answers or [])
+        self.sortable = sortable
 
     def call(self, command, payload, timeout_s=None):
+        if command == "describe":
+            self.calls.append((command, payload))
+            return {"accounts": [{"name": n, "allow_sort": n in self.sortable} for n in ("webde1", "webde2")]}
         if command == "sort":
             self.calls.append((command, payload))
             if self.sort_answers:
@@ -769,3 +774,48 @@ def test_unknown_origins_in_the_cache_still_count():
 
     data = validate_cache({"version": 1, "limits": {"spawns": [[NOW, "future"], [NOW, "mcp"], [NOW, 5]]}})
     assert data["limits"]["spawns"] == [[NOW, "console"], [NOW, "mcp"]]  # review M1: never dropped
+
+
+# --- MB474 (04.12.): only accounts with allow_sort, only the last PA_MAIL_SORT_DAYS days, own share ---------
+
+
+def test_sort_never_logs_in_to_an_account_without_allow_sort(config, monkeypatch):
+    worker = SortWorker(sortable=("webde2",))
+    svc = sort_service(config, monkeypatch, worker)
+    text, error = svc.sort_apply(force=True, origin="sort")
+    assert not error and "Nothing to sort" in text
+    assert not any(command == "sort" for command, _ in worker.calls)
+    spawns = json.loads((config.state_dir / "mail-cache.json").read_text())["limits"]["spawns"]
+    assert [origin for _, origin in spawns] == ["sort"]  # the refresh counted in the sort share
+
+
+def test_sort_without_account_settings_changes_nothing(config, monkeypatch):
+    class NoDescribe(SortWorker):
+        def call(self, command, payload, timeout_s=None):
+            if command == "describe":
+                raise WorkerError("timeout")
+            return super().call(command, payload, timeout_s)
+
+    worker = NoDescribe()
+    text, error = sort_service(config, monkeypatch, worker).sort_apply(force=True)
+    assert error and "account settings could not be read" in text
+    assert not any(command == "sort" for command, _ in worker.calls)
+
+
+def test_sort_leaves_older_mail_and_mail_without_date_alone(config, monkeypatch):
+    worker = SortWorker()
+    worker.scan = multi_scan({"webde1": [
+        record(1, "Newsletter alt", sender="news@shop.example", lst=True, date=NOW - 8 * 86400),
+        record(2, "Mahnung ohne Datum", sender="bill@shop.example", date=None),
+        record(3, "Newsletter neu", sender="news@shop.example", lst=True, date=NOW - 6 * 86400)]})
+    svc = sort_service(config, monkeypatch, worker)
+    assert "last 7 days" in svc.sort_preview(force=True).splitlines()[0]
+    svc.sort_apply(force=True)
+    sent = [payload for command, payload in worker.calls if command == "sort"]
+    assert len(sent) == 1 and sent[0]["later"] == [3] and sent[0]["flag"] == []
+    for bad in ("0", "61", "x"):
+        monkeypatch.setenv("PA_MAIL_SORT_DAYS", bad)
+        with pytest.raises(ConfigError):
+            Config.from_env()
+    monkeypatch.setenv("PA_MAIL_SORT_DAYS", "30")
+    assert Config.from_env().mail_sort_days == 30

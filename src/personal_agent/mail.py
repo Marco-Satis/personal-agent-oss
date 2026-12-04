@@ -81,8 +81,10 @@ SPAWNS_PER_HOUR = 30
 TELEGRAM_SPAWNS_PER_HOUR = 10
 MCP_SPAWNS_PER_HOUR = 10   # a Claude session through the pa-mail MCP: its own share, never all of them
 POLL_SPAWNS_PER_HOUR = 12  # the mail check in serve (at most every 5 minutes)
-ORIGINS = ("console", "telegram", "mcp", "poll")
-SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR, "poll": POLL_SPAWNS_PER_HOUR}
+SORT_SPAWNS_PER_HOUR = 12  # sorting after each check in serve (only when new mail waits)
+ORIGINS = ("console", "telegram", "mcp", "poll", "sort")
+SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR, "poll": POLL_SPAWNS_PER_HOUR,
+              "sort": SORT_SPAWNS_PER_HOUR}
 DESCRIBE_RETRY_S = 600.0   # a failed describe is asked again after 10 minutes, a good one when the config changes
 
 SHOW_CHARS_CONSOLE = 4000
@@ -817,6 +819,7 @@ class MailService:
         self.clock = clock
         self._since = since
         self._described: list[tuple[str, str | None]] | None = None
+        self._sortable: set[str] | None = None
         self._described_stamp: str | None = None
         self._described_at = 0.0
 
@@ -845,13 +848,14 @@ class MailService:
             return None if self._described is None else list(self._described)
         if self.worker is None or self.problem:
             return None
-        self._described_stamp, self._described_at, self._described = stamp, now, None
+        self._described_stamp, self._described_at, self._described, self._sortable = stamp, now, None, None
         try:
             answer = self.worker.call("describe", {})
         except WorkerError as exc:
             log.warning("mail: account names unavailable (%s)", exc.code)
             return None
         accounts: list[tuple[str, str | None]] = []
+        sortable: set[str] = set()
         for item in (answer.get("accounts") or [])[:MAX_ACCOUNTS]:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) \
                     or not NAME_RE.fullmatch(item["name"]):
@@ -859,8 +863,15 @@ class MailService:
             address = item.get("address")
             ok = isinstance(address, str) and len(address) <= 254 and ADDRESS_RE.fullmatch(address)
             accounts.append((item["name"], address if ok else None))
-        self._described = accounts
+            if item.get("allow_sort") is True:
+                sortable.add(item["name"])
+        self._described, self._sortable = accounts, sortable
         return list(accounts)
+
+    def sortable_accounts(self) -> set[str] | None:
+        """The accounts with allow_sort in the mail config (from describe), or None when unknown."""
+        self.described()
+        return None if self._sortable is None else set(self._sortable)
 
     def account_addresses(self) -> dict[str, str]:
         """{name: the account's own address}. Accounts are named to the owner by address (bb64)."""
@@ -1137,10 +1148,12 @@ class MailService:
         return "\n".join(lines), False
 
     def sort_plan(self, view: CacheView) -> list[tuple[MessageMeta, str]]:
-        """(mail, action) for every cached INBOX mail: what sorting would do. Nothing is changed."""
+        """(mail, action) for every cached INBOX mail of the last PA_MAIL_SORT_DAYS days: what
+        sorting would do. A mail without a date is left alone. Nothing is changed."""
         keep = self.config.mail_keep_senders
+        since = self.clock() - self.config.mail_sort_days * 86400
         return [(m, sort_action(classify(m.subject, is_list=m.is_list, is_auto=m.is_auto), m.from_addr, keep))
-                for m in view.messages() if m.folder.upper() == "INBOX"]
+                for m in view.messages() if m.folder.upper() == "INBOX" and m.date is not None and m.date >= since]
 
     def sort_preview(self, force: bool = False) -> str:
         """The dry run for the owner: counts per account, the senders that would go to the later
@@ -1149,7 +1162,8 @@ class MailService:
         state = self._load_sort_state()
         handled = state[1] if state else {}
         plan = [(m, action) for m, action in self.sort_plan(view) if not self._is_handled(handled, m)]
-        lines = [f"Sort dry run (as of {_hhmm(view.checked_at)} · last {self.config.mail_days} days · INBOX only; "
+        days = min(self.config.mail_days, self.config.mail_sort_days)
+        lines = [f"Sort dry run (as of {_hhmm(view.checked_at)} · last {days} days · INBOX only; "
                  f"nothing was changed){(' ' + note) if note else ''}"]
         if state is None:
             lines.append(self._damaged_log())
@@ -1165,7 +1179,7 @@ class MailService:
                 lines.append(f"  … {len(later) - 40} more senders")
         flagged = [m for m, action in plan if action == "flag"]
         if flagged:
-            lines.append("Would be flagged as important:")
+            lines.append("Would be flagged to look at (a flag is no sign of trust):")
             names = self._sender_names([m for m, _ in plan])
             now = self.clock()
             listed = sorted(flagged, key=lambda m: -(m.date or 0.0))[:SEARCH_HITS]
@@ -1202,10 +1216,10 @@ class MailService:
         return (f"the sort undo log {self.config.state_dir / SORT_LOG} cannot be read; nothing was changed. "
                 "Move it away (it holds the undo of earlier runs) and run the command again")
 
-    def _reserve_start(self) -> str | None:
+    def _reserve_start(self, origin: str = "console") -> str | None:
         """None when a worker start is allowed, else why not."""
         try:
-            allowed, _ = self.cache.reserve("console")
+            allowed, _ = self.cache.reserve(origin)
         except (OSError, TimeoutError) as exc:
             return f"cache {type(exc).__name__}"
         return None if allowed else "worker limit reached, try again in a while"
@@ -1238,7 +1252,7 @@ class MailService:
         known = set(item["uids"])
         item["uids"] = (item["uids"] + [u for u in uids if u not in known])[-HANDLED_MAX:]
 
-    def sort_apply(self, force: bool = False) -> tuple[str, bool]:
+    def sort_apply(self, force: bool = False, origin: str = "console") -> tuple[str, bool]:
         """Sort the cached INBOX mails for real: flag the important ones, move automated mail to the
         account's sort folder. Before each account a pending entry goes into the undo log, right
         after the answer the changes; a mail decided once is never decided again (an undo or the
@@ -1248,7 +1262,10 @@ class MailService:
                     "mail sort --dry-run shows what it would do"), True
         if self.problem or self.worker is None:
             return f"not sorted: {self.problem or 'mail worker unavailable'}", True
-        view, note = self.refresh(force, "console")
+        view, note = self.refresh(force, origin)
+        sortable = self.sortable_accounts()
+        if sortable is None:
+            return "not sorted: the account settings could not be read (describe)", True
         lines: list[str] = []
         failed = False
         with self._sort_lock():
@@ -1267,7 +1284,9 @@ class MailService:
             lines += [f"{self._label(name)}: paused (login refused), not sorted" for name in sorted(paused)]
             jobs: dict[str, dict] = {}
             for meta, action in self.sort_plan(view):
-                if action == "keep" or meta.account in paused or self._is_handled(handled, meta):
+                # an account without allow_sort is never logged in to for sorting
+                if action == "keep" or meta.account in paused or meta.account not in sortable \
+                        or self._is_handled(handled, meta):
                     continue
                 job = jobs.setdefault(meta.account, {"uidvalidity": meta.uidvalidity, "flag": [], "later": []})
                 if meta.uidvalidity == job["uidvalidity"]:
@@ -1277,7 +1296,7 @@ class MailService:
                 return "\n".join(lines), False
             try:
                 for account, job in sorted(jobs.items()):
-                    text, problem = self._sort_one(run, account, job, entries, handled)
+                    text, problem = self._sort_one(run, account, job, entries, handled, origin)
                     lines.append(text)
                     failed = failed or problem
             finally:
@@ -1288,12 +1307,12 @@ class MailService:
         return "\n".join(lines), failed or not saved
 
     def _sort_one(self, run: str, account: str, job: dict, entries: list[dict],
-                  handled: dict[str, dict]) -> tuple[str, bool]:
+                  handled: dict[str, dict], origin: str = "console") -> tuple[str, bool]:
         flag = sorted(job["flag"])[:SORT_FLAG_MAX]
         later = sorted(job["later"])[:SORT_MAX - len(flag)]
         waiting = len(job["flag"]) + len(job["later"]) - len(flag) - len(later)
         shown = self._label(account)
-        why = self._reserve_start()
+        why = self._reserve_start(origin)
         if why:
             return f"{shown}: not sorted ({why})", True
         entry = {"id": run, "at": self.clock(), "account": account, "folder": "", "uidvalidity": job["uidvalidity"],

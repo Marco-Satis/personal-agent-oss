@@ -299,12 +299,17 @@ def test_describe_check_and_bad_requests(server, certs):
     cfg = config_for(account(port=srv.port, ca_file=certs.ca, folders=("INBOX", "Gone")))
     described = handle({"protocol": 1, "command": "describe"}, cfg, time.monotonic())
     assert described["accounts"] == [{"name": "work", "folders": ["INBOX", "Gone"], "has_address": False,
-                                      "address": None, "allow_draft_append": False, "drafts_folder": None}]
+                                      "address": None, "allow_draft_append": False, "drafts_folder": None,
+                                      "allow_sort": False}]
     assert PASSWORD not in json.dumps(described) and "me@example.org" not in json.dumps(described)
     # the owner's own address names the account to the owner (wz bb64); the login and password never leave
     named = handle({"protocol": 1, "command": "describe"},
                    config_for(account(port=srv.port, ca_file=certs.ca, address="owner@example.net")), time.monotonic())
     assert named["accounts"][0]["address"] == "owner@example.net"
+    sorting = handle({"protocol": 1, "command": "describe"},  # MB474: the service sorts only these accounts
+                     config_for(account(port=srv.port, ca_file=certs.ca, sort_folder="Später", allow_sort=True)),
+                     time.monotonic())
+    assert sorting["accounts"][0]["allow_sort"] is True
     assert PASSWORD not in json.dumps(named) and "me@example.org" not in json.dumps(named)
     offline = handle({"protocol": 1, "command": "check"}, cfg, time.monotonic())
     assert offline["accounts"] == [{"account": "work", "code": "ok"}] and srv.commands == []
