@@ -820,3 +820,71 @@ def test_backlog_end_to_end_works_off_old_mail_in_batches_and_undo_brings_it_bac
     assert all(m.flags == set() for m in srv.folders["INBOX"].messages)  # nothing read, the flag gone
     assert srv.violations == []
     assert not any(c.split()[0] in ("EXPUNGE", "COPY", "DELETE", "APPEND") for c in srv.commands)
+
+
+# --- what lies in the sort folder (mail sort --review, 08.12.) ----------------------------------------------
+
+
+def test_review_reads_recent_mail_of_the_sort_folder_only_and_changes_nothing(server, certs):
+    old, recent = _days_ago(30), _days_ago(1)
+    srv = server(folders={"INBOX": inbox(Msg(1, plain(subject="Inbox"), internaldate=recent)),
+                          LATER_WIRE: inbox(Msg(1, plain(subject="Alt"), internaldate=old),
+                                            *(Msg(u, plain(subject=f"Neu {u}"), internaldate=recent)
+                                              for u in (2, 3, 4)), wire=LATER_WIRE, uidvalidity=1700000100)})
+    cfg = sort_cfg(srv, certs)
+
+    def ask(**extra):
+        return handle({"protocol": 1, "command": "review", "account": "work", "days": 7, **extra},
+                      cfg, time.monotonic())
+
+    answer = ask(limit=2)
+    assert answer["ok"] and answer["uidvalidity"] == 1700000100 and answer["found"] == 3
+    assert [r["uid"] for r in answer["records"]] == [3, 4]  # the newest, the old one never
+    assert all(not m.flags for f in srv.folders.values() for m in f.messages)  # nothing marked as read
+    assert srv.violations == [] and srv.writes == []
+    assert not any(c.split()[0] in ("SELECT", "STORE", "MOVE", "COPY", "EXPUNGE", "APPEND", "CREATE")
+                   or c.startswith(("UID STORE", "UID MOVE")) for c in srv.commands)
+    for extra in ({"limit": 101}, {"limit": 0}, {"days": 0}, {"days": 61}, {"account": "other"}):
+        assert ask(**extra)["errors"] == [{"code": "bad_request"}], extra
+    plain_cfg = config_for(account(port=srv.port, ca_file=certs.ca))
+    refused = handle({"protocol": 1, "command": "review", "account": "work"}, plain_cfg, time.monotonic())
+    assert refused["errors"] == [{"code": "sort_disabled"}]
+
+
+def test_review_end_to_end_names_the_run_that_moved_a_mail(server, certs, tmp_path, monkeypatch):
+    from personal_agent.config import Config
+    from personal_agent.mail import MailCache, MailService
+
+    news = plain(subject="Neue Angebote", sender="Shop <news@shop.example>", List_Id="<news.shop.example>")
+    srv = server(folders={"INBOX": inbox(Msg(1, plain(subject="Hallo"), internaldate=_days_ago(0)),
+                                         Msg(2, news, internaldate=_days_ago(0)))},
+                 modes={"sort"})
+    path = write_config(tmp_path / "mail.json", [account(port=srv.port, ca_file=certs.ca, sort_folder="Später",
+                                                         allow_sort=True)])
+    for name, value in (("HOME", str(tmp_path)), ("PA_STATE_DIR", str(tmp_path / "state")),
+                        ("PA_VAULT_DIR", str(tmp_path / "vault")), ("PA_MAIL_CONFIG", str(path))):
+        monkeypatch.setenv(name, value)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "vault").mkdir()
+
+    def service():
+        config = Config.from_env()
+        return MailService(config, WorkerClient(path, 20, run_dir=tmp_path / "state" / "run"),
+                           MailCache(config.state_dir))
+
+    text, error = service().sort_review()
+    assert not error and "the sort folder does not exist yet" in text, text
+    monkeypatch.setenv("PA_MAIL_SORT", "on")
+    text, error = service().sort_apply()
+    assert not error and "moved 1" in text, text
+    run = text.splitlines()[0].split()[2]
+    later = srv.folders[LATER_WIRE]
+    later.messages.append(Msg(later.uidnext, plain(subject="Selbst verschoben"), internaldate=_days_ago(0)))
+
+    text, error = service().sort_review()
+    assert not error, text
+    lines = text.splitlines()
+    assert "work: 2 mails in the sort folder from the last 7 days" in text
+    assert any("news@shop.example" in line and "Neue Angebote" in line and f"(run {run})" in line for line in lines)
+    assert any("Selbst verschoben" in line and "(not by a logged run)" in line for line in lines)
+    assert srv.violations == []

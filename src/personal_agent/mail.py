@@ -107,6 +107,7 @@ HANDLED_MAX = 5000                # INBOX UIDs per account the sorter has decide
 BACKLOG_BATCH = SORT_FLAG_MAX     # old mails per account and backlog run: every planned change fits one run
 BACKLOG_PREVIEW = 500             # old mails one backlog dry run looks at per account (the worker's cap)
 BACKLOG_STATE = "mail-backlog.json"  # where the backlog stands per account (its own file: sorting never resets it)
+REVIEW_LIMIT = 50                 # mails of the sort folder one review shows per account (the worker allows 100)
 BACKLOG_STATE_CAP = 64 * 1024
 if BACKLOG_BATCH > SORT_FLAG_MAX:  # a batch must fit one sort run, else waiting changes would be passed over
     raise RuntimeError("BACKLOG_BATCH must not exceed SORT_FLAG_MAX")
@@ -1416,6 +1417,73 @@ class MailService:
     def _damaged_backlog(self) -> str:
         return (f"the backlog mark {self.config.state_dir / BACKLOG_STATE} cannot be read; nothing was changed. "
                 "mail sort --backlog --restart starts over (mails decided before may be decided again)")
+
+    def sort_review(self) -> tuple[str, bool]:
+        """What lies in the sort folder of each account with allow_sort: the mail that arrived in the
+        last PA_MAIL_SORT_DAYS days, newest first, each moved by a logged sort run marked with its run
+        id. Read only (never marked as read); works with sorting switched off as well."""
+        if self.problem or self.worker is None:
+            return f"not looked at: {self.problem or 'mail worker unavailable'}", True
+        sortable = self.sortable_accounts()
+        if sortable is None:
+            return "not looked at: the account settings could not be read (describe)", True
+        days = self.config.mail_sort_days
+        lines = [f"Sort folder review (mail that arrived in the last {days} days; read only)"]
+        if not sortable:
+            lines.append("No account has allow_sort: nothing to look at.")
+            return "\n".join(lines), False
+        state = self._load_sort_state()
+        if state is None:
+            return self._damaged_log(), True
+        paused = self._paused_now()
+        if paused is None:
+            return "not looked at: the mail cache cannot be read", True
+        failed = False
+        for account in sorted(sortable):
+            text, problem = self._review_one(account, state[0], paused)
+            lines.extend(text)
+            failed = failed or problem
+        return "\n".join(lines), failed
+
+    def _review_one(self, account: str, entries: list[dict], paused: set[str]) -> tuple[list[str], bool]:
+        shown = self._label(account)
+        if account in paused:
+            return [f"{shown}: paused (login refused), not looked at"], False
+        why = self._reserve_start("console")
+        if why:
+            return [f"{shown}: not looked at ({why})"], True
+        try:
+            answer = self.worker.call("review", {"account": account, "days": self.config.mail_sort_days,
+                                                 "limit": REVIEW_LIMIT, "forbidden_roots": self.forbidden_roots()})
+        except WorkerError as exc:
+            return [f"{shown}: not looked at ({exc.code})"], True
+        errors = answer.get("errors") or []
+        code = next((_code(e.get("code")) for e in errors if isinstance(e, dict)), None) if errors else None
+        self._note_login(account, code)
+        if code == "folder_missing":
+            return [f"{shown}: the sort folder does not exist yet (nothing was moved)"], False
+        if code:
+            return [f"{shown}: not looked at: {PAUSED_TEXT if code in PAUSE_CODES else SORT_HINTS.get(code, code)}"], True
+        validity = _uid_value(answer.get("uidvalidity"))
+        found = _count(answer.get("found"), 2 ** 32) or 0
+        raw = answer.get("records")
+        records = [r for r in (clean_record(x) for x in (raw[:REVIEW_LIMIT] if isinstance(raw, list) else ())) if r]
+        # which run moved a mail: the run's new UIDs in the sort folder, while that folder kept its id
+        by_run = {new: e["id"] for e in entries if e["account"] == account and not e["undone"]
+                  and validity is not None and e["later_uidvalidity"] == validity
+                  for _, new in e["moved"] if new is not None}
+        lines = [f"{shown}: {found} mails in the sort folder from the last {self.config.mail_sort_days} days"
+                 + (f", the newest {len(records)} shown" if found > len(records) else "")]
+        for r in sorted(records, key=lambda r: -(r["date"] or 0.0)):
+            when = datetime.fromtimestamp(r["date"]).strftime("%m-%d %H:%M") if r["date"] is not None else "?"
+            sender = clean_line(r["from_addr"] or r["from_name"] or "?", 40)
+            run = by_run.get(r["uid"])
+            lines.append(f"  {when}  {sender}  · {clean_line(r['subject'], 60)}"
+                         + (f"  (run {run})" if run else "  (not by a logged run)"))
+        skipped = _count(answer.get("skipped"), 10_000) or 0
+        if skipped:
+            lines.append(f"  {skipped} could not be read")
+        return lines, False
 
     def _backlog_one(self, account: str, run: str, dry_run: bool, entries: list[dict],
                      handled: dict[str, dict], marks: dict[str, dict], paused: set[str]) -> tuple[list[str], bool]:

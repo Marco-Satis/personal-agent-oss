@@ -101,6 +101,7 @@ MAX_BODY_CHARS = 20_000
 MAX_PER_FOLDER = 100
 MAX_DAYS = 60
 MAX_BACKLOG = 500  # records one backlog request returns (old INBOX mail, read only)
+MAX_REVIEW = 100  # records one review request returns (recent mail in the sort folder, read only)
 BODY_PEEK_BYTES = 262_144
 MAX_PAREN_DEPTH = 16
 
@@ -128,7 +129,7 @@ ERROR_CODES = frozenset((
     "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing", "sort_folder_special",
     "sort_folder_changed",
 ))
-COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog")
+COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
 FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
@@ -1411,6 +1412,37 @@ def _backlog(request: dict, config: ConnectorConfig, deadline: Deadline, today: 
     return {"ok": not errors, "errors": errors, **result}
 
 
+def _review(request: dict, config: ConnectorConfig, deadline: Deadline, today: date) -> dict:
+    """The mail in the sort folder of one sort account that arrived in the last `days` days, read only
+    (EXAMINE, UID SEARCH SINCE, FETCH with PEEK), newest `limit` of them: to check what sorting moved
+    there. A sort folder that does not exist yet answers folder_missing."""
+    roots = _forbidden_roots(request)
+    account = _sort_account(request, config)
+    days = _int_field(request, "days", 1, MAX_DAYS, 7)
+    limit = _int_field(request, "limit", 1, MAX_REVIEW, 50)
+    result: dict = {"account": account.name, "code": "ok", "uidvalidity": None, "found": 0,
+                    "records": [], "skipped": 0}
+    imap = None
+    try:
+        context = tls_context(read_ca_file(account.ca_file, roots))
+        imap = connect(account, context, deadline)
+        result["uidvalidity"] = _examine(imap, account.sort_folder, deadline)
+        imap.set_timeout(deadline.op_timeout())
+        typ, data = imap.uid("SEARCH", "SINCE", imap_date(today - timedelta(days=days)))
+        if typ != "OK":
+            raise WorkerFailure("protocol")
+        uids = parse_search(data)
+        result["found"] = len(uids)
+        result["records"], result["skipped"] = fetch_records(imap, uids[-limit:], deadline)
+    except Exception as exc:  # noqa: BLE001 - the code only, never the text
+        result["code"] = error_code(exc)
+        result["records"] = []
+    finally:
+        close_quietly(imap)
+    errors = [] if result["code"] == "ok" else [{"account": account.name, "code": result["code"]}]
+    return {"ok": not errors, "errors": errors, **result}
+
+
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
            clock=time.monotonic) -> dict:
     """One request -> one response dict (protocol, ok, errors, ...)."""
@@ -1438,6 +1470,8 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
             body = _unsort(request, config, deadline)
         elif command == "backlog":
             body = _backlog(request, config, deadline, today or date.today())
+        elif command == "review":
+            body = _review(request, config, deadline, today or date.today())
         else:
             body = _bodies(request, config, deadline)
     except WorkerFailure as exc:

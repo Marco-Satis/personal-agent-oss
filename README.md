@@ -751,6 +751,10 @@ so undo and your own changes are not reverted by the next run. `personal-agent m
 run back to INBOX and takes the flags off again; undo works while `PA_MAIL_SORT` is off but still needs `allow_sort`
 for the account and the same sort folder. At most 200 changes per account and run, of which at most 100 flags.
 Paused accounts are never logged in to, and a damaged undo log stops both sort and undo until it is checked by hand.
+`personal-agent mail sort --review` lists what lies in the sort folder of each account with `allow_sort`: the mail
+that arrived in the last `PA_MAIL_SORT_DAYS` days, newest first (at most 50), each with the sort run that moved it or
+"not by a logged run". It only reads (EXAMINE, headers with PEEK) and works while `PA_MAIL_SORT` is off, so a wrong
+rule shows up before older mail is sorted.
 
 Older mail sits outside that window. `personal-agent mail sort --backlog --dry-run` counts it per account with
 `allow_sort` (INBOX mail that arrived before the last `PA_MAIL_SORT_DAYS` days) and shows what the next batches
