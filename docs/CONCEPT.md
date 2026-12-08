@@ -63,7 +63,7 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 | `vault.py` | The Markdown vault (the assistant's workspace): skeleton, note capture, relevant-note selection, safe fd-based file access |
 | `plugins.py` | Plugin checker (read-only, fd-based), enable/disable by checked copy plus digest registry, loading per chat start |
 | `brief.py` | Morning brief: deterministic content, rendering per channel (Discord markup-escaped, plain text), optional polish by the small model, once-per-day state per channel and scheduler |
-| `notify.py` | The notification layer: notice kinds (brief, alert, approval, task_done, info, mail), `PA_NOTIFY_<KIND>` routes and defaults, channel limits and chunking, the only renderers notices may use (privacy by construction), async sender with per-kind limits |
+| `notify.py` | The notification layer: notice kinds (brief, alert, approval, task_done, info, mail, security), `PA_NOTIFY_<KIND>` routes and defaults, channel limits and chunking, the only renderers notices may use (privacy by construction), async sender with per-kind limits |
 | `statefiles.py` | Small private JSON files in the state directory: atomic 0600 writes, reads that refuse links, foreign owners, oversize files and other versions |
 | `tasks.py` | The task board (state_dir/tasks.json, atomic, flock, compare-and-set transitions), tier-1 task commands, helper prompt and result file rendering |
 | `coordinator.py` | Runs tasks in locked-down helper sessions (at most two), watchdog, cancel, quota and latch handling; the task facade for the router and delegation; task notices (counts, optionally id and title) through `notify.py` |
@@ -454,12 +454,13 @@ only **reads** about them:
 ### 3f. Notifications
 
 Every notice that leaves the machine goes through `notify.py`. Kinds: `brief`, `alert`, `approval`,
-`task_done`, `info`, `mail`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (never for approvals), a comma list of
+`task_done`, `info`, `mail`, `security`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (never for approvals), a comma list of
 them, or `none`. Without a
 route a kind goes to a paired Telegram bot when one is ready, else to Discord exactly as before (brief with
-a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts
-go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like info
-notices, so an existing Discord setup gets no new posts. An explicit
+a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts,
+mail notices and the web app's security notices (sign-in, passkeys, sign out everywhere, sensitive
+settings) go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like
+info notices, so an existing Discord setup gets no new posts. An explicit
 channel that is not ready is skipped and logged, never replaced by another one.
 
 - **Privacy by construction.** Callers cannot hand a channel free text: they pass a renderer from
@@ -471,7 +472,7 @@ channel that is not ready is skipped and logged, never replaced by another one.
   URLs are always defanged.
 - **Limits.** Each channel declares its message limit (Discord 1900 characters, Telegram 4000 UTF-16
   units) and at most five messages per notice; longer text is split at line boundaries, never inside a
-  character, and cut with a note. Alerts and info notices: at most ten per ten minutes and one per key
+  character, and cut with a note. Alert, info, mail and security notices: at most ten per ten minutes and one per key
   per hour (the session watch escalates the same key every minute). A notice that reached no channel
   blocks its key for 10 minutes only, so that watch retries at most every 10 minutes; once any channel
   took it, the key holds for the hour. Alert, info and task notices are

@@ -72,10 +72,14 @@ def test_ntfy_is_the_default_alert_channel_and_opt_in_for_everything_else(env, t
     config = Config.from_env()
     for kind in notify.KINDS:
         assert "ntfy" not in resolve_route(config, kind, telegram_ready=True)  # a paired bot still wins
-        if kind not in ("alert", "mail"):
+        if kind not in ("alert", "mail", "security"):
             assert "ntfy" not in resolve_route(config, kind, telegram_ready=False)
     assert resolve_route(config, "alert", telegram_ready=False) == ("ntfy",)
     assert resolve_route(config, "mail", telegram_ready=False) == ("ntfy",)  # the mail push (Mail-Hub stage 3)
+    assert resolve_route(config, "security", telegram_ready=False) == ("ntfy",)  # web security notices (MB412)
+    env.setenv("PA_NOTIFY_SECURITY", "none")
+    assert resolve_route(Config.from_env(), "security", telegram_ready=False) == ()
+    env.delenv("PA_NOTIFY_SECURITY")
     env.setenv("PA_NOTIFY_ALERT", "none")  # an explicit route always wins
     assert resolve_route(Config.from_env(), "alert", telegram_ready=False) == ()
     env.delenv("PA_NOTIFY_ALERT")

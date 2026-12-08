@@ -463,8 +463,9 @@ once (within an hour of its time), through the brief channels.
 All notices go through one notification layer. There are six kinds: `brief` (the morning brief),
 `alert` (an escalation sent to `serve`, and whether it calls you), `approval` (the remote approval
 notice), `task_done` (background task counts), `info` (fixed operational notices, e.g. "the morning
-brief gave up for today") and `mail` (new important mail and paused mail accounts, see
-[Mail check in serve](#mail-check-in-serve)). `PA_NOTIFY_<KIND>` picks the channels for a kind: a comma list of `telegram`,
+brief gave up for today"), `mail` (new important mail and paused mail accounts, see
+[Mail check in serve](#mail-check-in-serve)) and `security` (web app sign-ins, passkeys added or removed,
+"sign out everywhere", recovery codes used, sensitive settings changed). `PA_NOTIFY_<KIND>` picks the channels for a kind: a comma list of `telegram`,
 `discord`, `ntfy` (never for approvals), or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
 silently falls back to another channel.
 
@@ -478,6 +479,7 @@ Without `PA_NOTIFY_<KIND>`, a kind goes to Telegram when a paired Telegram bot i
 | `alert` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere (opt-in on Discord with `PA_NOTIFY_ALERT=discord`) |
 | `info` | nowhere (opt-in, e.g. `PA_NOTIFY_INFO=ntfy` or `discord`) |
 | `mail` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere |
+| `security` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere (opt-in on Discord with `PA_NOTIFY_SECURITY=discord`) |
 
 So nothing changes for an existing Discord setup. Telegram is ready once a bot is [paired](#telegram);
 until then `telegram` routes are skipped with a log line. `personal-agent telegram status` prints the
@@ -490,13 +492,13 @@ characters), never results, errors, domains or paths. Info notices are fixed tex
 status files or events is made inert for the channel (no markup, no mentions, links shown as `https[:]//`).
 Each channel has its own size limit (Discord 1900 characters, Telegram 4000 UTF-16 units per message);
 longer notices are split at line boundaries into at most five messages and cut with a note. Alerts are
-limited to ten per ten minutes and the same event key to one per hour; info and mail notices likewise. A notice
+limited to ten per ten minutes and the same event key to one per hour; info, mail and security notices likewise. A notice
 that reached no channel may try again after 10 minutes; once any channel took it, the key holds for the
 hour (a channel that failed then gets no second try).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO`, `PA_NOTIFY_MAIL` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (never `ntfy`) |
+| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO`, `PA_NOTIFY_MAIL`, `PA_NOTIFY_SECURITY` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (never `ntfy`) |
 | `PA_NOTIFY_TASK_DETAIL` | `counts` | `title` adds task id, status and cleaned title to task notices |
 | `PA_TELEGRAM_TOKEN` | – | Telegram bot token (a secret, never logged or shown); needed by any `telegram` route |
 
@@ -504,8 +506,8 @@ hour (a channel that failed then gets no second try).
 
 Set `PA_NTFY_URL` to the full topic URL of your own ntfy server (`https://host/topic`; plain `http` only
 on this machine) and, with access control, `PA_NTFY_TOKEN` (`tk_…`). Both are secrets and never logged.
-Alerts and mail notices go to ntfy by default once `PA_NTFY_URL` is set (unless a paired Telegram bot is
-ready or `PA_NOTIFY_ALERT`/`PA_NOTIFY_MAIL` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
+Alerts, mail and security notices go to ntfy by default once `PA_NTFY_URL` is set (unless a paired Telegram bot is
+ready or `PA_NOTIFY_ALERT`/`PA_NOTIFY_MAIL`/`PA_NOTIFY_SECURITY` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
 `PA_NOTIFY_TASK_DONE=ntfy` (or combined, e.g. `telegram,ntfy`). Approvals never go to ntfy: it has no
 approval buttons, use Telegram or the approval page. Messages are plain text (no markdown, links
 defanged), split at 3800 bytes, at most three per notice. The brief on ntfy follows `PA_BRIEF_TELEGRAM`.
@@ -574,9 +576,10 @@ every code works once) and shows ten recovery codes once. Sign-in is password pl
 (or one recovery code), or a passkey. The session lives in a `__Host-` cookie (HttpOnly, Secure,
 SameSite=Strict, 12 hours idle, 7 days at most) and the server keeps only its hash. Every change needs
 the session's CSRF token and an `Origin` equal to `PA_WEB_ORIGIN`. After five wrong tries the wait grows
-(1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Each sign-in
-sends you a notice of the kind `info`; route it somewhere (e.g. `PA_NOTIFY_INFO=ntfy`), it has no
-default channel.
+(1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Each sign-in,
+new or removed passkey, "sign out everywhere", used recovery code and change of a sensitive setting sends
+you a notice of the kind `security`. It goes to your ntfy server by default once `PA_NTFY_URL` is set;
+`PA_NOTIFY_SECURITY` picks other channels.
 
 ```
 pip install -e '.[web]'                           # from the project folder: cryptography, for passkeys and web push

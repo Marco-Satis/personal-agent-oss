@@ -206,7 +206,7 @@ def _parse_telegram_token(raw: str | None) -> str | None:
     return raw
 
 
-NOTIFY_KINDS = ("brief", "alert", "approval", "task_done", "info", "mail")
+NOTIFY_KINDS = ("brief", "alert", "approval", "task_done", "info", "mail", "security")
 NOTIFY_TARGETS = ("telegram", "discord", "ntfy")
 
 

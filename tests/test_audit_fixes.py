@@ -530,7 +530,7 @@ def test_five_wrong_second_factors_discard_the_pending_sign_in_with_a_notice(web
         assert pending.get(token) == "marco", attempt
         assert call(base + "/api/login/totp", "POST", {"code": "000000"}, {"Cookie": cookie})[0] == 401
     assert pending.get(token) is None  # discarded: the password has to be entered again
-    assert len(said) == 1 and said[0][0] == "info" and "5 wrong second factors" in said[0][1]
+    assert len(said) == 1 and said[0][0] == "security" and "5 wrong second factors" in said[0][1]
 
     store = Pending()
     other = store.put("anna")

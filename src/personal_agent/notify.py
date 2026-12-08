@@ -9,13 +9,15 @@ Kinds of notices:
   info       fixed operational notices (e.g. the morning brief gave up for today)
   mail       new important mail and paused mail accounts (mailpoll.py); counts and the
              account address, sender and subject only with PA_MAIL_PUSH=detail
+  security   web app security notices (web/listener.py): sign-in, passkey added or removed,
+             signed out everywhere, recovery code used, sensitive settings changed
 
 PA_NOTIFY_<KIND> picks the channels: a comma list of `telegram`, `discord`, `ntfy` or
 `none`. ntfy (your own server, PA_NTFY_URL) is opt-in per kind and never carries approvals. Unset, a kind goes to Telegram when a paired Telegram bot is ready, and
 otherwise to Discord as before: the brief when PA_DISCORD_WEBHOOK is set,
 approvals when the webhook and PA_PUBLIC_APPROVAL_URL are set, task counts only
-with PA_TASK_DISCORD=counts. Alerts and info notices are opt-in on Discord. Alerts and mail
-notices go to ntfy by default once PA_NTFY_URL is set.
+with PA_TASK_DISCORD=counts. Alerts and info notices are opt-in on Discord. Alerts, mail and
+security notices go to ntfy by default once PA_NTFY_URL is set.
 
 Privacy is enforced by the renderers below, not by callers: the approval
 renderer has no parameter for the tool input, the task renderers take counts
@@ -50,7 +52,8 @@ log = logging.getLogger(__name__)
 
 KINDS = NOTIFY_KINDS
 TARGET_NAMES = NOTIFY_TARGETS
-ASYNC_KINDS = ("alert", "info", "task_done", "mail")
+ASYNC_KINDS = ("alert", "info", "task_done", "mail", "security")
+LIMITED_KINDS = ("alert", "info", "mail", "security")  # rate limit and one notice per key per hour
 
 DISCORD_LIMIT = 1900          # Discord allows 2000 characters per message; kept with margin
 DISCORD_MAX_CHUNKS = 5
@@ -471,8 +474,8 @@ def resolve_route(config: "Config", kind: str, telegram_ready: bool) -> tuple[st
         return ("discord",) if config.discord_webhook and config.public_approval_url else ()
     if kind == "task_done":
         return ("discord",) if config.task_discord == "counts" and config.discord_webhook else ()
-    if kind in ("alert", "mail"):  # your own ntfy server is the push channel once it is set up (Discord opt-in)
-        return ("ntfy",) if config.ntfy_url else ()
+    if kind in ("alert", "mail", "security"):  # your own ntfy server is the push channel once it is set up
+        return ("ntfy",) if config.ntfy_url else ()  # (Discord opt-in); security: MB412, Audit F01
     return ()  # info: opt-in
 
 
@@ -572,8 +575,8 @@ class Notifier:
     # --- limits ---
 
     def _allow(self, kind: str, key: str | None) -> bool:
-        """Alert, info and mail: at most 10 per 10 min, and the same key at most once per hour."""
-        if kind not in ("alert", "info", "mail"):
+        """Alert, info, mail and security: at most 10 per 10 min, and the same key at most once per hour."""
+        if kind not in LIMITED_KINDS:
             return True
         now = self.clock()
         with self._lock:

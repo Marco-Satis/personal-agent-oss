@@ -220,6 +220,8 @@ def test_the_bot_token_never_reaches_the_claude_process():
     ("alert", False, True, True, "counts", ()),        # opt-in on Discord
     ("info", False, True, True, "counts", ()),
     ("info", True, False, False, "off", ("telegram",)),
+    ("security", False, True, True, "counts", ()),     # without ntfy: opt-in on Discord, like alerts
+    ("security", True, False, False, "off", ("telegram",)),
 ])
 def test_default_resolution_matrix(tmp_path, kind, telegram, webhook, public, task_discord, expected):
     config = cfg(tmp_path, discord_webhook=HOOK if webhook else None,
@@ -339,6 +341,16 @@ def test_every_notice_send_passes_a_notify_renderer():
             if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "NotifierPost":
                 assert len(call.args) == 2 and getattr(call.args[1], "value", None) == "task_done", path.name
     assert seen >= 2  # the alert in server.py and the brief info notice
+
+
+def test_web_security_notices_use_their_own_kind():
+    """MB412 (Audit F01): sign-in, passkey, sign-out-everywhere and settings notices of the web app
+    are kind `security` (ntfy by default), not `info` (opt-in, nowhere without a route)."""
+    tree = ast.parse((SRC / "web" / "listener.py").read_text(encoding="utf-8"))
+    kinds = [call.args[0].value for call in _calls(tree)
+             if call.func.attr in ("send", "send_now") and call.args and isinstance(call.args[0], ast.Constant)]
+    assert kinds == ["security"]
+    assert "security" in notify.ASYNC_KINDS and "security" in notify.LIMITED_KINDS
     source = inspect.getsource(TaskNotifier)
     assert "task_counts_notice(" in source and "task_detail_notice(" in source
 

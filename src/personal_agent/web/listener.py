@@ -331,7 +331,7 @@ class WebHandler(Handler):
         if notifier is None:
             return
         try:
-            notifier.send("info", lambda _target: text)
+            notifier.send("security", lambda _target: text)  # own kind, ntfy by default (MB412)
         except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in
             log.warning("sign-in notice failed: %s", type(exc).__name__)
 
