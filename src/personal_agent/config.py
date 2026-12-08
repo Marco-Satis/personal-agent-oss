@@ -398,6 +398,7 @@ class Config:
     mail_cache_s: int = 300          # PA_MAIL_CACHE_S: `mail` reuses a fresher cache
     mail_telegram: str = "counts"    # PA_MAIL_TELEGRAM: off | counts | subjects | full
     mail_keep_senders: tuple[str, ...] = ()  # PA_MAIL_KEEP_SENDERS: addresses or @domains never sorted away
+    mail_keep_subjects: tuple[str, ...] = ()  # PA_MAIL_KEEP_SUBJECTS: subject markers never sorted away (case-folded)
     mail_sort: bool = False  # PA_MAIL_SORT: `mail sort` may change the mailbox (plus allow_sort per account)
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
@@ -608,6 +609,11 @@ class Config:
             item.strip().lower() for item in (_env("PA_MAIL_KEEP_SENDERS", "") or "").split(",") if item.strip()))
         if len(mail_keep_senders) > 50 or not all(_KEEP_SENDER_RE.fullmatch(item) for item in mail_keep_senders):
             raise ConfigError("PA_MAIL_KEEP_SENDERS must be up to 50 comma-separated addresses or @domains")
+        mail_keep_subjects = tuple(dict.fromkeys(
+            item.strip().casefold() for item in (_env("PA_MAIL_KEEP_SUBJECTS", "") or "").split(",") if item.strip()))
+        if len(mail_keep_subjects) > 20 or not all(3 <= len(item) <= 60 and item.isprintable()
+                                                   for item in mail_keep_subjects):
+            raise ConfigError("PA_MAIL_KEEP_SUBJECTS must be up to 20 comma-separated subject markers of 3-60 characters")
         mail_sort_days = _env_int("PA_MAIL_SORT_DAYS", 7)
         if not 1 <= mail_sort_days <= 60:
             raise ConfigError("PA_MAIL_SORT_DAYS must be between 1 and 60")
@@ -705,6 +711,7 @@ class Config:
             mail_cache_s=mail_cache_s,
             mail_telegram=mail_telegram,
             mail_keep_senders=mail_keep_senders,
+            mail_keep_subjects=mail_keep_subjects,
             mail_sort=_env_bool("PA_MAIL_SORT", False),
             mail_sort_days=mail_sort_days,
             mail_poll_min=mail_poll_min,

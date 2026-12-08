@@ -484,6 +484,29 @@ def test_keep_senders_from_env(config, monkeypatch):
             Config.from_env()
 
 
+def test_keep_subjects_from_env_and_rule(config, monkeypatch):
+    from personal_agent.config import ConfigError
+    from personal_agent.mailtriage import sort_action
+    monkeypatch.setenv("PA_MAIL_KEEP_SUBJECTS", " [Server Alert] , [server alert],[Backup] ")
+    assert Config.from_env().mail_keep_subjects == ("[server alert]", "[backup]")
+    for bad in ("ab", "x" * 61, "a\x07bc", ",".join(f"mark{i}" for i in range(21))):
+        monkeypatch.setenv("PA_MAIL_KEEP_SUBJECTS", bad)
+        with pytest.raises(ConfigError):
+            Config.from_env()
+    marks = ("[server alert]",)
+    assert sort_action("automated", "bot@host.example", (), "[SERVER ALERT] disk full", marks) == "keep"
+    assert sort_action("automated", "bot@host.example", (), "Weekly digest", marks) == "later"
+    assert sort_action("payment", "bot@host.example", (), "[Server Alert] invoice", marks) == "flag"
+
+
+def test_sort_plan_keeps_marked_subjects_in_the_inbox(config, monkeypatch):
+    before = service(Config.from_env(), StubWorker(scan=sort_scan())).sort_preview(force=True)
+    assert "webde1: flag 2 · later 3 · keep 0" in before
+    monkeypatch.setenv("PA_MAIL_KEEP_SUBJECTS", "neue angebote")
+    text = service(Config.from_env(), StubWorker(scan=sort_scan())).sort_preview(force=True)
+    assert "webde1: flag 2 · later 2 · keep 1" in text  # "Neue Angebote" stays, the other newsletter goes
+
+
 def sort_scan():
     scan = multi_scan({
         "webde1": [record(1, "Newsletter Dezember", sender="news@shop.example", name="Shop", lst=True),

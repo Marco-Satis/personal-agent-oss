@@ -734,7 +734,10 @@ confidential; a flag only means "look at this", never that the mail is trustwort
 "later" count, and every mail that would be flagged. Senders listed in `PA_MAIL_KEEP_SENDERS` (up to 50 addresses or
 `@domains`, comma-separated, e.g. your own addresses) are never moved, and neither is a mail you flagged or tagged
 yourself (`\Flagged`, `$Important`, or the default tags `$label1`–`$label5` of common mail apps; the run counts it as
-skipped).
+skipped). `PA_MAIL_KEEP_SUBJECTS` (up to 20 comma-separated markers of 3–60 characters, case-insensitive, e.g.
+`[Server Alert]`) keeps automated mail whose subject holds a marker in INBOX, for alerts of your own systems that come
+from an address that is otherwise sorted away. A sender who copies a marker only gets a mail that stays in INBOX, never
+a flag.
 
 `personal-agent mail sort` does it for real. It needs two switches: `PA_MAIL_SORT=on`, and per account
 `"sort_folder": "<name>"` with `"allow_sort": true` in the connector file; an account without it is never logged

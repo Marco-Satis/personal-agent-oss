@@ -90,12 +90,21 @@ def sender_kept(address: str | None, keep: tuple[str, ...]) -> bool:
     return address in keep or address[address.rindex("@"):] in keep
 
 
-def sort_action(category: str, address: str | None, keep: tuple[str, ...] = ()) -> str:
+def subject_kept(subject: str, markers: tuple[str, ...]) -> bool:
+    """True when the subject holds one of the owner's markers (already case-folded), e.g. "[server alert]"."""
+    folded = subject.casefold()
+    return any(marker in folded for marker in markers)
+
+
+def sort_action(category: str, address: str | None, keep: tuple[str, ...] = (), subject: str = "",
+                keep_subjects: tuple[str, ...] = ()) -> str:
     """What sorting does with one inbox mail: fixed rules only, a mail cannot argue its way out.
-    Kept senders (e.g. the owner's own addresses) are never moved, only flagged when important."""
+    Kept senders (e.g. the owner's own addresses) are never moved, only flagged when important.
+    A subject with one of the owner's markers is never moved either: the worst a sender gains by
+    copying a marker is a mail that stays in INBOX, never a flag."""
     if category in IMPORTANT:
         return "flag"
-    if category == "automated" and not sender_kept(address, keep):
+    if category == "automated" and not sender_kept(address, keep) and not subject_kept(subject, keep_subjects):
         return "later"
     return "keep"
 

@@ -1160,7 +1160,9 @@ class MailService:
         sorting would do. A mail without a date is left alone. Nothing is changed."""
         keep = self.config.mail_keep_senders
         since = self.clock() - self.config.mail_sort_days * 86400
-        return [(m, sort_action(classify(m.subject, is_list=m.is_list, is_auto=m.is_auto), m.from_addr, keep))
+        marks = self.config.mail_keep_subjects
+        return [(m, sort_action(classify(m.subject, is_list=m.is_list, is_auto=m.is_auto), m.from_addr, keep,
+                                m.subject, marks))
                 for m in view.messages() if m.folder.upper() == "INBOX" and m.date is not None and m.date >= since]
 
     def sort_preview(self, force: bool = False) -> str:
@@ -1536,7 +1538,7 @@ class MailService:
             if self._is_handled(handled, meta):
                 continue
             action = sort_action(classify(meta.subject, is_list=meta.is_list, is_auto=meta.is_auto),
-                                 meta.from_addr, keep)
+                                 meta.from_addr, keep, meta.subject, self.config.mail_keep_subjects)
             if action == "flag" and (meta.seen or meta.answered):
                 action = "keep"  # old mail the owner has read or answered is not flagged again (review H3)
             plan.append((meta, action))
