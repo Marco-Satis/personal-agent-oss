@@ -2051,6 +2051,7 @@ class MailService:
                              for m in metas], "body_chars": chars, "forbidden_roots": self.forbidden_roots()}
         try:
             if not self.cache.reserve("poll")[0]:
+                log.info("mail push: text not read (hourly limit of the mail check)")
                 return {}
             response = self.worker.call("bodies", payload)
         except (WorkerError, OSError, TimeoutError) as exc:
