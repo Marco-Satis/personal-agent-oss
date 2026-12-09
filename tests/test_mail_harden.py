@@ -646,3 +646,10 @@ def test_sending_needs_the_hardened_worker(base_config, tmp_path):
     svc = mail_mod.MailService(config, NoWorker(), mail_mod.MailCache(config.state_dir))
     text, error = svc.send_draft("abc", lambda summary: True)
     assert error and "PA_MAIL_WORKER_SERVICE" in text
+
+
+def test_check_sort_and_backlog_together_fit_the_hourly_limit():
+    """A backlog batch must leave the check and the sorting after it their full share (seen 09.12.: 30 of 30
+    starts used, every sort run after a check refused for an hour)."""
+    assert (mail_mod.POLL_SPAWNS_PER_HOUR + mail_mod.SORT_SPAWNS_PER_HOUR + mail_mod.BACKLOG_SPAWNS_PER_HOUR
+            <= mail_mod.SPAWNS_PER_HOUR)

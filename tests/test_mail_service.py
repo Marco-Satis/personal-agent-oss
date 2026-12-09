@@ -914,6 +914,7 @@ def test_backlog_only_touches_sort_accounts_and_stops_when_the_folder_ids_change
 
 def test_backlog_takes_mail_that_became_old_later_and_passes_unreadable_mail(config, monkeypatch):
     monkeypatch.setattr("personal_agent.mail.BACKLOG_BATCH", 2)
+    monkeypatch.setitem(__import__("personal_agent.mail", fromlist=["SUB_LIMITS"]).SUB_LIMITS, "backlog", 12)  # two runs of small batches; the hourly share is not the point
     worker = BacklogWorker(old_records()[:2], skip=(10,))
     svc = sort_service(config, monkeypatch, worker)
     text, error = svc.sort_backlog(dry_run=False)

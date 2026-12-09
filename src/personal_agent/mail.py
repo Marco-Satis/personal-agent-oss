@@ -93,7 +93,8 @@ TELEGRAM_SPAWNS_PER_HOUR = 10
 MCP_SPAWNS_PER_HOUR = 10   # a Claude session through the pa-mail MCP: its own share, never all of them
 POLL_SPAWNS_PER_HOUR = 12  # the mail check in serve (at most every 5 minutes)
 SORT_SPAWNS_PER_HOUR = 12  # sorting after each check in serve (only when new mail waits)
-BACKLOG_SPAWNS_PER_HOUR = 12  # mail sort --backlog: two starts per batch, never the check's share
+BACKLOG_SPAWNS_PER_HOUR = 6  # mail sort --backlog: two starts per batch; check + sort + backlog stay within
+# SPAWNS_PER_HOUR, so a backlog batch never starves the sorting after each check (seen 09.12.)
 ORIGINS = ("console", "telegram", "mcp", "poll", "sort", "backlog")
 SUB_LIMITS = {"telegram": TELEGRAM_SPAWNS_PER_HOUR, "mcp": MCP_SPAWNS_PER_HOUR, "poll": POLL_SPAWNS_PER_HOUR,
               "sort": SORT_SPAWNS_PER_HOUR, "backlog": BACKLOG_SPAWNS_PER_HOUR}
