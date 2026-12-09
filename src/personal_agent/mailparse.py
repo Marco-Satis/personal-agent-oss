@@ -236,7 +236,9 @@ IBAN_LENGTHS = {"DE": 22, "AT": 20, "CH": 21, "NL": 18, "BE": 16, "FR": 27, "IT"
 
 def iban_ok(iban: str) -> bool:
     """Length per country (where known) and the mod-97 check sum."""
-    if IBAN_LENGTHS.get(iban[:2], 0) not in (0, len(iban)) or not 15 <= len(iban) <= 34:
+    # isascii: a Kelvin sign passes [A-Z] with IGNORECASE and would crash int() below
+    if not iban.isascii() or not iban.isalnum() or IBAN_LENGTHS.get(iban[:2], 0) not in (0, len(iban)) \
+            or not 15 <= len(iban) <= 34:
         return False
     rearranged = iban[4:] + iban[:4]
     digits = "".join(str(int(c, 36)) for c in rearranged)

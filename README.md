@@ -938,6 +938,15 @@ morning brief then reads a cache that is at most a few minutes old. After each c
   unclickable; mail about logins or marked confidential shows no text. The text goes to your ntfy
   topic only (other channels get what `detail` sends). With it, mail text shows on your lock screen and
   stays on the ntfy server as long as it caches messages, so use it with your own server.
+  With `PA_MAIL_SUMMARY_MODEL=<model>` (for example `qwen3.5:4b`; unset or `off` by default) a model on the
+  same machine writes up to four short points instead of the first lines. It needs an
+  [Ollama](https://ollama.com) server on the loopback interface (`PA_OLLAMA_URL`, default
+  `http://127.0.0.1:11434`; any other host is refused, so mail text never leaves the machine). Each mail is
+  its own request, without tools, with codes masked and IBANs shortened. An answer with a link, an address,
+  or a domain or number the mail does not have is dropped, and suspicious, login and confidential mails
+  are never given to the model. All summaries of one push get four minutes; what does not fit shows the
+  first lines as before, so on a CPU the push can arrive a few minutes after the check. A summary can be
+  wrong or steered by the mail's author: it is a reason to look, never to act.
 - **a paused account:** once per pause, which account needs a renewed password in the mail config file.
 
 Accounts are named by their `address` from the mail config, else by their name. A push that reached no

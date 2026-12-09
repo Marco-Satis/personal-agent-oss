@@ -445,7 +445,7 @@ def mail_notice(title: str, lines: list[str], rich: list[str] | None = None) -> 
     def build(target: Target) -> str:
         inert = getattr(target, "inert", None)
         # rich (PA_MAIL_PUSH=full, with mail text) goes to your own ntfy topic only; others get the short lines
-        chosen, width, count = (rich, 420, 32) if rich and getattr(target, "name", "") == "ntfy" else (lines, 200, 12)
+        chosen, width, count = (rich, 420, 48) if rich and getattr(target, "name", "") == "ntfy" else (lines, 200, 12)
         shown = [inert(line, width) if inert else line[:width] for line in chosen[:count]]
         return "\n".join([title, *shown])
 

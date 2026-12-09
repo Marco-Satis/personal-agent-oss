@@ -195,10 +195,12 @@ def urgency(subject: str, text: str, category: str, signals: Iterable[str], toda
 def mask_ibans_in(text: str) -> str:
     """Every valid IBAN in running text shortened to country, check digits and the last four."""
     def shorten(match: "re.Match[str]") -> str:
-        compact = re.sub(r"[ \u00a0-]", "", match.group(1).upper())
+        found = match.group(1)
+        at = [i for i, c in enumerate(found) if c not in " \u00a0-"]
+        compact = "".join(found[i] for i in at).upper()
         for end in range(min(len(compact), 34), 14, -1):  # a greedy match can swallow the next word
             if iban_ok(compact[:end]):
-                return mask_iban(compact[:end]) + (" " + compact[end:] if compact[end:] else "")
+                return mask_iban(compact[:end]) + found[at[end - 1] + 1:]  # the rest stays as written
         return match.group(0)
 
     return re.sub(_IBAN_CANDIDATE.pattern, shorten, text, flags=re.IGNORECASE)

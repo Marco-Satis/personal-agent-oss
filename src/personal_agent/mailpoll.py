@@ -10,7 +10,8 @@ After each check it sends at most two kinds of push (notice kind "mail", ntfy by
   falls into an important category (call back, deadline, payment, complaint, request, confidential).
   PA_MAIL_PUSH=count says how many per account and their categories; detail adds sender and subject
   (one-time codes masked, made inert per channel); full adds an urgency from fixed rules and the start of
-  the text, on ntfy only; off sends none. The first check of an account only
+  the text, on ntfy only, or with PA_MAIL_SUMMARY_MODEL a short summary by a model on this machine
+  (mailsum.py); off sends none. The first check of an account only
   notes where INBOX stands, so switching the poller on never floods the phone with old mail.
 - a paused account: once per pause, "mail access expired, renew the mail config file". The pause ends
   when the file changes (renewed password), so a new pause pushes again.
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING, Callable
 from .mail import CacheView, MailService, MessageMeta, config_stamp
 from .mailconfig import NAME_RE
 from .mailparse import clean_line, mask_codes, strip_css
+from .mailsum import INPUT_CHARS, PLACEHOLDER, SECRET_WORDS, LocalSummarizer
 from .mailtriage import IMPORTANT, classify, label, mask_ibans_in, urgency
 from .notify import defang_domains, mail_notice, soft_defang
 from .statefiles import read_private_json, write_private_json
@@ -49,10 +51,12 @@ DETAIL_PER_ACCOUNT = 5  # PA_MAIL_PUSH=detail: senders and subjects listed per a
 FIRST_DELAY_S = 30.0  # serve starts first, then the first check
 RICH_MAILS = 6          # PA_MAIL_PUSH=full: mails with text per push
 EXCERPT_CHARS = 300
+SUMMARY_BUDGET_S = 240.0  # all summaries of one push; what does not fit shows the start of the text
+SUMMARY_MIN_S = 15.0      # not worth starting a request with less left
 UNREAD_TEXT = "(could not read this mail)"
-# a push shows on a locked screen: no text of mail about logins (the category, or these words in the excerpt)
-SECRET_WORDS = re.compile(r"passwor[td]|kennwort|zugangsdaten|einmalcode|einmalpasswort|sicherheitscode|"
-                          r"verification code|one-time|recovery (code|key)|\bTAN\b", re.IGNORECASE)
+# a push shows on a locked screen: no text of mail about logins or marked confidential (category, subject,
+# or SECRET_WORDS in the excerpt); the category alone is not enough, "invoice (confidential)" counts as payment
+_PRIVATE_SUBJECT = re.compile(r"vertraulich|confidential", re.IGNORECASE)
 URGENCY = {
     "en": {"check": "CHECK FIRST", "now": "NOW", "soon": "SOON", "wait": "CAN WAIT", "due": "due {reason}",
            "odd": "looks odd", "to": "to {account}", "hidden": "(text not shown here: logins or confidential)"},
@@ -61,7 +65,6 @@ URGENCY = {
            "hidden": "(Text hier nicht angezeigt: Zugangsdaten oder vertraulich)"},
 }
 # what a mail's text carries that nobody wants to read on a phone
-_PLACEHOLDER = re.compile(r"\[(?:link|image)(?::[^\]\n]{0,80})?\]|\[(?:address|code)\]|\[\d+ quoted lines removed\]")
 _GREETING = re.compile(r"(?:hallo|hi|hey|guten (?:tag|morgen|abend)|sehr geehrte[rs]?|liebe[rs]?|dear)\b"
                        r"[^,!.]{0,60}(?:[,!]|$)", re.IGNORECASE)
 _EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]|<\s*>|^\s*[)\]>|]+|[(\[<|]+\s*$")
@@ -128,7 +131,7 @@ def excerpt(text: str, subject: str) -> str:
             break
         if stripped.startswith(">"):
             continue
-        stripped = " ".join(_EMPTY_BRACKETS.sub(" ", _PLACEHOLDER.sub(" ", stripped)).split())
+        stripped = " ".join(_EMPTY_BRACKETS.sub(" ", PLACEHOLDER.sub(" ", stripped)).split())
         greeting = _GREETING.match(stripped)
         if greeting:
             stripped = stripped[greeting.end():].strip()
@@ -189,8 +192,11 @@ class MailPoller:
     """One check: refresh the cache, then push new important mail and new pauses."""
 
     def __init__(self, config: "Config", service: MailService, notifier: "Notifier", *,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, summarizer: LocalSummarizer | None = None) -> None:
         self.config = config
+        if summarizer is None and config.mail_push == "full" and config.mail_summary_model:
+            summarizer = LocalSummarizer(config.ollama_url, config.mail_summary_model)
+        self.summarizer = summarizer
         self.service = service
         self.notifier = notifier
         self.clock = clock
@@ -310,13 +316,15 @@ class MailPoller:
         return full if short in others else short
 
     def _rich_lines(self, found: list[tuple[str, list[MessageMeta]]]) -> list[str]:
-        """Per mail: how urgent (fixed rules), who, what, and the start of the text; the urgent ones first."""
+        """Per mail: how urgent (fixed rules), who, what, and a summary or the start of the text; the urgent
+        ones first."""
         language = "de" if self.config.language == "de" else "en"
         words = URGENCY[language]
         newest = [m for _, messages in found for m in messages[-DETAIL_PER_ACCOUNT:]]
         total = sum(len(messages) for _, messages in found)
         shown = newest[-RICH_MAILS:]
-        bodies = self.service.previews(shown)
+        # a summary reads further into the mail than the three lines of an excerpt
+        bodies = self.service.previews(shown, chars=INPUT_CHARS) if self.summarizer else self.service.previews(shown)
         today = date.fromtimestamp(self.clock())
         entries = []
         for m in shown:
@@ -338,14 +346,28 @@ class MailPoller:
                       else sender_text(name, m.from_addr or ""))
             subject = _SUBJECT_LABEL.sub("", mask_codes(m.subject)).replace("[code]", "…")
             start = excerpt(text, m.subject)
-            if start and (category == "confidential" or SECRET_WORDS.search(start)):
-                start = words["hidden"]
+            readable = bool(start)
+            if start and (category == "confidential" or _PRIVATE_SUBJECT.search(m.subject)
+                          or SECRET_WORDS.search(f"{m.subject}\n{start}")):
+                start, readable = words["hidden"], False
             account = words["to"].format(account=self._short_account(m.account))
             lines = ["", soft_defang(f"{head}: {sender} ({account})"), soft_defang(subject)]
-            if start:
-                lines.append(soft_defang(start))
-            entries.append((URGENCY_ORDER.index(level), lines))
-        out = [line for _, lines in sorted(entries, key=lambda e: e[0]) for line in lines]
+            # no model for a suspicious mail: it could be written to steer the summary
+            entries.append((URGENCY_ORDER.index(level), lines, [start] if start else [],
+                            (m.subject, text) if readable and level != "check" else None))
+        entries.sort(key=lambda e: e[0])  # the urgent ones first, also for the time budget
+        deadline = time.monotonic() + SUMMARY_BUDGET_S
+        out = []
+        for _, lines, body, source in entries:
+            left = deadline - time.monotonic()
+            if self.summarizer and source and left >= SUMMARY_MIN_S:
+                try:
+                    points = self.summarizer.summarize(*source, language, timeout_s=left)
+                except Exception as exc:  # noqa: BLE001 - the push goes out with the excerpt
+                    log.warning("mail summary failed: %s", type(exc).__name__)
+                    points = []
+                body = [f"• {point}" for point in points] or body
+            out += lines + [soft_defang(line) for line in body]
         if total > len(shown):
             out += ["", _texts(self.config.language)["more"].format(n=total - len(shown))]
         return out

@@ -80,6 +80,7 @@ class Service:
 class Config:
     language = "de"
     mail_push = "full"
+    mail_summary_model = None
 
 
 def rich(items, *metas):
@@ -164,3 +165,55 @@ def test_excerpt_skips_button_and_app_sentences():
     text = ("Deine Zahlung war erfolgreich.\nSieh dir alles in der Beispiel App an.\nIn der Beispiel App ansehen\n"
             "Wenn du die App jetzt nicht herunterladen möchtest, geht es auch so.\nBis zum nächsten Mal.")
     assert excerpt(text, "x") == "Deine Zahlung war erfolgreich. Bis zum nächsten Mal."
+
+
+class Summarizer:
+    def __init__(self, points):
+        self.points, self.seen = points, []
+
+    def summarize(self, subject, text, language, *, timeout_s):
+        self.seen.append(subject)
+        return list(self.points)
+
+
+def summed(summarizer, items, *metas):
+    poller = MailPoller(Config(), Service(items), None, clock=lambda: 1_796_850_000.0, summarizer=summarizer)
+    return poller._rich_lines([("work", list(metas))])
+
+
+def test_a_summary_takes_the_place_of_the_excerpt():
+    meta = Meta(subject="Rechnung November")
+    lines = summed(Summarizer(["39,95 € werden abgebucht", "Kündigung bis 31.12. bei example.org"]),
+                   {meta.key: {"text": "Guten Tag, Ihre Rechnung ist da.", "signals": []}}, meta)
+    assert lines[3:] == ["• 39,95 € werden abgebucht", "• Kündigung bis 31.12. bei example\u2024org"]
+
+
+def test_no_answer_keeps_the_excerpt():
+    meta = Meta()
+    lines = summed(Summarizer([]), {meta.key: {"text": "Der Termin bleibt wie besprochen.", "signals": []}}, meta)
+    assert lines[3] == "Der Termin bleibt wie besprochen."
+
+
+@pytest.mark.parametrize("subject,text,signals", [
+    ("Konto prüfen", "Bitte sofort handeln.", ["instructions"]),
+    ("Ihr Passwort", "Neues Kennzeichen: geheim", []),
+    ("Willkommen", "Ihr Passwort lautet Xy7!abcd.", []),
+])
+def test_suspicious_and_login_mail_never_reach_the_model(subject, text, signals):
+    meta = Meta(subject=subject)
+    model = Summarizer(["darf nicht erscheinen"])
+    lines = summed(model, {meta.key: {"text": text, "signals": signals}}, meta)
+    assert model.seen == [] and "darf nicht erscheinen" not in " ".join(lines)
+
+
+def test_urgent_mail_is_summarized_first_and_the_budget_ends_it(monkeypatch):
+    later, urgent = Meta(uid=1, subject="Angebot Fenster"), Meta(uid=2, subject="Mahnung")
+    items = {later.key: {"text": "Wann passt es?", "signals": []},
+             urgent.key: {"text": "Bitte umgehend zahlen.", "signals": []}}
+    model = Summarizer(["kurz"])
+    summed(model, items, later, urgent)
+    assert model.seen == ["Mahnung", "Angebot Fenster"]
+    monkeypatch.setattr("personal_agent.mailpoll.SUMMARY_BUDGET_S", 0.0)
+    model = Summarizer(["kurz"])
+    lines = summed(model, items, later, urgent)
+    assert model.seen == [] and "Bitte umgehend zahlen." in lines

@@ -19,6 +19,7 @@ from pathlib import Path
 from .status import SESSION_SOURCES
 from .modules import parse_modules
 from .rhythm import parse_slot_time, parse_weekly
+from .mailsum import CLOUD_MODEL, DEFAULT_URL as DEFAULT_OLLAMA_URL, MODEL_NAME, loopback_url
 from .stt import parse_command as parse_stt_command
 
 
@@ -407,6 +408,8 @@ class Config:
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
     mail_push: str = "count"  # PA_MAIL_PUSH: off | count | detail (plus sender, subject) | full (plus urgency, text)
+    mail_summary_model: str | None = None  # PA_MAIL_SUMMARY_MODEL: local model that summarizes for "full"
+    ollama_url: str = DEFAULT_OLLAMA_URL   # PA_OLLAMA_URL: loopback only, mail text never leaves the machine
 
     def route(self, kind: str) -> tuple[str, ...] | None:
         """The explicit PA_NOTIFY_<KIND> channels, or None for the default rule (notify.resolve_route)."""
@@ -639,6 +642,15 @@ class Config:
         mail_push = (_env("PA_MAIL_PUSH", "count") or "count").lower()
         if mail_push not in MAIL_PUSH_MODES:
             raise ConfigError("PA_MAIL_PUSH must be 'off', 'count', 'detail' or 'full'")
+        mail_summary_model = (_env("PA_MAIL_SUMMARY_MODEL", "") or "").strip()
+        if mail_summary_model.lower() in ("", "off"):
+            mail_summary_model = None
+        elif not MODEL_NAME.fullmatch(mail_summary_model) or CLOUD_MODEL.search(mail_summary_model):
+            raise ConfigError("PA_MAIL_SUMMARY_MODEL must be a local model such as qwen3.5:4b, or 'off'")
+        try:
+            ollama_url = loopback_url(_env("PA_OLLAMA_URL", DEFAULT_OLLAMA_URL) or DEFAULT_OLLAMA_URL)
+        except ValueError as exc:
+            raise ConfigError(f"PA_OLLAMA_URL: {exc}") from None
         web_port = _env_int("PA_WEB_PORT", 8788)
         if not 1 <= web_port <= 65535:
             raise ConfigError("PA_WEB_PORT must be between 1 and 65535")
@@ -735,6 +747,8 @@ class Config:
             mail_sort_days=mail_sort_days,
             mail_poll_min=mail_poll_min,
             mail_push=mail_push,
+            mail_summary_model=mail_summary_model,
+            ollama_url=ollama_url,
         )
 
     def validate_for_serve(self) -> None:
