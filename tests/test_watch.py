@@ -139,7 +139,7 @@ def test_the_session_watch_loop_beats(tmp_path):
 
     class Agent:
         def __init__(self):
-            self.config, self.rounds = config, 0
+            self.config, self.rounds, self.notes = config, 0, ()
 
         def check_waiting_sessions(self):
             self.rounds += 1

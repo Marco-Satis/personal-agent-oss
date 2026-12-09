@@ -415,10 +415,16 @@ never on disk or in a log line, and are gone after a restart.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8787/internal/notes \
-  -H "Authorization: Bearer $(cat ~/.local/state/personal-agent/note-token)" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(< ~/.local/state/personal-agent/note-token)") \
   -H "Content-Type: application/json" \
-  -d '{"title": "Door code", "level": "bald", "area": "home", "text": "4711", "ttl_min": 60}'
+  --data-binary @- <<'EOF'
+{"title": "Door code", "level": "bald", "area": "home", "text": "4711", "ttl_min": 60}
+EOF
 ```
+
+The token and the note travel through a file descriptor and standard input, so neither shows up in the process
+list (`ps`) of other users. A note written by a Claude Code session still stays in that session's transcript;
+send only what may live there as well.
 
 ### Morning brief
 

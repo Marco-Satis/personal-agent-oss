@@ -153,8 +153,11 @@ def _create_token(directory: Path) -> str | None:
             f.write(token)  # no newline: a plain read gives a valid header value
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, directory / NOTE_TOKEN_FILE)
-        tmp = None
+        # link, not replace: a second serve starting at the same moment must not overwrite the token
+        # the first one already holds; whoever loses the race reads the winner's file instead
+        os.link(tmp, directory / NOTE_TOKEN_FILE)
+    except FileExistsError:
+        return ensure_note_token(directory)
     except OSError as exc:
         log.warning("confidential notes off: could not create %s (%s)", NOTE_TOKEN_FILE, type(exc).__name__)
         return None
@@ -311,10 +314,10 @@ class NoteStore:
             if len(self._accepted) >= RATE_LIMIT:
                 log.warning("note refused: %d notes in the last hour", RATE_LIMIT)
                 return None
+            if len(self._notes) >= MAX_NOTES:  # never push out an unread note: the new one is refused
+                log.warning("note refused: %d unread notes are waiting", MAX_NOTES)
+                return None
             self._accepted.append(now)
-            while len(self._notes) >= MAX_NOTES:
-                _, dropped = self._notes.popitem(last=False)
-                log.info("note %s dropped: the store is full", dropped.id[:6])
             note = Note(id=secrets.token_urlsafe(16), title=title, level=level, area=area, text=text,
                         expires_at=now + ttl_min * 60, csrf=secrets.token_urlsafe(24))
             self._notes[note.id] = note

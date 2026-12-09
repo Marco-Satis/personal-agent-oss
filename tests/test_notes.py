@@ -219,14 +219,37 @@ def test_more_than_30_per_rolling_hour_is_429(served):
     assert deliver(served)[0] == 201  # the first ones left the window
 
 
-def test_after_51_notes_the_oldest_is_gone(served):
+def test_a_full_store_refuses_new_notes_and_keeps_the_unread_ones(served):
     ids = [deliver_ok(served)["id"] for _ in range(RATE_LIMIT)]
     served.clock.now += 3600
-    ids += [deliver_ok(served)["id"] for _ in range(MAX_NOTES + 1 - RATE_LIMIT)]
-    assert len(ids) == 51 and len(served.agent.notes) == MAX_NOTES
-    assert http("GET", f"{served.base}/note/{ids[0]}")[0] == 404
-    assert http("GET", f"{served.base}/note/{ids[1]}")[0] == 200
+    ids += [deliver_ok(served)["id"] for _ in range(MAX_NOTES - RATE_LIMIT)]
+    assert len(ids) == MAX_NOTES and len(served.agent.notes) == MAX_NOTES
+    code, _, body = deliver(served)
+    assert code == 429 and body == ""  # no unread note is pushed out silently
+    assert http("GET", f"{served.base}/note/{ids[0]}")[0] == 200
     assert http("GET", f"{served.base}/note/{ids[-1]}")[0] == 200
+
+
+def test_a_second_serve_starting_at_once_keeps_the_first_token(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from personal_agent import confidential
+
+    real_link = confidential.os.link
+    first = {}
+
+    def racing_link(src, dst):
+        # the other serve wins the race between lstat and link
+        if not first:
+            first["token"] = "w" * 43
+            Path(dst).write_text(first["token"])
+            Path(dst).chmod(0o600)
+        return real_link(src, dst)
+
+    monkeypatch.setattr(confidential.os, "link", racing_link)
+    assert ensure_note_token(tmp_path) == first["token"]
+    assert (tmp_path / NOTE_TOKEN_FILE).read_text() == first["token"]
+    assert [p.name for p in tmp_path.iterdir()] == [NOTE_TOKEN_FILE]  # no temp file left
 
 
 def test_503_without_public_base_or_pin(tmp_path):
@@ -396,6 +419,57 @@ def test_text_title_area_and_ids_never_reach_the_log(served, caplog):
         assert secret not in log
     assert f"note {note_id[:6]} stored: level sofort, 16 characters" in log
     assert note_id[:6] in log and "/note/…" in log
+
+
+def raw_request(base, request: bytes, timeout=5.0) -> bytes:
+    import socket
+
+    host, port = base.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=timeout) as sock:
+        sock.sendall(request)
+        chunks = []
+        while chunk := sock.recv(4096):
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def test_without_the_token_the_body_is_never_read(served):
+    # 100 KiB announced but never sent: reading it would block until the 15 s socket timeout
+    head = ("POST /internal/notes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {MAX_NOTE_BODY}\r\nConnection: close\r\n\r\n")
+    started = time.monotonic()
+    answer = raw_request(served.base, head.encode())
+    assert answer.startswith(b"HTTP/1.0 401") or answer.startswith(b"HTTP/1.1 401")
+    assert time.monotonic() - started < 4
+
+
+def test_an_absolute_form_target_is_redacted_in_the_log_too(served, caplog):
+    caplog.set_level(logging.DEBUG)
+    note_id = deliver_ok(served)["id"]
+    answer = raw_request(served.base, (f"GET {served.base}/note/{note_id} HTTP/1.1\r\nHost: x\r\n"
+                                       "Connection: close\r\n\r\n").encode())
+    assert b" 200 " in answer.split(b"\r\n", 1)[0]
+    assert note_id not in caplog.text and "GET /note/…" in caplog.text
+    answer = raw_request(served.base, f"GET http://[x/note/{note_id} HTTP/1.0\r\n\r\n".encode())
+    assert answer.startswith(b"HTTP/1.0 400") and note_id not in caplog.text  # answered, never a dropped request
+
+
+def test_the_watch_loop_drops_expired_notes_from_memory(served):
+    from personal_agent.server import _watch_loop
+
+    deliver_ok(served, ttl_min=10)
+    served.clock.now += 600
+    store = served.agent.notes
+    assert len(store._notes) == 1  # still in memory until someone looks
+    stop = threading.Event()
+    thread = threading.Thread(target=_watch_loop, args=(served.agent, stop, 0.05), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while store._notes and time.monotonic() < deadline:
+        time.sleep(0.02)
+    stop.set()
+    thread.join(2)
+    assert not store._notes
 
 
 # --- the token file --------------------------------------------------------------

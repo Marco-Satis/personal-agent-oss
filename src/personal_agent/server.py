@@ -235,7 +235,10 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 15  # public clients on /approve/ and /twilio/ must not hold a thread forever
 
     def log_message(self, fmt: str, *args) -> None:  # route through logging, without paths or queries
-        path = self.path.split("?", 1)[0]
+        try:
+            path = urllib.parse.urlsplit(self.path).path  # as routed: an absolute-form target is redacted too
+        except ValueError:  # e.g. "http://[x/" on a 400: logged without any part of it
+            path = "…"
         if path.startswith(APPROVE_PREFIX):
             path = APPROVE_PREFIX + "…"  # the one-time id is a capability
         elif path.startswith(NOTE_PREFIX):
@@ -307,8 +310,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- routing ---
 
+    def _target(self) -> urllib.parse.SplitResult | None:
+        """The request target, or None after a 400 (e.g. "http://[x/" makes urlsplit raise)."""
+        try:
+            return urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self._json(400, {"error": "invalid request"})
+            return None
+
     def do_GET(self) -> None:
-        parts = urllib.parse.urlsplit(self.path)
+        parts = self._target()
+        if parts is None:
+            return
         path = parts.path
         if path == "/healthz":
             self._json(200, {"ok": True})
@@ -324,9 +337,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
-        path = urllib.parse.urlsplit(self.path).path
+        parts = self._target()
+        if parts is None:
+            return
+        path = parts.path
         if path == NOTES_PATH:
-            self._notes_post(self._read_body(MAX_NOTE_BODY))  # a full note exceeds the generic 8 KiB
+            self._notes_post()  # reads its own body, and only after the token check
             return
         body = self._read_body()
         if body is None:
@@ -538,10 +554,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- confidential notes: local API (confidential.py) ---
 
-    def _notes_post(self, body: bytes | None) -> None:
+    def _notes_post(self) -> None:
         """Store a note. 404 like every /internal/ route off loopback; other errors carry no body.
 
-        body is None when it was too large (413, answered only after the access checks).
+        The body (up to MAX_NOTE_BODY, more than the generic 8 KiB) is read only after the
+        access checks: a caller without the token never makes the server read 100 KiB.
         """
         if not self._local():
             self._json(404, {"error": "not found"})
@@ -558,6 +575,7 @@ class Handler(BaseHTTPRequestHandler):
         if not store.ready:  # no PA_PUBLIC_APPROVAL_URL or no PA_APPROVAL_PIN
             self._empty(503)
             return
+        body = self._read_body(MAX_NOTE_BODY)
         if body is None:
             self._empty(413)
             return
@@ -743,6 +761,10 @@ def _watch_loop(agent: Agent, stop: threading.Event, interval_s: int = 60) -> No
             agent.check_waiting_sessions()
         except Exception as exc:  # keep watching even if one round fails
             log.error("session watch failed: %s", type(exc).__name__)
+        try:
+            len(agent.notes)  # drops expired confidential notes from memory, even when nobody asks for one
+        except Exception as exc:  # the beat must still follow
+            log.error("note cleanup failed: %s", type(exc).__name__)
         beat(agent.config.state_dir)
 
 
