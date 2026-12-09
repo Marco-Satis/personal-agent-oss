@@ -167,6 +167,12 @@ def _days_until(match: "re.Match[str]", today: date) -> int | None:
     return (due - today).days
 
 
+_PAID = re.compile(r"war erfolgreich|erfolgreich (?:bezahlt|eingegangen)|zahlung(?:en)? (?:erhalten|eingegangen)|"
+                   r"vielen dank für (?:deine|ihre|die) zahlung|payment received", re.IGNORECASE)
+_NOT_PAID = re.compile(r"keine zahlung|nicht (?:erhalten|eingegangen|bezahlt|erfolgreich)|mahnung|überfällig|"
+                       r"fehlgeschlagen|rücklastschrift", re.IGNORECASE)
+
+
 def urgency(subject: str, text: str, category: str, signals: Iterable[str], today: date) -> tuple[str, str]:
     """(level, reason) with level "check", "now", "soon" or "wait". Fixed rules: a sender can make a mail look
     urgent, but a suspicious one is "check", never "now". The reason is a date, a matched word or the category."""
@@ -181,6 +187,8 @@ def urgency(subject: str, text: str, category: str, signals: Iterable[str], toda
     word = _NOW_WORDS.search(both)
     if word:
         return "now", word.group(1).lower()
+    if category == "payment" and _PAID.search(both) and not _NOT_PAID.search(both):
+        return "wait", "paid"
     return ("soon" if category in _SOON else "wait"), category
 
 

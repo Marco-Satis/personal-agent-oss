@@ -6,7 +6,8 @@ from datetime import date
 
 import pytest
 
-from personal_agent.mailpoll import EXCERPT_CHARS, MailPoller, excerpt
+from personal_agent.mailparse import strip_css
+from personal_agent.mailpoll import EXCERPT_CHARS, MailPoller, excerpt, sender_text
 from personal_agent.mailtriage import mask_ibans_in, urgency
 from personal_agent.notify import mail_notice
 
@@ -92,13 +93,15 @@ def test_rich_lines_put_urgent_mail_first_and_show_the_text():
     items = {later.key: {"text": "Wann passt es?", "signals": []},
              urgent.key: {"text": "Bitte umgehend zahlen.", "signals": []}}
     lines = rich(items, later, urgent)
-    assert lines[0].startswith("▸ JETZT (umgehend)") and "Bitte umgehend zahlen." in lines[2]
-    assert any(line.startswith("▸ KANN WARTEN") for line in lines[3:])
+    assert lines[1] == "JETZT, umgehend: Alice (example\u2024org) (an work)"
+    assert lines[2] == "Mahnung" and "Bitte umgehend zahlen." in lines[3]
+    assert any(line.startswith("KANN WARTEN: Alice") for line in lines[4:])
+    assert not any(odd in " ".join(lines) for odd in ("▸", "[.]", "<", "[link"))
 
 
 def test_rich_lines_without_text_still_name_the_mail():
     lines = rich({}, Meta())
-    assert len(lines) == 2 and lines[0].startswith("▸ BALD") and "Rechnung" in lines[1]
+    assert len(lines) == 3 and lines[1].startswith("BALD: Alice") and lines[2] == "Rechnung"
 
 
 @pytest.mark.parametrize("subject,text", [
@@ -108,5 +111,56 @@ def test_rich_lines_without_text_still_name_the_mail():
 def test_rich_lines_hide_the_text_of_login_mail(subject, text):
     meta = Meta(subject=subject)
     lines = rich({meta.key: {"text": text, "signals": []}}, meta)
-    assert lines[2].startswith("(Text hier nicht angezeigt")
+    assert lines[3].startswith("(Text hier nicht angezeigt")
     assert "geheim" not in " ".join(lines) and "Xy7" not in " ".join(lines)
+
+
+NEWSLETTER = """Kim hat dir eine Nachricht geschickt
+96
+Shop * { mso-line-height-rule: exactly !important; }
+td, p, span { font-family: Arial !important; }
+@media screen { h1 { margin: 0 !important; } }
+[link: click.example.org]
+Hallo Alex Beispiel,
+Deine Zahlung war erfolgreich.
+Vielen Dank [image]
+Deine Zahlung war erfolgreich!
+Bis bald"""
+
+
+def test_excerpt_reads_like_a_person_wrote_it():
+    out = excerpt(NEWSLETTER, "x")
+    assert out == "Kim hat dir eine Nachricht geschickt. Deine Zahlung war erfolgreich. Vielen Dank. Bis bald"
+
+
+def test_strip_css_leaves_ordinary_braces_alone():
+    assert strip_css("Der Wert {a: 1} bleibt.") == "Der Wert {a: 1} bleibt."
+
+
+@pytest.mark.parametrize("name,address,shown", [
+    ("Klarna", "noreply@klarna.example", "Klarna"),
+    ("PayPal", "service@paypal-login.example", "PayPal (paypal-login.example)"),
+    ("", "a@example.org", "a@example.org"),
+    ("Alice", "", "Alice"),
+])
+def test_sender_shows_the_domain_only_when_it_tells_something(name, address, shown):
+    assert sender_text(name, address) == shown
+
+
+def test_a_receipt_needs_no_action():
+    assert urgency("Zahlung", "Deine Zahlung war erfolgreich.", "payment", [], TODAY) == ("wait", "paid")
+    assert urgency("Mahnung", "Wir haben keine Zahlung erhalten.", "payment", [], TODAY)[0] != "wait"
+
+
+def test_excerpt_leaves_no_brackets_lone_words_or_torn_sentences():
+    text = ("Etsy\nKim\nhat dir heute geschrieben (\n[link: example.org]\n)\n"
+            "Zahlungsmethode\nHallo Alex Beispiel, wir haben deine Zahlung für die fünf Bestellungen\n"
+            "erhalten.\nDie Zahlung für die fünf Bestellungen\nist erledigt.")
+    assert excerpt(text, "x") == ("Kim hat dir heute geschrieben. Wir haben deine Zahlung für "
+                                  "die fünf Bestellungen erhalten. Die Zahlung für die fünf Bestellungen ist erledigt.")
+
+
+def test_excerpt_skips_button_and_app_sentences():
+    text = ("Deine Zahlung war erfolgreich.\nSieh dir alles in der Beispiel App an.\nIn der Beispiel App ansehen\n"
+            "Wenn du die App jetzt nicht herunterladen möchtest, geht es auch so.\nBis zum nächsten Mal.")
+    assert excerpt(text, "x") == "Deine Zahlung war erfolgreich. Bis zum nächsten Mal."

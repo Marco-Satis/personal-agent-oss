@@ -740,6 +740,21 @@ def injection_signals(text: str, hidden_dropped: int, invisible_removed: int, fr
     return tuple(code for code in SIGNAL_CODES if code in found)
 
 
+_CSS_HINT = re.compile(r"!important|\bmso-|font-family\s*:", re.IGNORECASE)
+_CSS_BLOCK = re.compile(r"\{[^{}]*\}")  # linear: one pass per nesting level
+
+
+def strip_css(text: str) -> str:
+    """Drops style rules from text that clearly carries CSS (some senders build their plain text part
+    from the HTML, styles included): each {...} block and the selector before it on its line."""
+    if not _CSS_HINT.search(text):
+        return text
+    text = text.replace("\0", "")
+    for _ in range(3):  # @media rules nest
+        text = _CSS_BLOCK.sub("\0", text)
+    return "\n".join(line.rsplit("\0", 1)[-1] for line in text.split("\n"))
+
+
 def extract_body(raw: bytes, max_chars: int = 20_000, declared_size: int | None = None,
                  deadline: Callable[[], bool] | None = None) -> BodyText:
     """The readable text of a raw message: first text/plain, else the first text/html as
@@ -788,7 +803,7 @@ def extract_body(raw: bytes, max_chars: int = 20_000, declared_size: int | None 
     else:
         return BodyText("(no readable text)", "none", False, attachments, 0, ())
     invisible = count_invisible(text)
-    text = reduce_links(text)
+    text = reduce_links(strip_css(text))
     text, truncated = clean_block(text, max_chars)
     if declared_size is not None and len(raw) < declared_size:
         truncated = True

@@ -932,8 +932,10 @@ morning brief then reads a cache that is at most a few minutes old. After each c
   old mail. Everything else waits for the morning brief.
   `full` adds, for up to six mails, how urgent each one looks and the first 300 characters of its text.
   The urgency (now, soon, can wait, check first) comes from fixed rules over dates, wording, category and
-  warning signals, not from a model, so it can be wrong. Codes are masked, IBANs shortened and domains
-  made unclickable; mail about logins or marked confidential shows no text. The text goes to your ntfy
+  warning signals, not from a model, so it can be wrong. The text is trimmed to what a person would read
+  (no greeting, link placeholders, style rules, app buttons or repeated lines), a sender's domain shows
+  only when the name does not already say it, codes are masked, IBANs shortened and domains made
+  unclickable; mail about logins or marked confidential shows no text. The text goes to your ntfy
   topic only (other channels get what `detail` sends). With it, mail text shows on your lock screen and
   stays on the ntfy server as long as it caches messages, so use it with your own server.
 - **a paused account:** once per pause, which account needs a renewed password in the mail config file.

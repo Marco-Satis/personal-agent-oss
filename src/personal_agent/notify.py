@@ -118,6 +118,11 @@ _TG_MENTION = re.compile(r"@(?=[A-Za-z0-9_])")
 _TG_DOMAIN = re.compile(r"(?<![\w.-])(?:[\w-]+\.)+(?:[^\W\d_]{2,}|xn--[\w-]+)(?![\w-])", re.UNICODE)
 
 
+def soft_defang(text: str) -> str:
+    """Like defang_domains, but the dot becomes U+2024: it reads as a dot and no app links it."""
+    return _TG_DOMAIN.sub(lambda m: m.group().replace(".", "\u2024"), text)
+
+
 def telegram_untrusted(text: object, limit: int = 160) -> str:
     """Third-party text (mail subjects, senders, bodies, calendar titles) as one inert
     Telegram line.
@@ -440,7 +445,7 @@ def mail_notice(title: str, lines: list[str], rich: list[str] | None = None) -> 
     def build(target: Target) -> str:
         inert = getattr(target, "inert", None)
         # rich (PA_MAIL_PUSH=full, with mail text) goes to your own ntfy topic only; others get the short lines
-        chosen, width, count = (rich, 420, 24) if rich and getattr(target, "name", "") == "ntfy" else (lines, 200, 12)
+        chosen, width, count = (rich, 420, 32) if rich and getattr(target, "name", "") == "ntfy" else (lines, 200, 12)
         shown = [inert(line, width) if inert else line[:width] for line in chosen[:count]]
         return "\n".join([title, *shown])
 

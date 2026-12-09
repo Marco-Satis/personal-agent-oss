@@ -31,9 +31,9 @@ from typing import TYPE_CHECKING, Callable
 
 from .mail import CacheView, MailService, MessageMeta, config_stamp
 from .mailconfig import NAME_RE
-from .mailparse import clean_line, mask_codes
+from .mailparse import clean_line, mask_codes, strip_css
 from .mailtriage import IMPORTANT, classify, label, mask_ibans_in, urgency
-from .notify import defang_domains, mail_notice
+from .notify import defang_domains, mail_notice, soft_defang
 from .statefiles import read_private_json, write_private_json
 
 if TYPE_CHECKING:
@@ -54,12 +54,23 @@ UNREAD_TEXT = "(could not read this mail)"
 SECRET_WORDS = re.compile(r"passwor[td]|kennwort|zugangsdaten|einmalcode|einmalpasswort|sicherheitscode|"
                           r"verification code|one-time|recovery (code|key)|\bTAN\b", re.IGNORECASE)
 URGENCY = {
-    "en": {"check": "CHECK FIRST (sender or text looks odd)", "now": "NOW", "soon": "SOON", "wait": "CAN WAIT",
-           "due": "due {reason}", "hidden": "(text not shown here: logins or confidential)"},
-    "de": {"check": "ERST PRÜFEN (Absender oder Text auffällig)", "now": "JETZT", "soon": "BALD",
-           "wait": "KANN WARTEN", "due": "Frist {reason}",
+    "en": {"check": "CHECK FIRST", "now": "NOW", "soon": "SOON", "wait": "CAN WAIT", "due": "due {reason}",
+           "odd": "looks odd", "to": "to {account}", "hidden": "(text not shown here: logins or confidential)"},
+    "de": {"check": "ERST PRÜFEN", "now": "JETZT", "soon": "BALD", "wait": "KANN WARTEN", "due": "Frist {reason}",
+           "odd": "auffällig", "to": "an {account}",
            "hidden": "(Text hier nicht angezeigt: Zugangsdaten oder vertraulich)"},
 }
+# what a mail's text carries that nobody wants to read on a phone
+_PLACEHOLDER = re.compile(r"\[(?:link|image)(?::[^\]\n]{0,80})?\]|\[(?:address|code)\]|\[\d+ quoted lines removed\]")
+_GREETING = re.compile(r"(?:hallo|hi|hey|guten (?:tag|morgen|abend)|sehr geehrte[rs]?|liebe[rs]?|dear)\b"
+                       r"[^,!.]{0,60}(?:[,!]|$)", re.IGNORECASE)
+_EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]|<\s*>|^\s*[)\]>|]+|[(\[<|]+\s*$")
+# sentences that only point at a button, an app or the mailing list
+_BOILERPLATE = re.compile(r"\bApp\b.{0,40}\b(?:ansehen|herunterladen|öffnen)\b|\bApp an[.!]|"
+                          r"^(?:nachricht|bestellung|details|rechnung) (?:anzeigen|ansehen)\b|\bfindest du .{0,40}\bApp\b|"
+                          r"im browser (?:ansehen|anzeigen|öffnen)|abbestellen|unsubscribe|view (?:it |this email )?in "
+                          r"(?:your )?browser", re.IGNORECASE)
+_SUBJECT_LABEL = re.compile(r"^\s*(?:betreff|subject)\s*:\s*", re.IGNORECASE)
 URGENCY_ORDER = ("now", "check", "soon", "wait")
 
 TEXTS = {
@@ -100,21 +111,74 @@ def _clean_state(raw: object) -> dict:
     return state
 
 
+def _same(text: str) -> str:
+    return " ".join(re.sub(r"\W+", " ", text.lower()).split())
+
+
 def excerpt(text: str, subject: str) -> str:
-    """The start of a mail's own text for a push: no quoted lines or signature, codes masked, IBANs shortened."""
+    """The start of a mail's own text for a push: what a person would read, without quotes, signature, style
+    rules, link placeholders, greetings or repeated lines; codes masked, IBANs shortened."""
     if text == UNREAD_TEXT:
         return ""
-    kept = []
-    for line in text.splitlines():
+    lines: list[str] = []
+    seen: set[str] = set()
+    for line in strip_css(text).splitlines():
         stripped = line.strip()
         if stripped == "--":
             break
-        if stripped and not stripped.startswith(">"):
-            kept.append(stripped)
-    flat = mask_ibans_in(mask_codes(" ".join(" ".join(kept).split()), subject))
+        if stripped.startswith(">"):
+            continue
+        stripped = " ".join(_EMPTY_BRACKETS.sub(" ", _PLACEHOLDER.sub(" ", stripped)).split())
+        greeting = _GREETING.match(stripped)
+        if greeting:
+            stripped = stripped[greeting.end():].strip()
+            stripped = stripped[:1].upper() + stripped[1:]
+        if not re.search(r"[^\W\d_]{2}|[€$]|\d{5}", stripped):  # "96", "|", rows of dashes
+            continue
+        same = _same(stripped)
+        if len(same) >= 12 and same in seen:
+            continue
+        seen.add(same)
+        lines.append(stripped)
+    parts: list[str] = []
+    for index, line in enumerate(lines):
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        # a lone word before a new sentence is logo text, a table head or a button; before a small letter
+        # it belongs to that sentence (a name on its own line)
+        if re.fullmatch(r"[\w&'-]{1,20}", line) and (not following or following[:1].isupper()):
+            continue
+        # a short line before a capital is a headline: end it, or it runs into the next sentence
+        if len(line) < 45 and following[:1].isupper() and line[-1] not in ".,:;!?-":
+            line += "."
+        parts.append(line)
+    sentences: list[str] = []
+    known: set[str] = set()
+    for sentence in re.split(r"(?<=[.!?…]) ", " ".join(parts)):
+        same = _same(sentence)
+        if _BOILERPLATE.search(sentence) or (len(same) >= 12 and same in known):
+            continue
+        known.add(same)
+        sentences.append(sentence)
+    flat = mask_ibans_in(mask_codes(" ".join(sentences), subject)).replace("[code]", "…")
     if len(flat) <= EXCERPT_CHARS:
         return flat
     return flat[:EXCERPT_CHARS].rsplit(" ", 1)[0] + " …"
+
+
+def sender_text(name: str, address: str) -> str:
+    """The sender's name; the domain follows only when the name does not already say it (that is when it
+    tells something, e.g. 'PayPal' writing from another domain)."""
+    if not address:
+        return name or "?"
+    if not name:
+        return address
+    domain = address.rsplit("@", 1)[-1].lower()
+    labels = domain.split(".")
+    main = labels[-2] if len(labels) > 1 else domain
+    words = [w for w in re.split(r"\W+", name.lower()) if w]
+    if main in words or "".join(words) == main.replace("-", ""):
+        return name
+    return f"{name} ({domain})"
 
 
 def important(message: MessageMeta) -> bool:
@@ -238,6 +302,13 @@ class MailPoller:
                     lines.append(t["more"].format(n=len(messages) - DETAIL_PER_ACCOUNT))
         return lines
 
+    def _short_account(self, name: str) -> str:
+        """The part before the @ of the account address, when it names one account only."""
+        full = self.account_label(name)
+        short = full.split("@", 1)[0]
+        others = [v.split("@", 1)[0] for k, v in self._labels.items() if k != name]
+        return full if short in others else short
+
     def _rich_lines(self, found: list[tuple[str, list[MessageMeta]]]) -> list[str]:
         """Per mail: how urgent (fixed rules), who, what, and the start of the text; the urgent ones first."""
         language = "de" if self.config.language == "de" else "en"
@@ -254,24 +325,29 @@ class MailPoller:
             signals = [s for s in item.get("signals") or [] if isinstance(s, str)]
             category = classify(m.subject, is_list=m.is_list, is_auto=m.is_auto)
             level, reason = urgency(m.subject, "" if text == UNREAD_TEXT else text, category, signals, today)
-            if reason[:1].isdigit():
-                reason = words["due"].format(reason=reason)
-            elif reason == category:
-                reason = label(category, self.config.language)
-            head = words[level] if level == "check" else f"{words[level]} ({reason})"
+            head = words[level]
+            if level == "check":
+                head += f", {words['odd']}"
+            elif reason[:1].isdigit():
+                head += f", {words['due'].format(reason=reason)}"
+            elif level == "now":
+                head += f", {reason}"
             name = clean_line(mask_codes(m.from_name or ""), 40)
-            sender = f"{name} <{m.from_addr}>" if name and m.from_addr else (m.from_addr or name or "?")
+            # a suspicious mail shows the whole address: that is what to check
+            sender = (f"{name} <{m.from_addr}>" if level == "check" and name and m.from_addr
+                      else sender_text(name, m.from_addr or ""))
+            subject = _SUBJECT_LABEL.sub("", mask_codes(m.subject)).replace("[code]", "…")
             start = excerpt(text, m.subject)
             if start and (category == "confidential" or SECRET_WORDS.search(start)):
                 start = words["hidden"]
-            lines = [defang_domains(f"▸ {head} · {self.account_label(m.account)}"),
-                     defang_domains(f"{sender}: {mask_codes(m.subject)}")]
+            account = words["to"].format(account=self._short_account(m.account))
+            lines = ["", soft_defang(f"{head}: {sender} ({account})"), soft_defang(subject)]
             if start:
-                lines.append(defang_domains(start))
+                lines.append(soft_defang(start))
             entries.append((URGENCY_ORDER.index(level), lines))
         out = [line for _, lines in sorted(entries, key=lambda e: e[0]) for line in lines]
         if total > len(shown):
-            out.append(_texts(self.config.language)["more"].format(n=total - len(shown)))
+            out += ["", _texts(self.config.language)["more"].format(n=total - len(shown))]
         return out
 
     def _push_paused(self, stamp: str | None, state: dict) -> bool:
