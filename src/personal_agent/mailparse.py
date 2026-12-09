@@ -228,6 +228,21 @@ def _host_marker(raw: str) -> str:
     return f"[link: {host}]" if host else "[link]"
 
 
+IBAN_LENGTHS = {"DE": 22, "AT": 20, "CH": 21, "NL": 18, "BE": 16, "FR": 27, "IT": 27, "ES": 24, "LU": 20,
+                 "PL": 28, "CZ": 24, "DK": 18, "SE": 24, "NO": 15, "FI": 18, "IE": 22, "GB": 22, "PT": 25,
+                 "LI": 21, "HU": 28, "SK": 24, "SI": 19, "HR": 21, "RO": 24, "BG": 22, "GR": 27, "LT": 20,
+                 "LV": 21, "EE": 20, "MT": 31, "CY": 28, "IS": 26}
+
+
+def iban_ok(iban: str) -> bool:
+    """Length per country (where known) and the mod-97 check sum."""
+    if IBAN_LENGTHS.get(iban[:2], 0) not in (0, len(iban)) or not 15 <= len(iban) <= 34:
+        return False
+    rearranged = iban[4:] + iban[:4]
+    digits = "".join(str(int(c, 36)) for c in rearranged)
+    return int(digits) % 97 == 1
+
+
 def reduce_links(text: str) -> str:
     """Every URL becomes '[link: <host>]' and every long token-like run with a digit '[code]'."""
     saved: list[str] = []
@@ -241,8 +256,6 @@ def reduce_links(text: str) -> str:
     text = _URL_BARE.sub(lambda m: keep(_host_marker(m.group())), text)
     # Valid IBANs stay: the payment guard must see them (audit T-01). Only with a valid check sum, so a
     # voucher or recovery code that merely looks like one is still masked (review 02.12.2026).
-    from .mailtriage import iban_ok  # late: mailtriage is the IBAN authority, no import cycle
-
     def keep_iban(run: str) -> bool:  # "DE89-3704-…" too: _TOKEN takes dashes into the run (review 2, A3)
         compact = run.replace("-", "").upper()
         return bool(_IBAN_SHAPE.fullmatch(compact)) and iban_ok(compact)
