@@ -74,7 +74,7 @@ def test_send_pin_entries_need_level3_and_the_one_time_page():
     assert entry is not None and entry.send_pin and entry.secret is None
 
 
-def test_the_page_asks_for_the_send_pin_and_keeps_it_only_after_the_approval_pin():
+def test_a_send_needs_the_send_code_only_and_keeps_it_once():
     inbox, _, _ = make_inbox()
     entry = inbox.register("mail_send", 3, SUMMARY, 120, send_pin=True)
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN) == "need_send_pin"
@@ -82,9 +82,8 @@ def test_the_page_asks_for_the_send_pin_and_keeps_it_only_after_the_approval_pin
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN, "12345") == "need_send_pin"
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN, "24681357") == "need_send_pin"
     assert entry.state == "pending" and entry.secret is None
-    assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "000000", SPIN) == "bad_pin"
-    assert entry.secret is None
-    assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN, f" {SPIN} ") == "ok"
+    # no approval PIN (MB554): the mail worker checks the send code itself
+    assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "", f" {SPIN} ") == "ok"
     assert entry.state == "allowed"
     assert SPIN not in repr(entry)
     assert inbox.take_secret(entry) == SPIN

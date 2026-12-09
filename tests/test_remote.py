@@ -515,7 +515,7 @@ def test_level3_wrong_pin_three_times_denies(served):
     for _ in range(2):
         assert http("POST", url, form(csrf=csrf, decision="allow", confirm="confirm", pin="999999"), FORM)[0] == 200
     code, _, page = http("POST", url, form(csrf=csrf, decision="allow", confirm="confirm", pin="999999"), FORM)
-    assert code == 403 and "Too many wrong PINs" in page
+    assert code == 403 and "Too many wrong entries" in page
     assert state_of(served, approval_id) == (200, "denied")
 
 

@@ -387,7 +387,10 @@ path explicitly. The Discord setup:
    confidential notes) to `127.0.0.1:8787`. Never forward `/internal/` or `/escalate`; prefer
    tailnet-only access over a public URL.
 3. Set `PA_APPROVAL_PIN` (at least 6 digits). Level 3 needs the typed `confirm` **and** this PIN on the
-   page; three wrong PINs deny the request.
+   page; three wrong PINs deny the request. With the [hardened mail worker](#hardened-mail-worker-needed-for-sending) the page
+   asks for the 6-digit code from your authenticator app instead (checked by the worker, `serve` never holds
+   the secret); a mail send asks for that code only. `PA_APPROVAL_CODE=off` goes back to the PIN when the
+   worker is broken; mail sending needs the code in any case.
 4. Run `personal-agent serve` (same `PA_API_TOKEN`), then `personal-agent chat --remote-approvals`.
 
 Each link and each button works once and expires shortly before `PA_APPROVAL_TIMEOUT_S`. Expired,
@@ -398,7 +401,8 @@ notices or prompts are sent per ten minutes (console approvals and Telegram turn
 |---|---|---|
 | `PA_DISCORD_WEBHOOK` | – | Discord webhook URL (`https://discord.com/api/webhooks/...`), never logged |
 | `PA_PUBLIC_APPROVAL_URL` | – | base URL of the approval page and of confidential note links, `https://` is added if missing; needs `PA_DISCORD_WEBHOOK`, `PA_TELEGRAM_TOKEN` or `PA_APPROVAL_PIN` |
-| `PA_APPROVAL_PIN` | – | PIN for level-3 approvals on the page and over Telegram, and for reading confidential notes; required when remote approvals or `PA_TELEGRAM_TOKEN` are set; choose one that differs from `PA_CALL_PIN` |
+| `PA_APPROVAL_PIN` | – | PIN for level-3 approvals on the page (unless the authenticator code replaces it) and over Telegram, and for reading confidential notes; required when remote approvals or `PA_TELEGRAM_TOKEN` are set; choose one that differs from `PA_CALL_PIN` |
+| `PA_APPROVAL_CODE` | `on` | with `PA_MAIL_WORKER_SERVICE=on`, level-3 approvals on the page ask for the authenticator code instead of the PIN; `off` brings the PIN back. Five wrong codes in a row lock the code (and sending) until `install_mail_worker.sh unlock` |
 | `PA_TRUSTED_CLIENTS` | – | extra private networks allowed on `/escalate` and `/internal/`, e.g. `172.17.0.1/32` when `serve` runs in a container (host clients then arrive from the bridge gateway and otherwise get 404) |
 
 **Confidential notes.** A script or session on the same machine can hand `serve` a short text that
@@ -857,8 +861,9 @@ process of your user could read the passwords too. The hardened setup moves them
   user (checked with `SO_PEERCRED`). `serve`, the CLI and `pa-mail` just connect to the socket: no sudo, and `serve`
   keeps `NoNewPrivileges`. The service runs sandboxed (read-only system, no home, its own `/tmp`, no capabilities,
   a system-call filter) and ends at the latest 210 seconds after it started;
-- only this worker can send, and only with the send code typed on the approval page. Five wrong send codes in a row
-  lock sending until `unlock`.
+- only this worker can send, and only with the code from your authenticator app, typed on the approval page. The same
+  code answers every other level-3 approval (its `verify` command only checks it). Five wrong codes in a row lock
+  both until `unlock`.
 
 Set it up from the repository, as your own user with sudo (only committed module files are installed):
 

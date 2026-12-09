@@ -41,12 +41,13 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import signal
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from .config import Config, ConfigError
 from .conversation import Call, CallRegistry
@@ -80,6 +81,7 @@ INTERNAL_PREFIX = "/internal/approvals"
 NOTE_PREFIX = "/note/"
 NOTES_PATH = "/internal/notes"
 MAIL_SEND_PATH = "/internal/mail-send"
+CODE_CHECK_TIMEOUT_S = 10
 CHAT_PATH = "/chat"
 TAILNET_IDENTITY = "tailscale-user-login"  # set by tailscale serve for tailnet traffic, never for Funnel
 PAGE_HEADERS = {
@@ -96,6 +98,28 @@ PAGE_HEADERS = {
 
 def _page_text(language: str, key: str) -> str:
     return TEXTS.get(language, TEXTS["en"])[key]
+
+
+def _code_check(config: Config) -> "Callable[[str], str] | None":
+    """The authenticator code for level-3 approvals, checked by the mail worker (the secret stays there)."""
+    if not config.approval_code:
+        return None
+    from .mail import WorkerError, worker_client
+
+    client = worker_client(config)
+
+    def check(code: str) -> str:
+        try:
+            response = client.call("verify", {"pin": code}, timeout_s=CODE_CHECK_TIMEOUT_S)
+        except WorkerError as exc:
+            return exc.code
+        if response["ok"]:
+            return "ok"
+        errors = response.get("errors")
+        error = errors[0].get("code") if errors and isinstance(errors[0], dict) else None
+        return error if isinstance(error, str) and re.fullmatch(r"[a-z_]{1,24}", error) else "protocol"
+
+    return check
 
 
 class Agent:
@@ -121,6 +145,7 @@ class Agent:
                 on_final=telegram.on_final if telegram is not None else None,
                 state_dir=config.state_dir,
                 ntfy=self._approval_ntfy(config),
+                code_check=_code_check(config),
             )
         self.approvals = approvals
         # Confidential notes (confidential.py): wrong PINs count toward the approval page's lockout.
@@ -657,20 +682,20 @@ class Handler(BaseHTTPRequestHandler):
                                 field("send_pin"))
         if outcome == "ok":
             self._html(200, render_message(_page_text(language, "approved" if decision == "allow" else "denied"), language))
-        elif outcome in ("need_confirm", "need_send_pin", "bad_pin"):
+        elif outcome in ("need_confirm", "need_send_pin", "need_code", "bad_pin", "bad_code", "code_unavailable"):
             entry = inbox.get(approval_id)
             if entry is None:
                 self._not_found_page()
                 return
             if outcome == "need_confirm":
                 error = _page_text(language, "need_confirm").format(word=CONFIRM_WORD)
-            elif outcome == "need_send_pin":
-                error = _page_text(language, "need_send_pin")
+            elif outcome in ("bad_pin", "bad_code"):
+                error = _page_text(language, outcome).format(left=inbox.pin_attempts_left(entry))
             else:
-                error = _page_text(language, "bad_pin").format(left=inbox.pin_attempts_left(entry))
+                error = _page_text(language, outcome)
             self._html(200, render_page(entry, language, error))
-        elif outcome == "locked":
-            self._html(403, render_message(_page_text(language, "locked"), language))
+        elif outcome in ("locked", "code_locked"):
+            self._html(403, render_message(_page_text(language, outcome), language))
         elif outcome == "bad_csrf":
             self._html(403, render_message(_page_text(language, "rejected"), language))
         elif outcome == "bad_request":

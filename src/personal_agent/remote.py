@@ -81,13 +81,18 @@ TEXTS = {
         "pin": "Approval PIN",
         "send_pin": "Send code (6 digits from your authenticator app; only the mail worker checks it)",
         "need_send_pin": "Type the current send code (6 digits from your authenticator app) to send this mail.",
+        "code": "Code (6 digits from your authenticator app; only the mail worker checks it)",
+        "need_code": "Type the current code (6 digits from your authenticator app).",
+        "bad_code": "Wrong or already used code. Wait for the next one. {left} attempt(s) left.",
+        "code_locked": "Locked after too many wrong codes. Unlock it in the terminal (install_mail_worker.sh unlock).",
+        "code_unavailable": "The code could not be checked (mail worker up to date and a code set up?). Nothing was approved.",
         "allow": "Allow",
         "deny": "Deny",
         "need_confirm": 'Type "{word}" to allow this level-3 action.',
         "bad_pin": "Wrong PIN. {left} attempt(s) left.",
         "approved": "Approved. You can close this page.",
         "denied": "Denied. You can close this page.",
-        "locked": "Too many wrong PINs. The request was denied.",
+        "locked": "Too many wrong entries. The request was denied.",
         "invalid": "This approval link is unknown, expired or already used.",
         "rejected": "Request rejected.",
     },
@@ -99,13 +104,18 @@ TEXTS = {
         "pin": "Freigabe-PIN",
         "send_pin": "Sende-Code (6 Ziffern aus der Authenticator-App; prüft nur der Mail-Worker)",
         "need_send_pin": "Bitte den aktuellen Sende-Code (6 Ziffern aus der Authenticator-App) eingeben, um diese Mail zu senden.",
+        "code": "Code (6 Ziffern aus der Authenticator-App; prüft nur der Mail-Worker)",
+        "need_code": "Bitte den aktuellen Code (6 Ziffern aus der Authenticator-App) eingeben.",
+        "bad_code": "Code falsch oder schon benutzt. Bitte den nächsten abwarten. Noch {left} Versuch(e).",
+        "code_locked": "Nach zu vielen falschen Codes gesperrt. Im Terminal entsperren (install_mail_worker.sh unlock).",
+        "code_unavailable": "Der Code konnte nicht geprüft werden (Mail-Worker aktuell und Code eingerichtet?). Nichts wurde freigegeben.",
         "allow": "Erlauben",
         "deny": "Ablehnen",
         "need_confirm": 'Für Stufe 3 bitte "{word}" eingeben.',
         "bad_pin": "Falsche PIN. Noch {left} Versuch(e).",
         "approved": "Erlaubt. Die Seite kann geschlossen werden.",
         "denied": "Abgelehnt. Die Seite kann geschlossen werden.",
-        "locked": "Zu viele falsche PINs. Die Anfrage wurde abgelehnt.",
+        "locked": "Zu viele falsche Eingaben. Die Anfrage wurde abgelehnt.",
         "invalid": "Dieser Freigabe-Link ist unbekannt, abgelaufen oder schon benutzt.",
         "rejected": "Anfrage abgewiesen.",
     },
@@ -418,6 +428,8 @@ class PendingApproval:
     # checks. It stays in memory until take_secret hands it out once; only the page can carry it.
     send_pin: bool = False
     secret: str | None = field(default=None, repr=False)
+    code: bool = False      # level 3: the authenticator code (mail worker) instead of the PIN
+    checking: bool = False  # a code check is running: a second tap never burns a second try
 
 
 class ApprovalInbox:
@@ -443,7 +455,9 @@ class ApprovalInbox:
         on_final: Callable[[PendingApproval], None] | None = None,
         state_dir: Path | None = None,
         ntfy: "NtfyClient | None" = None,
+        code_check: Callable[[str], str] | None = None,
     ) -> None:
+        self._code_check = code_check  # "ok" or a mail-worker error code; None: level 3 asks for the PIN
         self.notifier = notifier
         self.ntfy = ntfy  # the own ntfy topic: notice plus page link, a tap opens the page (MB356 2b)
         self.public_base = public_base.rstrip("/") if public_base else None
@@ -540,7 +554,7 @@ class ApprovalInbox:
         lifetime = min(timeout_s, self.max_timeout_s) - EXPIRY_MARGIN_S
         if level not in (Level.WRITE, Level.DANGER) or lifetime <= 0:
             return None
-        if level == Level.DANGER and not self._pin:
+        if level == Level.DANGER and not (self._pin or send_pin or self._code_check is not None):
             log.warning("level-3 remote approval refused: PA_APPROVAL_PIN is not set")
             return None
         if level == Level.DANGER and self.lockout.disabled():
@@ -583,6 +597,8 @@ class ApprovalInbox:
                 context=bool(context),
                 sequence=self._sequence,
                 send_pin=bool(send_pin),
+                code=bool(self._code_check is not None and level == Level.DANGER and not send_pin
+                          and via in PAGE_ROUTES),
             )
             if via == "telegram":
                 entry.approve_token = secrets.token_urlsafe(CALLBACK_TOKEN_BYTES)
@@ -647,9 +663,12 @@ class ApprovalInbox:
 
     def resolve(self, approval_id: str, csrf: str, decision: str, confirm: str = "", pin: str = "",
                 send_pin: str = "") -> str:
-        """ok | invalid | bad_csrf | bad_request | need_confirm | need_send_pin | bad_pin | locked."""
+        """ok | invalid | bad_csrf | bad_request | need_confirm | need_send_pin | need_code | bad_pin | bad_code |
+        locked | code_locked | code_unavailable. send_pin carries the authenticator code for both."""
         with self._lock:
             outcome = self._resolve(approval_id, csrf, decision, confirm, pin, send_pin)
+        if outcome == "check_code":
+            outcome = self._verify_code(approval_id, send_pin.strip())
         outcome = self._count_wrong_pin(approval_id, outcome)
         self._drain()
         return outcome
@@ -718,10 +737,10 @@ class ApprovalInbox:
 
         When this wrong PIN disables level-3 remote approvals, the request is denied at once.
         """
-        if outcome not in ("bad_pin", "locked"):
+        if outcome not in ("bad_pin", "bad_code", "locked"):
             return outcome
         disabled = self.lockout.record_wrong(lockout=outcome == "locked")
-        if outcome == "bad_pin" and disabled:
+        if outcome != "locked" and disabled:
             with self._lock:
                 entry = self._entries.get(approval_id)
                 if entry is not None and entry.state == "pending":
@@ -729,6 +748,40 @@ class ApprovalInbox:
                     self._finish(entry, "denied")
             return "locked"
         return outcome
+
+    def _verify_code(self, approval_id: str, code: str) -> str:
+        """The mail worker's check of an authenticator code, outside the inbox lock: it may take seconds."""
+        assert self._code_check is not None
+        try:
+            result = self._code_check(code)
+        except Exception as exc:  # noqa: BLE001 - an unchecked code never allows anything
+            log.warning("approval code check failed: %s", type(exc).__name__)
+            result = "unavailable"
+        with self._lock:
+            entry = self._entries.get(approval_id)
+            if entry is None:
+                return "invalid"
+            entry.checking = False
+            self._expire(entry, self.clock())
+            if entry.state != "pending":
+                return "invalid"
+            if result == "ok":
+                self._finish(entry, "allowed")
+                return "ok"
+            if result == "pin_required":
+                return "need_code"
+            if result == "pin_locked":
+                self._finish(entry, "denied")
+                return "code_locked"
+            if result == "pin_wrong":
+                entry.pin_attempts += 1
+                log.warning("approval %s: wrong code", entry.id[:6])
+                if entry.pin_attempts >= MAX_PIN_ATTEMPTS:
+                    self._finish(entry, "denied")
+                    return "locked"
+                return "bad_code"
+            log.warning("approval %s: the code could not be checked (%s)", entry.id[:6], result[:24])
+            return "code_unavailable"
 
     def take_secret(self, entry: PendingApproval) -> str | None:
         """The send code typed with an allowed send approval, handed out once and then wiped."""
@@ -776,21 +829,28 @@ class ApprovalInbox:
         if entry.level >= Level.DANGER:
             if confirm.strip().lower() != CONFIRM_WORD:
                 return "need_confirm"
-            if entry.send_pin and not SEND_PIN_RE.fullmatch(send_pin.strip()):
-                return "need_send_pin"  # only its form here: the mail worker checks and counts it
+            if (entry.send_pin or entry.code) and not SEND_PIN_RE.fullmatch(send_pin.strip()):
+                # only its form here: the mail worker checks and counts it
+                return "need_send_pin" if entry.send_pin else "need_code"
             if self.lockout.disabled():
                 self._finish(entry, "denied")
                 return "invalid"
-            expected = self._pin or ""
-            if not expected or not hmac.compare_digest(pin.strip().encode("utf-8"), expected.encode("utf-8")):
+            if entry.send_pin:
+                # Sending needs the send code only: the mail worker checks it and locks after five wrong ones.
+                # A fixed PIN next to it adds nothing (MB554).
+                entry.secret = send_pin.strip()
+            elif entry.code:
+                if entry.checking:
+                    return "invalid"  # like a second tap after the decision
+                entry.checking = True
+                return "check_code"
+            elif not self._pin or not hmac.compare_digest(pin.strip().encode("utf-8"), self._pin.encode("utf-8")):
                 entry.pin_attempts += 1
                 log.warning("approval %s: wrong PIN", entry.id[:6])
                 if entry.pin_attempts >= MAX_PIN_ATTEMPTS:
                     self._finish(entry, "denied")
                     return "locked"
                 return "bad_pin"
-            if entry.send_pin:
-                entry.secret = send_pin.strip()
         self._finish(entry, "allowed")
         return "ok"
 
@@ -1002,15 +1062,14 @@ def render_page(p: PendingApproval, language: str = "en", error: str | None = No
         f'<input type="hidden" name="csrf" value="{html.escape(p.csrf, quote=True)}">',
     ]
     if level >= Level.DANGER:
-        form += [
-            f'<p><label>{html.escape(t["confirm"].format(word=CONFIRM_WORD))}<br>'
-            '<input name="confirm" autocomplete="off" autocapitalize="none" spellcheck="false"></label></p>',
-            f'<p><label>{html.escape(t["pin"])}<br>'
-            '<input name="pin" type="password" inputmode="numeric" autocomplete="off"></label></p>',
-        ]
-        if p.send_pin:
-            form.append(f'<p><label>{html.escape(t["send_pin"])}<br>'
-                        '<input name="send_pin" type="password" inputmode="numeric" autocomplete="off"></label></p>')
+        form.append(f'<p><label>{html.escape(t["confirm"].format(word=CONFIRM_WORD))}<br>'
+                    '<input name="confirm" autocomplete="off" autocapitalize="none" spellcheck="false"></label></p>')
+        if p.send_pin or p.code:
+            name, label = "send_pin", t["send_pin"] if p.send_pin else t["code"]
+        else:
+            name, label = "pin", t["pin"]
+        form.append(f'<p><label>{html.escape(label)}<br>'
+                    f'<input name="{name}" type="password" inputmode="numeric" autocomplete="off"></label></p>')
     form += [
         f'<p><button name="decision" value="allow">{html.escape(t["allow"])}</button>'
         f'<button name="decision" value="deny">{html.escape(t["deny"])}</button></p>',

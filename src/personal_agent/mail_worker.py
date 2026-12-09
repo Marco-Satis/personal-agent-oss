@@ -162,7 +162,7 @@ ERROR_CODES = frozenset((
     "sort_folder_changed", "send_disabled", "no_starttls", "rejected", "uncertain", "no_auth", "not_a_reply",
     "pin_required", "pin_wrong", "pin_locked",
 ))
-COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send")
+COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send", "verify")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
 FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
@@ -1842,6 +1842,15 @@ def _review(request: dict, config: ConnectorConfig, deadline: Deadline, today: d
     return {"ok": not errors, "errors": errors, **result}
 
 
+def _verify(request: dict, send_pin: SendCode | None) -> dict:
+    """Checks one authenticator code and does nothing else (no connection): serve asks for it on level-3
+    approvals, so the secret stays with this process. Counts and locks like `send`."""
+    if send_pin is None:
+        raise WorkerFailure("send_disabled")
+    send_pin.check(request.get("pin"))
+    return {"ok": True, "errors": []}
+
+
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
            clock=time.monotonic, send_pin: SendCode | None = None) -> dict:
     """One request -> one response dict (protocol, ok, errors, ...). send_pin is set only in the hardened
@@ -1866,6 +1875,8 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
             body = _draft(request, config, deadline)
         elif command == "send":
             body = _send(request, config, deadline, send_pin)
+        elif command == "verify":
+            body = _verify(request, send_pin)
         elif command == "sort":
             body = _sort(request, config, deadline)
         elif command == "unsort":
