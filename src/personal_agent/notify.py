@@ -8,7 +8,8 @@ Kinds of notices:
   task_done  task counts, optionally ids and titles (coordinator.TaskNotifier)
   info       fixed operational notices (e.g. the morning brief gave up for today)
   mail       new important mail and paused mail accounts (mailpoll.py); counts and the
-             account address, sender and subject only with PA_MAIL_PUSH=detail
+             account address, sender and subject only with PA_MAIL_PUSH=detail or full,
+             mail text only with full and only on ntfy
   security   web app security notices (web/listener.py): sign-in, passkey added or removed,
              signed out everywhere, recovery code used, sensitive settings changed
 
@@ -433,12 +434,14 @@ def rhythm_notice(title: str, lines: list[str]) -> Callable[[Target], str]:
     return build
 
 
-def mail_notice(title: str, lines: list[str]) -> Callable[[Target], str]:
+def mail_notice(title: str, lines: list[str], rich: list[str] | None = None) -> Callable[[Target], str]:
     """A mail push (mailpoll.py): a fixed title with numbers and the account address; every line
     (addresses, and with PA_MAIL_PUSH=detail senders and subjects from mail) is made inert per channel."""
     def build(target: Target) -> str:
         inert = getattr(target, "inert", None)
-        shown = [inert(line, 200) if inert else line[:200] for line in lines[:12]]
+        # rich (PA_MAIL_PUSH=full, with mail text) goes to your own ntfy topic only; others get the short lines
+        chosen, width, count = (rich, 420, 24) if rich and getattr(target, "name", "") == "ntfy" else (lines, 200, 12)
+        shown = [inert(line, width) if inert else line[:width] for line in chosen[:count]]
         return "\n".join([title, *shown])
 
     return build

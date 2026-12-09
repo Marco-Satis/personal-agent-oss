@@ -261,7 +261,7 @@ TASK_DISCORD_MODES = ("off", "counts")
 TASK_DETAIL_MODES = ("counts", "title")
 TELEGRAM_TASK_MODES = ("queue", "off")
 MAIL_TELEGRAM_MODES = ("off", "counts", "subjects", "full")
-MAIL_PUSH_MODES = ("off", "count", "detail")
+MAIL_PUSH_MODES = ("off", "count", "detail", "full")
 _KEEP_SENDER_RE = re.compile(r"(?:[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64})?@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _TRUE = ("1", "true", "yes", "on")
 _FALSE = ("0", "false", "no", "off")
@@ -406,7 +406,7 @@ class Config:
     approval_code: bool = False
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
-    mail_push: str = "count"  # PA_MAIL_PUSH: off | count (number and account) | detail (plus sender, subject)
+    mail_push: str = "count"  # PA_MAIL_PUSH: off | count | detail (plus sender, subject) | full (plus urgency, text)
 
     def route(self, kind: str) -> tuple[str, ...] | None:
         """The explicit PA_NOTIFY_<KIND> channels, or None for the default rule (notify.resolve_route)."""
@@ -638,7 +638,7 @@ class Config:
             raise ConfigError("PA_MAIL_POLL_MIN must be 0 (off) or between 5 and 60 minutes")
         mail_push = (_env("PA_MAIL_PUSH", "count") or "count").lower()
         if mail_push not in MAIL_PUSH_MODES:
-            raise ConfigError("PA_MAIL_PUSH must be 'off', 'count' or 'detail'")
+            raise ConfigError("PA_MAIL_PUSH must be 'off', 'count', 'detail' or 'full'")
         web_port = _env_int("PA_WEB_PORT", 8788)
         if not 1 <= web_port <= 65535:
             raise ConfigError("PA_WEB_PORT must be between 1 and 65535")

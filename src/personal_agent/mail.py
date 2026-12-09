@@ -2038,6 +2038,39 @@ class MailService:
         assert meta is not None and item is not None
         return self._render_show(meta, item, chars, telegram), False
 
+    def previews(self, metas: list[MessageMeta], chars: int = 1500) -> dict:
+        """Body items for the push (PA_MAIL_PUSH=full), keyed by mail, in one worker call; empty on any
+        problem: the push then goes out without the text."""
+        paused = self._paused_now()
+        if not metas or self.problem or self.worker is None or paused is None:
+            return {}
+        metas = [m for m in metas if m.account not in paused]
+        if not metas:
+            return {}
+        payload = {"items": [{"account": m.account, "folder": m.folder, "uidvalidity": m.uidvalidity, "uid": m.uid}
+                             for m in metas], "body_chars": chars, "forbidden_roots": self.forbidden_roots()}
+        try:
+            if not self.cache.reserve("poll")[0]:
+                return {}
+            response = self.worker.call("bodies", payload)
+        except (WorkerError, OSError, TimeoutError) as exc:
+            log.warning("mail push: text not read (%s)", type(exc).__name__)
+            return {}
+        wanted = {tuple(m.key) for m in metas}
+        items = response.get("items")
+        found = {}
+        for item in items if isinstance(items, list) else ():
+            if not isinstance(item, dict) or not isinstance(item.get("ref_key"), list):
+                continue
+            key = tuple(item["ref_key"])
+            if key not in wanted:
+                continue
+            if "error" not in item:
+                found[key] = item
+            elif _code(item.get("error")) in PAUSE_CODES:
+                self._note_login(key[0], _code(item.get("error")))
+        return found
+
     def _fetch(self, ref: str, channel: str, chars: int) -> tuple[MessageMeta | None, dict | None, str | None]:
         """(meta, body item, error text) for one cached mail, through the worker."""
         meta = self.cache.find(ref)

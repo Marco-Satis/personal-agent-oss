@@ -9,7 +9,8 @@ After each check it sends at most two kinds of push (notice kind "mail", ntfy by
 - new important mail: unread mail in INBOX that arrived since the poller last looked and whose subject
   falls into an important category (call back, deadline, payment, complaint, request, confidential).
   PA_MAIL_PUSH=count says how many per account and their categories; detail adds sender and subject
-  (one-time codes masked, made inert per channel); off sends none. The first check of an account only
+  (one-time codes masked, made inert per channel); full adds an urgency from fixed rules and the start of
+  the text, on ntfy only; off sends none. The first check of an account only
   notes where INBOX stands, so switching the poller on never floods the phone with old mail.
 - a paused account: once per pause, "mail access expired, renew the mail config file". The pause ends
   when the file changes (renewed password), so a new pause pushes again.
@@ -22,14 +23,16 @@ no channel is tried again after the next check. Nothing here changes the mailbox
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
+from datetime import date
 from typing import TYPE_CHECKING, Callable
 
 from .mail import CacheView, MailService, MessageMeta, config_stamp
 from .mailconfig import NAME_RE
 from .mailparse import clean_line, mask_codes
-from .mailtriage import IMPORTANT, classify, label
+from .mailtriage import IMPORTANT, classify, label, mask_ibans_in, urgency
 from .notify import defang_domains, mail_notice
 from .statefiles import read_private_json, write_private_json
 
@@ -44,6 +47,20 @@ POLL_STATE_CAP = 64 * 1024
 POLL_STATE_VERSION = 1
 DETAIL_PER_ACCOUNT = 5  # PA_MAIL_PUSH=detail: senders and subjects listed per account and push
 FIRST_DELAY_S = 30.0  # serve starts first, then the first check
+RICH_MAILS = 6          # PA_MAIL_PUSH=full: mails with text per push
+EXCERPT_CHARS = 300
+UNREAD_TEXT = "(could not read this mail)"
+# a push shows on a locked screen: no text of mail about logins (the category, or these words in the excerpt)
+SECRET_WORDS = re.compile(r"passwor[td]|kennwort|zugangsdaten|einmalcode|einmalpasswort|sicherheitscode|"
+                          r"verification code|one-time|recovery (code|key)|\bTAN\b", re.IGNORECASE)
+URGENCY = {
+    "en": {"check": "CHECK FIRST (sender or text looks odd)", "now": "NOW", "soon": "SOON", "wait": "CAN WAIT",
+           "due": "due {reason}", "hidden": "(text not shown here: logins or confidential)"},
+    "de": {"check": "ERST PRÜFEN (Absender oder Text auffällig)", "now": "JETZT", "soon": "BALD",
+           "wait": "KANN WARTEN", "due": "Frist {reason}",
+           "hidden": "(Text hier nicht angezeigt: Zugangsdaten oder vertraulich)"},
+}
+URGENCY_ORDER = ("now", "check", "soon", "wait")
 
 TEXTS = {
     "en": {"new": "New important mail", "more": "… and {n} more", "in": "{n} in {account}",
@@ -81,6 +98,23 @@ def _clean_state(raw: object) -> dict:
         if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(stamp, str) and len(stamp) <= 100:
             state["paused"][name] = stamp
     return state
+
+
+def excerpt(text: str, subject: str) -> str:
+    """The start of a mail's own text for a push: no quoted lines or signature, codes masked, IBANs shortened."""
+    if text == UNREAD_TEXT:
+        return ""
+    kept = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "--":
+            break
+        if stripped and not stripped.startswith(">"):
+            kept.append(stripped)
+    flat = mask_ibans_in(mask_codes(" ".join(" ".join(kept).split()), subject))
+    if len(flat) <= EXCERPT_CHARS:
+        return flat
+    return flat[:EXCERPT_CHARS].rsplit(" ", 1)[0] + " …"
 
 
 def important(message: MessageMeta) -> bool:
@@ -177,8 +211,9 @@ class MailPoller:
         if found and self.config.mail_push != "off":
             # one channel that took the push is enough: a second one that is down must not repeat it
             # on the first every 5 minutes (review N2)
+            rich = self._rich_lines(found) if self.config.mail_push == "full" else None
             if not self.notifier.send_now("mail", mail_notice(_texts(self.config.language)["new"],
-                                                              self._new_lines(found)), need_all=False):
+                                                              self._new_lines(found), rich), need_all=False):
                 log.warning("mail poll: push about new mail not delivered; tried again after the next check")
                 return changed
         state["inbox"].update(marks)
@@ -194,7 +229,7 @@ class MailPoller:
                 counts[category] = counts.get(category, 0) + 1
             kinds = ", ".join(f"{label(c, self.config.language)} {n}" for c, n in sorted(counts.items()))
             lines.append(f"{t['in'].format(n=len(messages), account=self.account_label(name))} ({kinds})")
-            if self.config.mail_push == "detail":
+            if self.config.mail_push in ("detail", "full"):
                 for m in messages[-DETAIL_PER_ACCOUNT:]:
                     sender = m.from_addr or clean_line(mask_codes(m.from_name or ""), 40) or "?"
                     # sender and subject are written by others: no codes, no tappable domains (review N3)
@@ -202,6 +237,42 @@ class MailPoller:
                 if len(messages) > DETAIL_PER_ACCOUNT:
                     lines.append(t["more"].format(n=len(messages) - DETAIL_PER_ACCOUNT))
         return lines
+
+    def _rich_lines(self, found: list[tuple[str, list[MessageMeta]]]) -> list[str]:
+        """Per mail: how urgent (fixed rules), who, what, and the start of the text; the urgent ones first."""
+        language = "de" if self.config.language == "de" else "en"
+        words = URGENCY[language]
+        newest = [m for _, messages in found for m in messages[-DETAIL_PER_ACCOUNT:]]
+        total = sum(len(messages) for _, messages in found)
+        shown = newest[-RICH_MAILS:]
+        bodies = self.service.previews(shown)
+        today = date.fromtimestamp(self.clock())
+        entries = []
+        for m in shown:
+            item = bodies.get(tuple(m.key)) or {}
+            text = item.get("text") if isinstance(item.get("text"), str) else ""
+            signals = [s for s in item.get("signals") or [] if isinstance(s, str)]
+            category = classify(m.subject, is_list=m.is_list, is_auto=m.is_auto)
+            level, reason = urgency(m.subject, "" if text == UNREAD_TEXT else text, category, signals, today)
+            if reason[:1].isdigit():
+                reason = words["due"].format(reason=reason)
+            elif reason == category:
+                reason = label(category, self.config.language)
+            head = words[level] if level == "check" else f"{words[level]} ({reason})"
+            name = clean_line(mask_codes(m.from_name or ""), 40)
+            sender = f"{name} <{m.from_addr}>" if name and m.from_addr else (m.from_addr or name or "?")
+            start = excerpt(text, m.subject)
+            if start and (category == "confidential" or SECRET_WORDS.search(start)):
+                start = words["hidden"]
+            lines = [defang_domains(f"▸ {head} · {self.account_label(m.account)}"),
+                     defang_domains(f"{sender}: {mask_codes(m.subject)}")]
+            if start:
+                lines.append(defang_domains(start))
+            entries.append((URGENCY_ORDER.index(level), lines))
+        out = [line for _, lines in sorted(entries, key=lambda e: e[0]) for line in lines]
+        if total > len(shown):
+            out.append(_texts(self.config.language)["more"].format(n=total - len(shown)))
+        return out
 
     def _push_paused(self, stamp: str | None, state: dict) -> bool:
         """Once per pause: tell the owner which account needs a renewed password."""

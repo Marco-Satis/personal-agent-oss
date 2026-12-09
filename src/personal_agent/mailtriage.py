@@ -24,6 +24,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Iterable
 
@@ -139,6 +140,60 @@ def find_ibans(text: str) -> list[str]:
         if len(found) >= 10:
             break
     return found
+
+
+# --- how urgent, from fixed rules (PA_MAIL_PUSH=full) ------------------------------------------
+
+_NOW_WORDS = re.compile(r"(?<!\w)(heute noch|noch heute|bis heute|bis morgen|sofort|umgehend|dringend|unverzüglich|"
+                        r"innerhalb von 24 stunden|letzte mahnung|letzte erinnerung|sperrung|inkasso|vollstreckung|"
+                        r"urgent|immediately|within 24 hours|final notice)", re.IGNORECASE)
+_DUE_DATE = re.compile(r"(?:bis(?: zum)?|fällig(?: am| bis)?|frist[^.\d]{0,20}?|due(?: on| by)?)\s*:?\s*"
+                       r"(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})?", re.IGNORECASE)
+_SUSPICIOUS = ("name_domain", "mixed_script", "idn", "instructions", "hidden_text")
+_SOON = ("call", "deadline", "payment", "complaint")
+
+
+def _days_until(match: "re.Match[str]", today: date) -> int | None:
+    day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
+    try:
+        if year:
+            due = date(int(year) + (2000 if len(year) == 2 else 0), month, day)
+        else:
+            due = date(today.year, month, day)
+            if (due - today).days < -60:  # "bis 05.01." written in December means next year
+                due = date(today.year + 1, month, day)
+    except ValueError:
+        return None
+    return (due - today).days
+
+
+def urgency(subject: str, text: str, category: str, signals: Iterable[str], today: date) -> tuple[str, str]:
+    """(level, reason) with level "check", "now", "soon" or "wait". Fixed rules: a sender can make a mail look
+    urgent, but a suspicious one is "check", never "now". The reason is a date, a matched word or the category."""
+    if any(s in _SUSPICIOUS for s in signals):
+        return "check", "suspicious"
+    both = f"{subject}\n{text}"
+    for match in _DUE_DATE.finditer(both):
+        days = _days_until(match, today)
+        if days is not None and -3 <= days <= 10:
+            reason = f"{int(match.group(1)):02d}.{int(match.group(2)):02d}."
+            return ("now" if days <= 2 else "soon"), reason
+    word = _NOW_WORDS.search(both)
+    if word:
+        return "now", word.group(1).lower()
+    return ("soon" if category in _SOON else "wait"), category
+
+
+def mask_ibans_in(text: str) -> str:
+    """Every valid IBAN in running text shortened to country, check digits and the last four."""
+    def shorten(match: "re.Match[str]") -> str:
+        compact = re.sub(r"[ \u00a0-]", "", match.group(1).upper())
+        for end in range(min(len(compact), 34), 14, -1):  # a greedy match can swallow the next word
+            if iban_ok(compact[:end]):
+                return mask_iban(compact[:end]) + (" " + compact[end:] if compact[end:] else "")
+        return match.group(0)
+
+    return re.sub(_IBAN_CANDIDATE.pattern, shorten, text, flags=re.IGNORECASE)
 
 
 def mask_iban(iban: str) -> str:
