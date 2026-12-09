@@ -4,6 +4,7 @@ A fake SMTP server and a fake IMAP server run in-process on 127.0.0.1 with a tes
 test touches a real mail server or sends a real mail.
 """
 
+import dataclasses
 import json
 import time
 
@@ -12,12 +13,32 @@ import pytest
 from fake_imap import FakeIMAP, Folder, Msg
 from fake_smtp import FakeSMTP
 from mail_helpers import PASSWORD, USER, account, certs, plain  # noqa: F401 - certs is a fixture
-from personal_agent.mail_worker import COMMANDS, ERROR_CODES, handle
+from personal_agent.mail_worker import COMMANDS, ERROR_CODES, SendPin, handle, make_pin_record
 from personal_agent.mailconfig import MailConfigError, parse_connector_config
 
 ADDRESS = "me@example.org"
 VALIDITY = 1700000000
 ANSWERED = {"folder": "INBOX", "uidvalidity": VALIDITY, "uid": 1}
+PIN = "135790"
+_PINS: list = []  # the current test's SendPin (the hardened worker's PIN store, in tmp_path)
+
+
+def make_pins(root):
+    """A send-PIN store like the hardened setup's: record 0600 and counter directory 0700, both ours."""
+    state = root / "state"
+    state.mkdir(parents=True)
+    state.chmod(0o700)
+    record = root / "send-pin"
+    record.write_text(make_pin_record(PIN, iterations=1000) + "\n")
+    record.chmod(0o600)
+    return SendPin(record, state)
+
+
+@pytest.fixture(autouse=True)
+def pins(tmp_path):
+    _PINS[:] = [make_pins(tmp_path / "pin")]
+    yield _PINS[0]
+    _PINS.clear()
 
 
 def config_for(*accounts):
@@ -43,11 +64,11 @@ def sender_account(certs, imap):
     return make
 
 
-def send(cfg, deadline=20, **fields):
+def send(cfg, deadline=20, send_pin="hardened", **fields):
     request = {"protocol": 1, "command": "send", "deadline_s": deadline, "account": "work",
                "to": "alice@example.net", "subject": "Re: Budget", "body": "Thanks, done.",
-               "reply_to_mail": ANSWERED, **fields}
-    return handle(request, cfg, time.monotonic())
+               "reply_to_mail": ANSWERED, "pin": PIN, **fields}
+    return handle(request, cfg, time.monotonic(), send_pin=_PINS[0] if send_pin == "hardened" else send_pin)
 
 
 @pytest.fixture
@@ -164,8 +185,8 @@ def test_send_needs_a_valid_answered_mail(smtp, sender_account, answered):
     srv = smtp()
     fields = {} if answered is None else {"reply_to_mail": answered}
     request = {"protocol": 1, "command": "send", "deadline_s": 20, "account": "work", "to": "alice@example.net",
-               "subject": "Re: Budget", "body": "Thanks", **fields}
-    response = handle(request, config_for(sender_account(srv.port)), time.monotonic())
+               "subject": "Re: Budget", "body": "Thanks", "pin": PIN, **fields}
+    response = handle(request, config_for(sender_account(srv.port)), time.monotonic(), send_pin=_PINS[0])
     assert response["ok"] is False and response["errors"][0]["code"] == "bad_request" and srv.commands == []
 
 
@@ -266,7 +287,8 @@ def svc_config(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     (tmp_path / "state").mkdir()
     (tmp_path / "vault").mkdir()
-    return Config.from_env()
+    # the hardened worker (PA_MAIL_WORKER_SUDO) would force the /etc config: the switch is set on the result
+    return dataclasses.replace(Config.from_env(), mail_worker_sudo=True)
 
 
 def drafted(config, worker):

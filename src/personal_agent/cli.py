@@ -845,15 +845,14 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
 
 def _cmd_mail(config: Config, args: argparse.Namespace) -> int:
     """Check the mail setup: names, folders and switches, never a user, address, URL or password."""
-    from .mail import WorkerClient, WorkerError
-    from .mailconfig import file_problem
+    from .mail import WorkerError, worker_client, worker_problem
 
     if args.mail_command != "check":
         return _cmd_mail_read(config, args)
     if config.mail_config is None:
         print("mail is not configured (PA_MAIL_CONFIG)")
         return 2
-    problem = file_problem(config.mail_config)
+    problem = worker_problem(config)
     if problem:
         print(f"mail config: {problem}")
         return 2
@@ -861,7 +860,7 @@ def _cmd_mail(config: Config, args: argparse.Namespace) -> int:
     if vault_problem and "mail config" in vault_problem:
         print(f"mail config: {vault_problem}")
         return 2
-    worker = WorkerClient(config.mail_config, config.mail_timeout_s, run_dir=config.state_dir / "run")
+    worker = worker_client(config)
     roots = [str(config.vault_path.expanduser().resolve()), str(config.state_dir.expanduser().resolve())]
     try:
         described = worker.call("describe", {})

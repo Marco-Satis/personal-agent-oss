@@ -47,6 +47,16 @@ _PRINTABLE_ASCII = re.compile(r"[\x20-\x7e]+")
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 FILE_PROBLEM = "the mail config file must be a regular 0600 file owned by you"
 
+# The hardened setup (PA_MAIL_WORKER_SUDO=on): the worker runs as its own system user, started through
+# sudo from a root-owned copy, so no process of the person's own user can read the passwords or the send PIN.
+WORKER_USER = "pa-mail"
+SYSTEM_CONFIG = Path("/etc/personal-agent/pa_mail.json")  # owned by WORKER_USER, 0600, in a 0755 root directory
+SEND_PIN_FILE = Path("/etc/personal-agent/send-pin")  # the send PIN's PBKDF2 record, owned by WORKER_USER, 0600
+WORKER_STATE_DIR = Path("/var/lib/personal-agent-mail")  # WORKER_USER, 0700: the failed-PIN counter
+INSTALLED_WORKER = Path("/opt/personal-agent/personal_agent/mail_worker.py")  # root-owned copy of the package
+SUDO = "/usr/bin/sudo"
+SYSTEM_PYTHON = "/usr/bin/python3"
+
 _TOP_KEYS = frozenset(("version", "accounts", "calendars"))
 _ACCOUNT_KEYS = frozenset(("name", "host", "port", "user", "password", "folders", "address", "drafts_folder",
                            "allow_draft_append", "sort_folder", "allow_sort", "ca_file", "smtp_host",
@@ -109,8 +119,9 @@ class ConnectorConfig:
 # --- parent side: the directory entry only ------------------------------------------
 
 
-def file_problem(path: Path | None) -> str | None:
-    """Why the config file cannot be used, from lstat alone (the file is never opened)."""
+def file_problem(path: Path | None, owner: int | None = None) -> str | None:
+    """Why the config file cannot be used, from lstat alone (the file is never opened). owner is the uid the
+    file must belong to: this process's user by default, the worker's own user in the hardened setup."""
     if path is None:
         return "mail is not configured (PA_MAIL_CONFIG)"
     try:
@@ -121,7 +132,10 @@ def file_problem(path: Path | None) -> str | None:
         return f"the mail config file cannot be checked ({type(exc).__name__})"
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         return FILE_PROBLEM
-    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+    if owner is not None:
+        if info.st_uid != owner:
+            return f"the mail config file must belong to the user {WORKER_USER}"
+    elif hasattr(os, "getuid") and info.st_uid != os.getuid():
         return FILE_PROBLEM
     if info.st_mode & 0o077:
         return FILE_PROBLEM
@@ -389,4 +403,18 @@ __all__ = [
     "ADDRESS_RE", "CalendarSource", "ConnectorConfig", "MAX_ACCOUNTS", "MAX_CALENDARS", "MAX_CONFIG_BYTES",
     "MAX_FOLDERS", "MailAccount", "MailConfigError", "NAME_RE", "file_problem", "imap_utf7",
     "load_connector_config", "normalise_calendar_url", "parse_connector_config", "quote_astring", "quote_mailbox",
+    "INSTALLED_WORKER", "SEND_PIN_FILE", "SUDO", "SYSTEM_CONFIG", "SYSTEM_PYTHON", "WORKER_STATE_DIR", "WORKER_USER",
+    "worker_uid",
 ]
+
+
+def worker_uid() -> int | None:
+    """The uid of the worker's own system user, or None when it does not exist (or on a system without pwd)."""
+    try:
+        import pwd
+    except ImportError:
+        return None
+    try:
+        return pwd.getpwnam(WORKER_USER).pw_uid
+    except KeyError:
+        return None

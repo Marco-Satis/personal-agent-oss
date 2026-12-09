@@ -40,7 +40,10 @@ EHLO, and STARTTLS with the same verified context as IMAP; a server that does no
 STARTTLS (or a socket that is not TLS afterwards) stops the request before AUTH, so the
 password never travels in plain text. The message is built like a draft from our own
 validated fields: exactly one recipient, From is always the account's address. The parent
-calls `send` only after the person approved that one message at level 3 (tap plus PIN).
+calls `send` only after the person approved that one message at level 3 (tap plus PIN). The worker
+sends only in the hardened setup: it runs as its own system user (started through sudo from a
+root-owned copy, config under /etc) and checks the person's own send PIN against a hash only that
+user can read, with a lock after five wrong PINs. Run as the person's user it answers send_disabled.
 
 Errors are fixed codes. Exceptions are reported by type name only: the text of an
 imaplib or ssl exception can contain server text or host names. imaplib's
@@ -60,9 +63,14 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - exercised t
     if _ROOT not in sys.path:
         sys.path.append(_ROOT)
 
+import contextlib  # noqa: E402
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
 import imaplib  # noqa: E402
 import json  # noqa: E402
 import re  # noqa: E402
+import secrets  # noqa: E402
+import signal  # noqa: E402
 import smtplib  # noqa: E402
 import socket  # noqa: E402
 import ssl  # noqa: E402
@@ -72,8 +80,17 @@ import time  # noqa: E402
 from datetime import date, timedelta  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+try:  # noqa: E402 - the send PIN's counter lock; without it sending stays off
+    import fcntl
+except ImportError:  # pragma: no cover - not Linux
+    fcntl = None  # type: ignore[assignment]
+
 from personal_agent.mailconfig import (  # noqa: E402
     ADDRESS_RE,
+    SEND_PIN_FILE,
+    SYSTEM_CONFIG,
+    WORKER_STATE_DIR,
+    WORKER_USER,
     ConnectorConfig,
     MailAccount,
     MailConfigError,
@@ -137,6 +154,7 @@ ERROR_CODES = frozenset((
     "append_disabled", "drafts_folder_missing", "mismatch", "http_status", "redirect_refused", "not_calendar",
     "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing", "sort_folder_special",
     "sort_folder_changed", "send_disabled", "no_starttls", "rejected", "uncertain", "no_auth", "not_a_reply",
+    "pin_required", "pin_wrong", "pin_locked",
 ))
 COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
@@ -242,6 +260,173 @@ class Deadline:
         return Deadline(min(self.end, self.clock() + seconds), self.clock)
 
 
+ALARM_GRACE_S = 10  # the parent kills its child 5 s after the deadline; through sudo that SIGKILL never arrives
+
+
+def arm_alarm(request: object) -> None:
+    """A hard end for this process (SIGALRM's default action) shortly after the request's own deadline."""
+    seconds = request.get("deadline_s") if isinstance(request, dict) else None
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_DEADLINE_S:
+        seconds = MAX_DEADLINE_S
+    if hasattr(signal, "alarm"):
+        signal.alarm(int(seconds) + ALARM_GRACE_S)
+
+
+# --- the send PIN (hardened setup) -------------------------------------------------------
+
+
+PIN_RE = re.compile(r"[0-9]{6,32}")
+PIN_ITERATIONS = 600_000  # what `hash-pin` writes (PBKDF2-HMAC-SHA256)
+MAX_PIN_ITERATIONS = 10_000_000
+MAX_PIN_FAILS = 5
+PIN_FAILS_FILE = "send-pin-fails"
+_PIN_RECORD_RE = re.compile(r"pbkdf2-sha256\$([0-9]{1,8})\$([0-9a-f]{32,128})\$([0-9a-f]{64})")
+_STATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def make_pin_record(pin: str, iterations: int = PIN_ITERATIONS, salt: bytes | None = None) -> str:
+    """One line for the send-PIN file: scheme, iterations, salt and the PBKDF2-HMAC-SHA256 hash (hex)."""
+    if not isinstance(pin, str) or not PIN_RE.fullmatch(pin):
+        raise ValueError("the send PIN must be 6 to 32 digits")
+    if not 1 <= iterations <= MAX_PIN_ITERATIONS:
+        raise ValueError("iterations out of range")
+    salt = secrets.token_bytes(16) if salt is None else salt
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("ascii"), salt, iterations)
+    return f"pbkdf2-sha256${iterations}${salt.hex()}${digest.hex()}"
+
+
+class SendPin:
+    """The person's own send PIN, checked by this process before any connection for `send`.
+
+    In the hardened setup the record (SEND_PIN_FILE) and the counter of wrong PINs (in WORKER_STATE_DIR)
+    belong to the worker's own user: no process of the person's user can read the hash or reset the counter.
+    After MAX_PIN_FAILS wrong PINs in a row, sending stays locked until root removes the counter
+    (scripts/install_mail_worker.sh unlock); a right PIN resets it. Anything unexpected about the two files
+    refuses sending (send_disabled), never the other way round.
+    """
+
+    def __init__(self, record_file: Path, state_dir: Path, max_fails: int = MAX_PIN_FAILS) -> None:
+        self.record_file = Path(record_file)
+        self.state_dir = Path(state_dir)
+        self.max_fails = max_fails
+
+    def check(self, pin: object) -> None:
+        """Returns for the right PIN; raises WorkerFailure (pin_required, pin_wrong, pin_locked, send_disabled)."""
+        if not isinstance(pin, str) or not pin:
+            raise WorkerFailure("pin_required")  # nothing was tried: not counted
+        if fcntl is None:
+            raise WorkerFailure("send_disabled")
+        iterations, salt, expected = self._record()
+        fd = self._open_counter()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)  # parallel workers try one PIN after the other
+            fails = self._read_count(fd)
+            if fails >= self.max_fails:
+                raise WorkerFailure("pin_locked")
+            digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8", "replace")[:64], salt, iterations)
+            if hmac.compare_digest(digest, expected) and PIN_RE.fullmatch(pin):
+                if fails:
+                    with contextlib.suppress(OSError):
+                        self._write_count(fd, 0)
+                return
+            fails += 1
+            self._write_count(fd, fails)
+            raise WorkerFailure("pin_locked" if fails >= self.max_fails else "pin_wrong")
+        finally:
+            os.close(fd)
+
+    def _record(self) -> tuple[int, bytes, bytes]:
+        try:
+            fd = os.open(self.record_file, _READ_FLAGS)
+        except OSError:
+            raise WorkerFailure("send_disabled") from None  # no PIN set: no sending
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 512
+                    or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+                raise WorkerFailure("send_disabled")
+            raw = os.read(fd, 513)
+        except OSError:
+            raise WorkerFailure("send_disabled") from None
+        finally:
+            os.close(fd)
+        match = _PIN_RECORD_RE.fullmatch(raw.decode("ascii", "replace").strip())
+        if match is None or not 1 <= int(match.group(1)) <= MAX_PIN_ITERATIONS or len(match.group(2)) % 2:
+            raise WorkerFailure("send_disabled")
+        return int(match.group(1)), bytes.fromhex(match.group(2)), bytes.fromhex(match.group(3))
+
+    def _open_counter(self) -> int:
+        try:
+            info = os.lstat(self.state_dir)
+        except OSError:
+            raise WorkerFailure("send_disabled") from None
+        if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077
+                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+            raise WorkerFailure("send_disabled")
+        try:
+            fd = os.open(self.state_dir / PIN_FAILS_FILE, _STATE_FLAGS, 0o600)
+        except OSError:
+            raise WorkerFailure("send_disabled") from None
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            os.close(fd)
+            raise WorkerFailure("send_disabled") from None
+        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            os.close(fd)
+            raise WorkerFailure("send_disabled")
+        return fd
+
+    def _read_count(self, fd: int) -> int:
+        try:
+            text = os.pread(fd, 32, 0).decode("ascii", "replace").strip()
+        except OSError:
+            raise WorkerFailure("send_disabled") from None
+        if not text:
+            return 0
+        return int(text) if text.isdigit() and len(text) < 6 else self.max_fails  # a broken counter locks
+
+    @staticmethod
+    def _write_count(fd: int, count: int) -> None:
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"{count}\n".encode("ascii"), 0)
+            os.fsync(fd)
+        except OSError:
+            raise WorkerFailure("send_disabled") from None
+
+
+def system_mode() -> bool:
+    """True when this process runs as the worker's own system user (the hardened setup, started through sudo)."""
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name == WORKER_USER
+    except (ImportError, KeyError, AttributeError):
+        return False
+
+
+def hash_pin_command() -> int:
+    """`mail_worker.py hash-pin`: read a new send PIN twice from the terminal and print its record line."""
+    import getpass
+
+    try:
+        pin = getpass.getpass("New send PIN (6 to 32 digits): ")
+        again = getpass.getpass("The same PIN again: ")
+    except (EOFError, KeyboardInterrupt, OSError):
+        return 2
+    if pin != again:
+        print("the two PINs differ", file=sys.stderr)
+        return 2
+    try:
+        record = make_pin_record(pin)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(record)
+    return 0
+
+
 # --- TLS -------------------------------------------------------------------------------
 
 
@@ -268,8 +453,9 @@ def read_ca_file(path: str | None, forbidden_roots: tuple[str, ...]) -> bytes | 
         raise MailConfigError("ca_file must be a regular file owned by you") from None
     try:
         info = os.fstat(fd)
+        # root may own it too: in the hardened setup the bundle sits next to the config under /etc
         if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_size > MAX_CA_BYTES
-                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+                or (hasattr(os, "getuid") and info.st_uid not in (os.getuid(), 0))):
             raise MailConfigError("ca_file must be a regular file owned by you, not writable by others")
         data = os.read(fd, MAX_CA_BYTES + 1)
     except OSError:
@@ -1153,11 +1339,12 @@ def _check_reply_target(account: MailAccount, context: ssl.SSLContext, item: dic
         close_quietly(imap)
 
 
-def _send(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
+def _send(request: dict, config: ConnectorConfig, deadline: Deadline, send_pin: SendPin | None) -> dict:
     """Send one reply for an account with "allow_send": true.
 
     The parent asks only after the person's level-3 approval; this process checks what it can on its own:
-    the account allows sending, the recipient is the sender of the answered mail (looked up in the account
+    it runs as its own system user (send_pin is only set then) and the person's send PIN is right, the
+    account allows sending, the recipient is the sender of the answered mail (looked up in the account
     first), the message is built from our validated fields (one recipient, From is the account's address),
     and the password only ever travels inside TLS. The server must offer STARTTLS; without it the worker
     stops before AUTH (no plain-text fallback, no implicit-TLS guessing).
@@ -1167,10 +1354,11 @@ def _send(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     account = config.account(name) if isinstance(name, str) else None
     if account is None:
         raise WorkerFailure("bad_request")
-    if not account.allow_send or not account.smtp_host or not account.address:
+    if not account.allow_send or not account.smtp_host or not account.address or send_pin is None:
         raise WorkerFailure("send_disabled")
     raw = _draft_message(account, request)
     target = _reply_target(request, account)
+    send_pin.check(request.get("pin"))  # before any connection; a wrong PIN counts towards the lock
     smtp = None
     in_data = False
     try:
@@ -1585,8 +1773,9 @@ def _review(request: dict, config: ConnectorConfig, deadline: Deadline, today: d
 
 
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
-           clock=time.monotonic) -> dict:
-    """One request -> one response dict (protocol, ok, errors, ...)."""
+           clock=time.monotonic, send_pin: SendPin | None = None) -> dict:
+    """One request -> one response dict (protocol, ok, errors, ...). send_pin is set only in the hardened
+    setup; without it `send` answers send_disabled."""
     try:
         if not isinstance(request, dict) or request.get("protocol") != PROTOCOL:
             raise WorkerFailure("bad_request")
@@ -1606,7 +1795,7 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
         elif command == "draft":
             body = _draft(request, config, deadline)
         elif command == "send":
-            body = _send(request, config, deadline)
+            body = _send(request, config, deadline, send_pin)
         elif command == "sort":
             body = _sort(request, config, deadline)
         elif command == "unsort":
@@ -1624,8 +1813,17 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
     return {"protocol": PROTOCOL, **body}
 
 
-def main() -> int:
-    """Read one request from stdin, write one response to stdout, exit 0. Never raises."""
+def main(argv: list[str] | None = None) -> int:
+    """Read one request from stdin, write one response to stdout, exit 0. Never raises.
+
+    Run as the worker's own system user (the hardened setup, through sudo with a reset environment), it reads
+    the config from SYSTEM_CONFIG and ignores PA_MAIL_CONFIG, and only then can `send` (with the send PIN).
+    `hash-pin` as the only argument prints the record line for a new send PIN instead (the install script)."""
+    args = argv or []
+    if args == ["hash-pin"]:
+        return hash_pin_command()
+    if args:
+        return 2
     try:
         harden_process()
         problem = stdlib_problem()
@@ -1639,7 +1837,9 @@ def main() -> int:
                 request = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 raise WorkerFailure("bad_request") from None
-            path = os.environ.get("PA_MAIL_CONFIG", "")
+            arm_alarm(request)
+            system = system_mode()
+            path = str(SYSTEM_CONFIG) if system else os.environ.get("PA_MAIL_CONFIG", "")
             if not path or not os.path.isabs(path):
                 raise WorkerFailure("config")
             try:
@@ -1648,7 +1848,8 @@ def main() -> int:
                 # Key paths only (never a value): safe to show the person.
                 response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": "config", "detail": str(exc)}]}
             else:
-                response = handle(request, config, time.monotonic())
+                send_pin = SendPin(SEND_PIN_FILE, WORKER_STATE_DIR) if system else None
+                response = handle(request, config, time.monotonic(), send_pin=send_pin)
     except WorkerFailure as exc:
         response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": exc.code}]}
     except BaseException as exc:  # noqa: BLE001 - type name only
@@ -1662,4 +1863,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover - run as a subprocess
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

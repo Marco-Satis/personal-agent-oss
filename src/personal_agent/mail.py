@@ -44,7 +44,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Mapping
 
-from .mailconfig import ADDRESS_RE, NAME_RE, file_problem
+from .mailconfig import (
+    ADDRESS_RE,
+    INSTALLED_WORKER,
+    NAME_RE,
+    SUDO,
+    SYSTEM_PYTHON,
+    WORKER_USER,
+    file_problem,
+    worker_uid,
+)
 from .mailparse import SIGNAL_CODES, SIGNAL_TEXTS, clean_block, clean_line, display_subject, domain_of, \
     mask_codes, message_ref
 from .mailtriage import PayeeStore, category_counts, classify, find_ibans, health_notes, mask_iban, payee_lines, \
@@ -218,7 +227,7 @@ class WorkerClient:
 
     def __init__(self, config_path: Path, timeout_s: int, *, run_dir: Path, python: str = sys.executable,
                  worker: Path | None = None, env_base: Mapping[str, str] | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, sudo: bool = False) -> None:
         self.config_path = Path(config_path)
         self.timeout_s = timeout_s
         self.run_dir = Path(run_dir)
@@ -226,18 +235,24 @@ class WorkerClient:
         self.worker = Path(worker) if worker is not None else WORKER_PATH
         self.env_base = env_base
         self.clock = clock
+        self.sudo = sudo
 
     def __repr__(self) -> str:
         return "WorkerClient(<mail worker>)"
 
     def argv(self) -> list[str]:
+        if self.sudo:
+            # exactly the command of the sudo rule (no further arguments): the root-owned copy as the worker's user
+            return [SUDO, "-n", "-u", WORKER_USER, SYSTEM_PYTHON, "-I", "-S", str(INSTALLED_WORKER)]
         return [self.python, "-I", "-S", str(self.worker.resolve())]
 
     def environment(self) -> dict[str, str]:
-        """Only harmless variables plus PA_MAIL_CONFIG: never tokens, PINs or Claude settings."""
+        """Only harmless variables plus PA_MAIL_CONFIG: never tokens, PINs or Claude settings. Through sudo the
+        worker reads its config from /etc and sudo resets the environment anyway."""
         base = os.environ if self.env_base is None else self.env_base
         env = {name: base[name] for name in ENV_KEEP if name in base}
-        env["PA_MAIL_CONFIG"] = str(self.config_path)
+        if not self.sudo:
+            env["PA_MAIL_CONFIG"] = str(self.config_path)
         return env
 
     def call(self, command: str, payload: dict, timeout_s: float | None = None) -> dict:
@@ -254,7 +269,8 @@ class WorkerClient:
             self.run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
                 self.argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=self.run_dir, env=self.environment(), start_new_session=True, close_fds=True,
+                cwd="/" if self.sudo else self.run_dir, env=self.environment(), start_new_session=True,
+                close_fds=True,
             )
         except OSError as exc:
             log.warning("mail worker %s: cannot start (%s)", command, type(exc).__name__)
@@ -318,6 +334,9 @@ class WorkerClient:
             raise WorkerError("output_too_large")
         if not out:
             log.warning("mail worker %s: no output (exit %s)", command, proc.returncode)
+            if self.sudo and proc.returncode == 1:
+                # sudo refused or could not start it (or the worker failed on import): main() never ran
+                raise WorkerError("unavailable")
             raise WorkerError("crashed" if proc.returncode else "bad_output")
         try:
             response = json.loads(bytes(out).decode("utf-8"))
@@ -336,6 +355,28 @@ class WorkerClient:
                 detail = error.get("detail")
                 raise WorkerError("config", clean_line(detail, 160) if isinstance(detail, str) else None)
         return response
+
+
+def worker_problem(config: "Config") -> str | None:
+    """Why the mail worker cannot be used, from lstat alone (never opens the config). In the hardened setup
+    (PA_MAIL_WORKER_SUDO=on) the config belongs to the worker's own user and the root-owned copy must exist."""
+    if config.mail_config is None:
+        return "mail is not configured (PA_MAIL_CONFIG)"
+    if not config.mail_worker_sudo:
+        return file_problem(config.mail_config)
+    owner = worker_uid()
+    if owner is None:
+        return f"the mail worker user {WORKER_USER} does not exist (see the hardened setup in the README)"
+    if not os.path.isfile(INSTALLED_WORKER) or not os.path.isfile(SUDO):
+        return "the installed mail worker is missing (sudo scripts/install_mail_worker.sh)"
+    return file_problem(config.mail_config, owner=owner)
+
+
+def worker_client(config: "Config") -> WorkerClient:
+    """The worker client for this configuration (through sudo in the hardened setup)."""
+    assert config.mail_config is not None
+    return WorkerClient(config.mail_config, config.mail_timeout_s, run_dir=config.state_dir / "run",
+                        sudo=config.mail_worker_sudo)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -825,7 +866,8 @@ SEND_STATES = ("draft", "sending", "sent", "unknown")
 # worker answers after which nothing can have gone out (everything else, e.g. "uncertain", is "unknown")
 SEND_NOT_SENT_CODES = frozenset(("send_disabled", "no_starttls", "no_auth", "tls", "auth", "login_disabled",
                                  "rejected", "config", "bad_request", "connect", "timeout", "protocol",
-                                 "not_a_reply", "folder_missing", "mismatch"))
+                                 "not_a_reply", "folder_missing", "mismatch", "pin_required", "pin_wrong",
+                                 "pin_locked"))
 WORKER_NOT_STARTED = frozenset(("unavailable", "config"))  # WorkerError codes before the worker ran
 UNKNOWN_HINT = ": look into your sent mail; this draft is not sent again (mail send <id> --mark sent|draft)"
 
@@ -1009,9 +1051,7 @@ class MailService:
         """None when PA_MAIL_CONFIG is unset. The file is only lstat'ed, never read."""
         if config.mail_config is None:
             return None
-        problem = file_problem(config.mail_config)
-        worker = WorkerClient(config.mail_config, config.mail_timeout_s, run_dir=config.state_dir / "run")
-        return cls(config, worker, MailCache(config.state_dir), problem=problem)
+        return cls(config, worker_client(config), MailCache(config.state_dir), problem=worker_problem(config))
 
     # --- helpers ---
 
@@ -2094,12 +2134,17 @@ class MailService:
         done = SendableDrafts(self.cache.state_dir).settle(ref, state)
         return (f"draft {ref} marked as {state}", False) if done else ("nothing to settle for this id", True)
 
-    def send_draft(self, ref: str, approve: Callable[[str], bool], origin: str = "console") -> tuple[str, bool]:
+    def send_draft(self, ref: str, approve: Callable[[str], bool], origin: str = "console",
+                   send_pin: str | None = None) -> tuple[str, bool]:
         """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` returned True for this one
-        message (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on and allow_send on the
-        account, and each draft at most once. The text is the one saved by `mail draft`, never a later edit."""
+        message (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on, the hardened worker
+        (PA_MAIL_WORKER_SUDO=on) and allow_send on the account, and each draft at most once. The worker checks
+        send_pin itself. The text is the one saved by `mail draft`, never a later edit."""
         if not self.config.mail_send:
             return "sending is off (PA_MAIL_SEND=on and allow_send on the account switch it on)", True
+        if not self.config.mail_worker_sudo:
+            return ("sending is off: it needs the mail worker as its own user (PA_MAIL_WORKER_SUDO=on, see the "
+                    "hardened setup in the README)"), True
         if self.problem or self.worker is None:
             return f"not sent: {self.problem or 'mail worker unavailable'}", True
         store = SendableDrafts(self.cache.state_dir)
@@ -2135,11 +2180,12 @@ class MailService:
             return "not sent: the approval was denied or timed out", True
         if not store.claim(ref, record):
             return "not sent: the draft changed or was sent while the approval was pending; ask again", True
+        payload = {"account": record["account"], "to": record["to"], "subject": record["subject"],
+                   "body": record["body"], "reply_to_mail": record["mail"], "forbidden_roots": self.forbidden_roots()}
+        if send_pin is not None:
+            payload["pin"] = send_pin  # only on the worker's stdin, never logged or stored
         try:
-            response = self.worker.call("send", {"account": record["account"], "to": record["to"],
-                                                 "subject": record["subject"], "body": record["body"],
-                                                 "reply_to_mail": record["mail"],
-                                                 "forbidden_roots": self.forbidden_roots()})
+            response = self.worker.call("send", payload)
         except BaseException as exc:
             # A worker killed by our deadline, a crash or Ctrl-C can come after the server took the mail:
             # only "the worker never started" frees the draft again; everything else is "unknown".
@@ -2157,7 +2203,12 @@ class MailService:
                 store.finish(ref, "unknown")
                 return f"maybe sent ({code or 'protocol'})" + UNKNOWN_HINT, True
             store.finish(ref, "draft")
-            hint = {"send_disabled": "sending is off for this account (allow_send and smtp_host in the mail config)",
+            hint = {"send_disabled": ("sending is off for this account (allow_send and smtp_host in the mail config, "
+                                      "the worker's own user and a send PIN)"),
+                    "pin_required": "the send PIN is missing",
+                    "pin_wrong": "wrong send PIN",
+                    "pin_locked": ("sending is locked after 5 wrong send PINs; unlock it in the terminal: "
+                                   "sudo scripts/install_mail_worker.sh unlock"),
                     "no_starttls": "the mail server did not offer STARTTLS; nothing was sent",
                     "no_auth": "the mail server offered no login after STARTTLS; nothing was sent",
                     "rejected": "the mail server refused the message", "auth": PAUSED_TEXT,
