@@ -47,8 +47,9 @@ def test_cli_has_no_command_that_sends_to_a_session():
     assert set(_subcommands(commands["watch"])) == {"check"}  # alerts to the owner's channel, never to a session
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}
-    # nothing sends or deletes mail; sort/undo only move between INBOX and one sort folder, off unless switched on
-    assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show", "sort", "undo"}
+    # nothing deletes mail; sort/undo only move between INBOX and one sort folder, off unless switched on;
+    # send sends one own draft after a level-3 approval (tap plus PIN), off unless PA_MAIL_SEND and allow_send
+    assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show", "sort", "undo", "send"}
 
 
 def test_chat_commands_have_no_session_send_kind():

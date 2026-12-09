@@ -400,6 +400,7 @@ class Config:
     mail_keep_senders: tuple[str, ...] = ()  # PA_MAIL_KEEP_SENDERS: addresses or @domains never sorted away
     mail_keep_subjects: tuple[str, ...] = ()  # PA_MAIL_KEEP_SUBJECTS: subject markers never sorted away (case-folded)
     mail_sort: bool = False  # PA_MAIL_SORT: `mail sort` may change the mailbox (plus allow_sort per account)
+    mail_send: bool = False  # PA_MAIL_SEND: `mail send` may send own drafts after a level-3 approval (plus allow_send)
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
     mail_push: str = "count"  # PA_MAIL_PUSH: off | count (number and account) | detail (plus sender, subject)
@@ -713,6 +714,7 @@ class Config:
             mail_keep_senders=mail_keep_senders,
             mail_keep_subjects=mail_keep_subjects,
             mail_sort=_env_bool("PA_MAIL_SORT", False),
+            mail_send=_env_bool("PA_MAIL_SEND", False),
             mail_sort_days=mail_sort_days,
             mail_poll_min=mail_poll_min,
             mail_push=mail_push,

@@ -52,7 +52,7 @@ from .mailtriage import PayeeStore, category_counts, classify, find_ibans, healt
 from .mailtriage import label as category_label
 from .timeaware import record_event
 from .notify import telegram_untrusted
-from .statefiles import file_lock, read_private_json, write_private_json
+from .statefiles import append_capped_line, file_lock, read_private_json, write_private_json
 
 if TYPE_CHECKING:
     from .config import Config
@@ -812,6 +812,176 @@ def _when(ts: float | None, now: float) -> str:
 def _pad(text: str, width: int) -> str:
     text = clean_line(text, width)
     return text + " " * max(0, width - len(text))
+
+
+SENDABLE_FILE = "mail-sendable.json"
+SENDABLE_VERSION = 1
+SENDABLE_CAP = 2 * 1024 * 1024
+MAX_SENDABLE = 30          # newest own drafts that can be sent; older ones drop out (open sends never)
+STALE_SENDING_S = 600      # a "sending" this old is a crashed send: shown as "unknown", never retried
+SEND_PREVIEW_CHARS = 1200  # what the approval page shows of the body (its summary limit is 2000)
+SENT_LOG = "mail-sent.log"
+SEND_STATES = ("draft", "sending", "sent", "unknown")
+# worker answers after which nothing can have gone out (everything else, e.g. "uncertain", is "unknown")
+SEND_NOT_SENT_CODES = frozenset(("send_disabled", "no_starttls", "no_auth", "tls", "auth", "login_disabled",
+                                 "rejected", "config", "bad_request", "connect", "timeout", "protocol",
+                                 "not_a_reply", "folder_missing", "mismatch"))
+WORKER_NOT_STARTED = frozenset(("unavailable", "config"))  # WorkerError codes before the worker ran
+UNKNOWN_HINT = ": look into your sent mail; this draft is not sent again (mail send <id> --mark sent|draft)"
+
+
+class SendableDrafts:
+    """The own drafts that `mail send` may send: exactly the fields `mail draft` put into the drafts folder.
+
+    One 0600 JSON file in the state directory, every change under a file lock. A draft moves
+    draft -> sending -> sent; "unknown" (the answer got lost after the message went out) is never
+    retried automatically, only the person settles it (`mail send <id> --mark sent|draft`); a
+    "sending" older than STALE_SENDING_S counts as "unknown". Entries come only from a successful
+    `draft_reply`, which a Claude session can call through pa-mail: such entries carry origin "mcp"
+    and the approval page says so. An existing file that cannot be read is never overwritten.
+    """
+
+    def __init__(self, state_dir: Path, clock: Callable[[], float] = time.time) -> None:
+        self.state_dir = Path(state_dir)
+        self.clock = clock
+
+    def _load(self) -> dict[str, dict] | None:
+        """The entries, {} when there is no file, None when a file exists but cannot be read."""
+        raw = read_private_json(self.state_dir, SENDABLE_FILE, SENDABLE_CAP, SENDABLE_VERSION)
+        if raw is None:
+            return None if os.path.lexists(self.state_dir / SENDABLE_FILE) else {}
+        drafts = raw.get("drafts")
+        if not isinstance(drafts, dict):
+            return None
+        now = self.clock()
+        result = {}
+        for ref, entry in drafts.items():
+            if isinstance(ref, str) and REF_RE.fullmatch(ref) and _sendable_entry(entry):
+                claimed = entry.get("claimed")
+                if not isinstance(claimed, (int, float)) or isinstance(claimed, bool):
+                    claimed = 0
+                if entry["state"] == "sending" and now - claimed > STALE_SENDING_S:
+                    entry = {**entry, "state": "unknown"}  # a crash between claim and finish
+                result[ref] = entry
+        return result
+
+    def _save(self, drafts: dict[str, dict]) -> bool:
+        open_sends = {ref: e for ref, e in drafts.items() if e["state"] in ("sending", "unknown")}
+        others = sorted(((ref, e) for ref, e in drafts.items() if ref not in open_sends),
+                        key=lambda item: item[1]["created"])
+        room = MAX_SENDABLE - len(open_sends)
+        keep = dict(others[-room:]) if room > 0 else {}
+        keep.update(open_sends)  # an open send is never pushed out
+        return write_private_json(self.state_dir, SENDABLE_FILE,
+                                  {"version": SENDABLE_VERSION, "drafts": keep}, prefix=".mail-")
+
+    def _change(self, ref: str, update: Callable[[dict[str, dict]], bool]) -> bool:
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with file_lock(self.state_dir / SENDABLE_FILE):
+            drafts = self._load()
+            if drafts is None:
+                log.warning("%s cannot be read: not changed", SENDABLE_FILE)
+                return False
+            if not update(drafts):
+                return False
+            return self._save(drafts)
+
+    def settle(self, ref: str, state: str) -> bool:
+        """unknown (or stale sending) -> sent or draft, by the person."""
+        def update(drafts: dict[str, dict]) -> bool:
+            if drafts.get(ref, {}).get("state") != "unknown":
+                return False
+            drafts[ref]["state"] = state
+            return True
+
+        return self._change(ref, update)
+
+    def put(self, ref: str, fields: dict) -> bool:
+        """Remember a new own draft for <ref> (a newer draft for the same mail replaces an unsent one)."""
+        entry = {**fields, "state": "draft", "created": round(self.clock(), 3)}
+        if not REF_RE.fullmatch(ref) or not _sendable_entry(entry):
+            return False
+
+        def update(drafts: dict[str, dict]) -> bool:
+            if drafts.get(ref, {}).get("state") in ("sending", "unknown"):
+                return False  # never replace a draft whose send may have gone out
+            drafts[ref] = entry
+            return True
+
+        return self._change(ref, update)
+
+    def drop(self, ref: str) -> bool:
+        """Forget an unsent draft (a newer one for this mail could not be stored)."""
+        def update(drafts: dict[str, dict]) -> bool:
+            if drafts.get(ref, {}).get("state") not in ("draft", "sent"):
+                return False
+            del drafts[ref]
+            return True
+
+        return REF_RE.fullmatch(ref) is not None and self._change(ref, update)
+
+    def get(self, ref: str) -> dict | None:
+        drafts = self._load() if REF_RE.fullmatch(ref) else None
+        return drafts.get(ref) if drafts else None
+
+    def claim(self, ref: str, approved: dict) -> bool:
+        """draft -> sending, atomically, and only if the entry is still exactly the one that was approved:
+        two parallel sends of one draft cannot both pass, and a newer draft saved while the approval was
+        pending is not sent under the old approval."""
+        def update(drafts: dict[str, dict]) -> bool:
+            current = drafts.get(ref, {})
+            if current.get("state") != "draft" or any(current.get(key) != approved.get(key)
+                                                       for key in ("account", "to", "subject", "body", "created")):
+                return False
+            drafts[ref]["state"] = "sending"
+            drafts[ref]["claimed"] = round(self.clock(), 3)
+            return True
+
+        return self._change(ref, update)
+
+    def release(self, ref: str) -> bool:
+        return self.finish(ref, "draft")
+
+    def finish(self, ref: str, state: str) -> bool:
+        if state not in SEND_STATES:
+            raise ValueError(state)
+
+        def update(drafts: dict[str, dict]) -> bool:
+            if drafts.get(ref, {}).get("state") != "sending":
+                return False
+            drafts[ref]["state"] = state
+            return True
+
+        return self._change(ref, update)
+
+
+def _sendable_entry(entry: object) -> bool:
+    if not isinstance(entry, dict) or entry.get("state") not in SEND_STATES:
+        return False
+    to, subject, body, account = entry.get("to"), entry.get("subject"), entry.get("body"), entry.get("account")
+    created = entry.get("created")
+    return (isinstance(account, str) and NAME_RE.fullmatch(account) is not None
+            and isinstance(to, str) and len(to) <= 254 and ADDRESS_RE.fullmatch(to) is not None
+            and isinstance(subject, str) and len(subject) <= 400
+            and isinstance(body, str) and 0 < len(body) <= SEND_PREVIEW_CHARS
+            and isinstance(created, (int, float)) and not isinstance(created, bool))
+
+
+def _mail_key(value: object) -> bool:
+    """The answered mail of a sendable draft: {"folder", "uidvalidity", "uid"}."""
+    return (isinstance(value, dict) and set(value) == {"folder", "uidvalidity", "uid"}
+            and isinstance(value["folder"], str) and 0 < len(value["folder"]) <= 200
+            and all(type(value[k]) is int and 0 < value[k] < 2 ** 32 for k in ("uidvalidity", "uid")))
+
+
+def log_sent(state_dir: Path, ref: str, account: str, to: str) -> None:
+    """One line per sent mail (time, mail id, account name, recipient domain) for the person's own audit."""
+    line = json.dumps({"ts": round(time.time(), 3), "ref": ref, "account": account,
+                       "to_domain": domain_of(to) or "?"}, separators=(",", ":"))
+    try:
+        append_capped_line(Path(state_dir) / SENT_LOG, line, 256 * 1024, 2000)
+    except OSError as exc:
+        log.warning("could not log a sent mail: %s", type(exc).__name__)
 
 
 class MailService:
@@ -1858,7 +2028,8 @@ class MailService:
 
     def draft_reply(self, ref: str, body: str, origin: str = "console") -> tuple[str, bool]:
         """A complete reply to one cached mail (to its sender, subject "Re: ...", this body) in the drafts
-        folder of the same account. Never sends; the person sends it from their mail program."""
+        folder of the same account. Never sends: the person sends it from their mail program, or with
+        `mail send` after a level-3 approval (stage 5, off by default)."""
         meta = self.cache.find(ref)
         if meta is None:
             return "unknown mail id; run mail", True
@@ -1897,9 +2068,106 @@ class MailService:
             return f"draft not saved ({hint or 'protocol'})", True
         folder = clean_line(str(response.get("folder") or ""), 60)
         account = self.account_addresses().get(meta.account) or meta.account
+        # Remember exactly what went into the drafts folder: only this own draft can later be sent (stage 5).
+        # Stored is the cleaned text the worker put into the folder (and would send): the approval shows it whole.
+        store = SendableDrafts(self.cache.state_dir)
+        text, cut = clean_block(body, SEND_PREVIEW_CHARS)
+        if cut:
+            store.drop(ref)  # an older, shorter draft for this mail must not be sent in its place
+            note = f" It is too long for mail send (the approval page shows {SEND_PREVIEW_CHARS} characters)."
+        elif not store.put(ref, {"account": meta.account, "to": meta.from_addr, "subject": subject,
+                                 "body": text, "origin": "mcp" if origin == "mcp" else "person",
+                                 "mail": {"folder": meta.folder, "uidvalidity": meta.uidvalidity, "uid": meta.uid}}):
+            note = (" This draft cannot be sent with mail send: an earlier send of this mail is still open "
+                    "(mail send <id> --mark sent|draft).")
+        else:
+            note = ""
         # the subject is masked here: this answer can go to a Claude session (review M4); the draft keeps it
         return (f"draft saved in {clean_line(account, 254)}/{folder}: to {meta.from_addr}, "
-                f"subject {clean_line(mask_codes(subject), 80)}. Nothing was sent; send it from your mail program."), False
+                f"subject {clean_line(mask_codes(subject), 80)}. Nothing was sent; review it, then send it "
+                f"with mail send (approval with PIN) or from your mail program.{note}"), False
+
+    def mark_sent_state(self, ref: str, state: str) -> tuple[str, bool]:
+        """The person settles an open send after looking into the sent folder: sent or draft again."""
+        if state not in ("sent", "draft"):
+            return "mark: sent or draft", True
+        done = SendableDrafts(self.cache.state_dir).settle(ref, state)
+        return (f"draft {ref} marked as {state}", False) if done else ("nothing to settle for this id", True)
+
+    def send_draft(self, ref: str, approve: Callable[[str], bool], origin: str = "console") -> tuple[str, bool]:
+        """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` returned True for this one
+        message (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on and allow_send on the
+        account, and each draft at most once. The text is the one saved by `mail draft`, never a later edit."""
+        if not self.config.mail_send:
+            return "sending is off (PA_MAIL_SEND=on and allow_send on the account switch it on)", True
+        if self.problem or self.worker is None:
+            return f"not sent: {self.problem or 'mail worker unavailable'}", True
+        store = SendableDrafts(self.cache.state_dir)
+        record = store.get(ref)
+        if record is None:
+            return "not sent: there is no own draft for this mail (make one with mail draft first)", True
+        if record.get("state") == "unknown":
+            return "not sent: an earlier send of this draft may have gone out" + UNKNOWN_HINT, True
+        if record.get("state") != "draft":
+            return "not sent: this draft was already sent (or a send is in progress)", True
+        if not _mail_key(record.get("mail")):
+            return "not sent: save the draft again with mail draft (this one lacks the answered mail)", True
+        paused = self._paused_now()
+        if paused is None or record["account"] in paused:
+            return f"not sent ({PAUSED_TEXT if paused else 'mail cache unreadable'})", True
+        account = clean_line(self.account_addresses().get(record["account"]) or record["account"], 254)
+        body, cut = clean_block(record["body"], SEND_PREVIEW_CHARS)
+        if cut:
+            # the approval page must show everything that goes out (the remote rule for level 3)
+            return (f"not sent: the text is longer than the approval page can show ({SEND_PREVIEW_CHARS} "
+                    "characters); shorten the reply and save the draft again"), True
+        written_by = ("\n(text written by a Claude session through pa-mail)"
+                      if record.get("origin") == "mcp" else "")
+        summary = (f"send one mail from {account} to {record['to']}{written_by}\n"
+                   f"subject: {clean_line(record['subject'], 200)}\n\n{body}")
+        try:  # check the hourly limit before the person types a PIN for nothing (the login counts later)
+            allowed, _ = self.cache.reserve(origin)
+        except (OSError, TimeoutError) as exc:
+            return f"not sent (cache {type(exc).__name__})", True
+        if not allowed:
+            return "not sent now (too many mail requests this hour; try later)", True
+        if not approve(summary):
+            return "not sent: the approval was denied or timed out", True
+        if not store.claim(ref, record):
+            return "not sent: the draft changed or was sent while the approval was pending; ask again", True
+        try:
+            response = self.worker.call("send", {"account": record["account"], "to": record["to"],
+                                                 "subject": record["subject"], "body": record["body"],
+                                                 "reply_to_mail": record["mail"],
+                                                 "forbidden_roots": self.forbidden_roots()})
+        except BaseException as exc:
+            # A worker killed by our deadline, a crash or Ctrl-C can come after the server took the mail:
+            # only "the worker never started" frees the draft again; everything else is "unknown".
+            code = exc.code if isinstance(exc, WorkerError) else type(exc).__name__
+            store.finish(ref, "draft" if code in WORKER_NOT_STARTED else "unknown")
+            if not isinstance(exc, (WorkerError, KeyboardInterrupt)):
+                raise
+            return f"not sent ({clean_line(code, 40)})" + ("" if code in WORKER_NOT_STARTED else UNKNOWN_HINT), True
+        if not response.get("ok"):
+            errors = response.get("errors") or [{}]
+            code = _code(errors[0].get("code")) if isinstance(errors[0], dict) else None
+            if code in PAUSE_CODES:
+                self._note_login(record["account"], code)
+            if code not in SEND_NOT_SENT_CODES:  # "uncertain" (lost answer after DATA) or anything unknown
+                store.finish(ref, "unknown")
+                return f"maybe sent ({code or 'protocol'})" + UNKNOWN_HINT, True
+            store.finish(ref, "draft")
+            hint = {"send_disabled": "sending is off for this account (allow_send and smtp_host in the mail config)",
+                    "no_starttls": "the mail server did not offer STARTTLS; nothing was sent",
+                    "no_auth": "the mail server offered no login after STARTTLS; nothing was sent",
+                    "rejected": "the mail server refused the message", "auth": PAUSED_TEXT,
+                    "not_a_reply": "the answered mail is no longer in the account or its sender differs",
+                    "login_disabled": PAUSED_TEXT}.get(code or "", code)
+            return f"not sent ({hint or 'protocol'})", True
+        store.finish(ref, "sent")
+        log_sent(self.cache.state_dir, ref, record["account"], record["to"])
+        return (f"sent from {account} to {record['to']}. The draft is still in your drafts folder: delete it "
+                "there so it is not sent twice by hand."), False
 
     def _render_show(self, meta: MessageMeta, item: dict, chars: int, telegram: bool, mask: bool = False) -> str:
         from_name = clean_line(item.get("from_name") if isinstance(item.get("from_name"), str) else "", 60)

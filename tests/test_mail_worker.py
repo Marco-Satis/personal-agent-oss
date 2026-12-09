@@ -300,7 +300,7 @@ def test_describe_check_and_bad_requests(server, certs):
     described = handle({"protocol": 1, "command": "describe"}, cfg, time.monotonic())
     assert described["accounts"] == [{"name": "work", "folders": ["INBOX", "Gone"], "has_address": False,
                                       "address": None, "allow_draft_append": False, "drafts_folder": None,
-                                      "allow_sort": False}]
+                                      "allow_sort": False, "allow_send": False}]
     assert PASSWORD not in json.dumps(described) and "me@example.org" not in json.dumps(described)
     # the owner's own address names the account to the owner (wz bb64); the login and password never leave
     named = handle({"protocol": 1, "command": "describe"},

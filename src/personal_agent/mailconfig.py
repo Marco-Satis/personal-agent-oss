@@ -49,7 +49,8 @@ FILE_PROBLEM = "the mail config file must be a regular 0600 file owned by you"
 
 _TOP_KEYS = frozenset(("version", "accounts", "calendars"))
 _ACCOUNT_KEYS = frozenset(("name", "host", "port", "user", "password", "folders", "address", "drafts_folder",
-                           "allow_draft_append", "sort_folder", "allow_sort", "ca_file"))
+                           "allow_draft_append", "sort_folder", "allow_sort", "ca_file", "smtp_host",
+                           "smtp_port", "allow_send"))
 _CALENDAR_KEYS = frozenset(("name", "url", "ca_file"))
 
 
@@ -81,6 +82,9 @@ class MailAccount:
     sort_folder: str | None = None   # the one folder sorting may create and move automated mail into
     allow_sort: bool = False
     ca_file: str | None = None
+    smtp_host: str | None = None     # submission server; sending always upgrades with STARTTLS first
+    smtp_port: int = 587
+    allow_send: bool = False         # Mail-Hub stage 5: send own drafts after a level-3 approval
 
 
 @dataclass(frozen=True)
@@ -295,10 +299,22 @@ def _account(obj: object, index: int) -> MailAccount:
         raise MailConfigError(f"{where}.allow_sort must be true or false")
     if allow_sort and sort_folder is None:
         raise MailConfigError(f"{where}.allow_sort needs sort_folder")
+    smtp_host = data.get("smtp_host")
+    if smtp_host is not None:
+        smtp_host = _host(smtp_host, f"{where}.smtp_host")
+    smtp_port = data.get("smtp_port", 587)
+    if type(smtp_port) is not int or not 1 <= smtp_port <= 65535:
+        raise MailConfigError(f"{where}.smtp_port must be a number between 1 and 65535")
+    allow_send = data.get("allow_send", False)
+    if type(allow_send) is not bool:
+        raise MailConfigError(f"{where}.allow_send must be true or false")
+    if allow_send and (address is None or smtp_host is None):
+        raise MailConfigError(f"{where}.allow_send needs address and smtp_host")
     return MailAccount(name=name, host=host, port=port, user=user, password=password, folders=folders,
                        address=address, drafts_folder=drafts, allow_draft_append=allow,
                        sort_folder=sort_folder, allow_sort=allow_sort,
-                       ca_file=_ca_file(data.get("ca_file"), f"{where}.ca_file"))
+                       ca_file=_ca_file(data.get("ca_file"), f"{where}.ca_file"),
+                       smtp_host=smtp_host, smtp_port=smtp_port, allow_send=allow_send)
 
 
 def _calendar(obj: object, index: int) -> CalendarSource:

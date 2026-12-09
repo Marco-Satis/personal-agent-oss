@@ -695,8 +695,9 @@ would send the token in clear text to whatever local process holds that port.
 
 ### Mail
 
-The assistant reads your mailboxes, sorts them and warns you; **it never sends, deletes, moves or marks
-anything as read**. Passwords live only in a separate connector file (`PA_MAIL_CONFIG`, mode 0600, outside
+The assistant reads your mailboxes, sorts them and warns you; **it never deletes or marks anything as read,
+moves mail only when sorting is switched on, and sends only an own draft you approved one by one with your PIN
+(off by default, see "Sending your own drafts")**. Passwords live only in a separate connector file (`PA_MAIL_CONFIG`, mode 0600, outside
 the vault); only a short-lived worker process (`python -I -S`, minimal environment) ever opens it. IMAP runs
 over implicit TLS only, with `EXAMINE` and `BODY.PEEK` so nothing changes on the server.
 
@@ -717,7 +718,7 @@ without one keeps its name.
 | `mail search <text>` | mails whose sender name, address or subject contains the text, in all accounts, within the checked window (`PA_MAIL_DAYS`, up to 60 days) |
 | `mail show <id>` | one mail as plain text, marked as data, with warning signals and a **payment check**: every IBAN is shown masked and compared with the bank accounts this sender used before (new or changed account = check by phone before paying) |
 | `mail trust <id> [<last 4>]` | confirm the bank account in this mail after you checked it; with several, name the one by its last 4 characters |
-| `mail draft <id>` | puts the reply in `outputs/drafts/<id>.md` (the assistant writes it there, with your approval) into the account's drafts folder; you send it yourself from your mail program |
+| `mail draft <id>` | puts the reply in `outputs/drafts/<id>.md` (the assistant writes it there, with your approval) into the account's drafts folder; you send it from your mail program, or with `mail send <id>` (off by default) |
 
 Over remote channels (Telegram, ntfy, the phone shortcut) `PA_MAIL_TELEGRAM` limits what is shown: `off`,
 `counts` (default), `subjects` or `full`; `mail show`, `search`, `draft` and `trust` need `full`, and one-time codes in
@@ -780,6 +781,36 @@ log, `mail undo <run>`, mails flagged by you are never moved). Old mail you have
   about 100,000 old mails is beyond one search answer and stops with `protocol`.
 - Reading the old mail uses the read-only worker session (STATUS, EXAMINE, UID SEARCH BEFORE, FETCH with PEEK);
   nothing is marked as read.
+
+### Sending your own drafts (off by default)
+
+`personal-agent mail send <id>` sends the reply that `mail draft <id>` saved for that mail, and nothing else: the
+agent never writes a mail on its own, and it can only send the exact text it put into your drafts folder (a later
+edit of the vault file or of the draft in your mail program is not picked up; make a new draft instead). Every
+single mail needs your level-3 approval: `serve` posts the one-time link, the page shows sender, recipient,
+subject and the whole text, and only tap plus PIN lets it go out. Denied, expired or no `serve` running means not
+sent. A reply longer than the approval page can show (1200 characters) is not sendable this way; a draft a Claude
+session wrote through `pa-mail` says so on the approval page.
+
+- **Switches:** `PA_MAIL_SEND=on`, and per account `"allow_send": true` with `"address"` and `"smtp_host"`
+  (`"smtp_port"` defaults to 587) in the connector file. Approvals need `PA_API_TOKEN` and the remote approval
+  setup of `serve`.
+- **Only replies:** before it connects to SMTP, the mail worker looks into the account (read-only) and checks that
+  the answered mail is still there and that its sender is the recipient. So even a process that starts the
+  worker directly can only answer someone who wrote to that account.
+- **Transport:** the worker connects to the submission port and upgrades with STARTTLS using the same verified
+  TLS settings as IMAP. A server that does not offer STARTTLS stops the send before the password is used; there is
+  no plain-text fallback. From is always the account's address, and there is exactly one recipient.
+- **Once only:** a draft goes `draft → sending → sent`. Two parallel sends of the same draft cannot both pass. When
+  the outcome is not known (the answer got lost after the message went out, the worker crashed or was stopped),
+  the draft is marked unknown and never sent again by itself: look into your sent mail, then settle it with
+  `mail send <id> --mark sent` or `--mark draft`. A refused send (no STARTTLS, recipient refused, login refused,
+  answered mail gone) leaves the draft sendable.
+- **Records:** the sendable drafts live in `mail-sendable.json` (0600, the newest 30; open sends are never pushed
+  out, and a file that cannot be read is left alone), and each sent mail adds one line to `mail-sent.log` (time,
+  mail id, account name, recipient domain). The mail itself is not copied into your sent folder (most providers do
+  that for mail sent through their own submission server), and the draft stays in your drafts folder: delete it
+  there after sending.
 
 ### Mail for your Claude sessions (MCP)
 

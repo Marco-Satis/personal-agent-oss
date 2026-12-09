@@ -109,7 +109,7 @@ Later versions split the agent into processes with different rights:
 | Role | May read | May write / act |
 |---|---|---|
 | Watcher (v1) | session status files | place a call |
-| Mail reader (v3) | mailbox, read-only credentials | create **drafts** only |
+| Mail reader (v3) | mailbox, read-only credentials | create **drafts**; send an own draft only after a level-3 approval of that one mail (opt-in, `PA_MAIL_SEND` plus `allow_send`) |
 | Session controller | session list | **not implemented**, see [SESSION-CONTROL.md](SESSION-CONTROL.md) (no documented, stable mechanism) |
 
 The mail reader cannot reach the session controller's interface, and the session controller never
@@ -122,7 +122,12 @@ that names a free recipient (a draft always answers the sender of a cached mail)
 text as data written by others, one-time codes are masked before any text reaches the session, the
 worker's warning signals are shown, the passwords stay in the worker, and Claude sessions get their own
 share of worker starts (10 per hour). A draft needs the mail read first, and a mail with warning signals
-gets no draft from a session. Sending stays a separate, approved step outside the session. What the server
+gets no draft from a session. Sending stays a separate, approved step outside the session: `mail send <id>`
+sends only the exact text a draft saved (recorded in the state folder, not re-read from the vault or the
+mailbox), each mail needs tap plus PIN on the one-time link that shows the whole text (and, for a draft a
+session wrote, says so), each draft goes out at most once (an unclear outcome is never retried, the person
+settles it), the worker checks in the account that the recipient is the sender of the answered mail, and it
+uses SMTP submission only after a successful STARTTLS upgrade with the verified TLS settings. What the server
 cannot limit are the session's other tools (shell, web, messages): mail content read there can leave through
 them, so `pa-mail` belongs only in sessions that ask before using such tools, with `mail_draft` on the ask
 list.

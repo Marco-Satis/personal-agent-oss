@@ -67,7 +67,7 @@ PIN_LOCK_FILE = "approval-pinlock.json"
 CALLBACK_TOKEN_BYTES = 16    # token_urlsafe(16): 22 characters, far below Telegram's 64-byte callback limit
 CALLBACK_RE = re.compile(r"[A-Za-z0-9_-]{22}")
 # The trusted origin labels a chat process may send with a console approval (broker scope labels).
-ORIGIN_RE = re.compile(r"chat|task [0-9a-f]{6}( \([a-z0-9-]{1,32}\))?( · delegated)?( · telegram)?")
+ORIGIN_RE = re.compile(r"chat|mail|task [0-9a-f]{6}( \([a-z0-9-]{1,32}\))?( · delegated)?( · telegram)?")
 STATES = ("pending", "allowed", "denied", "expired")
 FINAL_STATES = ("allowed", "denied", "expired")
 

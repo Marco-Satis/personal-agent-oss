@@ -34,6 +34,14 @@ and UID STORE of +FLAGS.SILENT/-FLAGS.SILENT (\\Flagged) in INBOX. No COPY, no E
 no \\Deleted, no other folder, no other flag. A mail the person flagged is never moved.
 The server must offer MOVE and UIDPLUS, so every move returns the new UIDs for the undo.
 
+The third is `send` (Mail-Hub stage 5), only for an account with "allow_send": true, an
+"address" and an "smtp_host". It is the one SMTP path: plain connect to the submission port,
+EHLO, and STARTTLS with the same verified context as IMAP; a server that does not offer
+STARTTLS (or a socket that is not TLS afterwards) stops the request before AUTH, so the
+password never travels in plain text. The message is built like a draft from our own
+validated fields: exactly one recipient, From is always the account's address. The parent
+calls `send` only after the person approved that one message at level 3 (tap plus PIN).
+
 Errors are fixed codes. Exceptions are reported by type name only: the text of an
 imaplib or ssl exception can contain server text or host names. imaplib's
 command log (which would hold the LOGIN line) is disabled.
@@ -55,6 +63,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - exercised t
 import imaplib  # noqa: E402
 import json  # noqa: E402
 import re  # noqa: E402
+import smtplib  # noqa: E402
 import socket  # noqa: E402
 import ssl  # noqa: E402
 import stat  # noqa: E402
@@ -127,9 +136,9 @@ ERROR_CODES = frozenset((
     "config", "connect", "tls", "timeout", "auth", "login_disabled", "folder_missing", "protocol", "too_large",
     "append_disabled", "drafts_folder_missing", "mismatch", "http_status", "redirect_refused", "not_calendar",
     "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing", "sort_folder_special",
-    "sort_folder_changed",
+    "sort_folder_changed", "send_disabled", "no_starttls", "rejected", "uncertain", "no_auth", "not_a_reply",
 ))
-COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review")
+COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
 FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
@@ -142,7 +151,7 @@ BODY_ITEMS = f"(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({BODY_FIELDS})] BODY.PE
 # BODY[...] and BINARY[...] without .PEEK, and RFC822 / RFC822.TEXT / RFC822.HEADER, may set \Seen.
 _FETCH_FORBIDDEN = re.compile(r"\b(?:BODY|BINARY)\[|\bRFC822(?!\.SIZE\b)", re.IGNORECASE)
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_STDLIB_MODULES = ("ssl", "imaplib", "email", "json", "urllib", "socket", "html")
+_STDLIB_MODULES = ("ssl", "imaplib", "smtplib", "email", "json", "urllib", "socket", "html")
 
 
 class WorkerFailure(Exception):
@@ -410,6 +419,18 @@ def error_code(exc: BaseException) -> str:
         return "protocol"
     if isinstance(exc, (ssl.SSLError, ssl.CertificateError)):
         return "tls"
+    # smtplib errors are OSErrors: map them before the generic "connect"
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        # only a definite refusal pauses the account; 454 and friends are temporary
+        return "auth" if exc.smtp_code in (530, 534, 535) else "protocol"
+    if isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError)):
+        return "rejected"
+    if isinstance(exc, smtplib.SMTPNotSupportedError):
+        return "no_auth"  # STARTTLS itself is checked explicitly before; this is login() without AUTH
+    if isinstance(exc, (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+        return "connect"
+    if isinstance(exc, smtplib.SMTPException):
+        return "protocol"
     if isinstance(exc, imaplib.IMAP4.error):
         return "protocol"
     if isinstance(exc, OSError):
@@ -923,7 +944,7 @@ def _describe(config: ConnectorConfig) -> dict:
         "accounts": [{"name": a.name, "folders": list(a.folders), "has_address": a.address is not None,
                       "address": a.address,  # the owner's own address, to name the account to the owner
                       "allow_draft_append": a.allow_draft_append, "drafts_folder": a.drafts_folder,
-                      "allow_sort": a.allow_sort}
+                      "allow_sort": a.allow_sort, "allow_send": a.allow_send}
                      for a in config.accounts],
         "calendars": [{"name": c.name} for c in config.calendars],
     }
@@ -1072,6 +1093,126 @@ def _draft(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
     finally:
         close_quietly(imap)
     return {"ok": True, "errors": [], "account": account.name, "folder": account.drafts_folder}
+
+
+# --- sending (Mail-Hub stage 5): one own message over SMTP submission, STARTTLS enforced -----------
+
+
+def _close_smtp(smtp: smtplib.SMTP | None) -> None:
+    if smtp is None:
+        return
+    try:
+        smtp.quit()
+    except Exception:  # noqa: BLE001 - closing must never raise
+        try:
+            smtp.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+REPLY_CHECK_ITEMS = "(UID BODY.PEEK[HEADER.FIELDS (FROM)])"
+
+
+def _reply_target(request: dict, account: MailAccount) -> dict:
+    """The mail being answered: {"folder", "uidvalidity", "uid"} in one of the account's folders."""
+    item = request.get("reply_to_mail")
+    if not isinstance(item, dict) or set(item) != {"folder", "uidvalidity", "uid"}:
+        raise WorkerFailure("bad_request")
+    if item["folder"] not in account.folders:
+        raise WorkerFailure("bad_request")
+    for key in ("uidvalidity", "uid"):
+        if type(item[key]) is not int or not 0 < item[key] < 2 ** 32:
+            raise WorkerFailure("bad_request")
+    return item
+
+
+def _check_reply_target(account: MailAccount, context: ssl.SSLContext, item: dict, to: str,
+                        deadline: Deadline) -> None:
+    """The recipient must be the sender of a mail that is in the account right now (read-only look).
+
+    Any process of this user can start the worker; without this check a direct call could send to anyone
+    once allow_send is on. With it a direct call can only answer someone who wrote to this account.
+    """
+    imap = None
+    try:
+        imap = connect(account, context, deadline)
+        if _examine(imap, item["folder"], deadline) != item["uidvalidity"]:
+            raise WorkerFailure("not_a_reply")
+        imap.set_timeout(deadline.op_timeout())
+        typ, data = imap.uid("FETCH", str(item["uid"]), REPLY_CHECK_ITEMS)
+        if typ != "OK":
+            raise WorkerFailure("protocol")
+        found, conflicts = collect_fetch(data, {item["uid"]})
+        if item["uid"] not in found or item["uid"] in conflicts:
+            raise WorkerFailure("not_a_reply")
+        header = found[item["uid"]].get("HEADER")
+        sender = parse_headers(header if isinstance(header, bytes) else b"")["from"].addr
+        if not sender or sender.lower() != to.lower():
+            raise WorkerFailure("not_a_reply")
+    finally:
+        close_quietly(imap)
+
+
+def _send(request: dict, config: ConnectorConfig, deadline: Deadline) -> dict:
+    """Send one reply for an account with "allow_send": true.
+
+    The parent asks only after the person's level-3 approval; this process checks what it can on its own:
+    the account allows sending, the recipient is the sender of the answered mail (looked up in the account
+    first), the message is built from our validated fields (one recipient, From is the account's address),
+    and the password only ever travels inside TLS. The server must offer STARTTLS; without it the worker
+    stops before AUTH (no plain-text fallback, no implicit-TLS guessing).
+    """
+    roots = _forbidden_roots(request)
+    name = request.get("account")
+    account = config.account(name) if isinstance(name, str) else None
+    if account is None:
+        raise WorkerFailure("bad_request")
+    if not account.allow_send or not account.smtp_host or not account.address:
+        raise WorkerFailure("send_disabled")
+    raw = _draft_message(account, request)
+    target = _reply_target(request, account)
+    smtp = None
+    in_data = False
+    try:
+        context = tls_context(read_ca_file(account.ca_file, roots))
+        _check_reply_target(account, context, target, request["to"], deadline)
+        deadline.check()
+        # a fixed EHLO name: never our host name (it would reach the recipient in Received headers),
+        # and no unbounded getfqdn() lookup
+        smtp = smtplib.SMTP(account.smtp_host, account.smtp_port, local_hostname="[127.0.0.1]",
+                            timeout=deadline.op_timeout())
+        smtp.set_debuglevel(0)  # never print the dialogue (it would hold AUTH)
+        deadline.check()
+        code, _ = smtp.ehlo()
+        if code != 250 or not smtp.has_extn("starttls"):
+            raise WorkerFailure("no_starttls")
+        smtp.starttls(context=context)
+        if not isinstance(smtp.sock, ssl.SSLSocket):
+            raise WorkerFailure("no_starttls")
+        deadline.check()
+        code, _ = smtp.ehlo()
+        if code != 250:
+            raise WorkerFailure("protocol")
+        smtp.login(account.user, account.password)
+        deadline.check()
+        code, _ = smtp.mail(account.address)
+        if code != 250:
+            raise WorkerFailure("rejected")
+        code, _ = smtp.rcpt(request["to"])
+        if code not in (250, 251):
+            raise WorkerFailure("rejected")
+        in_data = True  # from here on a lost answer may mean the server already took the mail
+        code, _ = smtp.data(raw)
+        if code != 250:
+            raise WorkerFailure("rejected")
+    except Exception as exc:  # noqa: BLE001 - the code only, never the text
+        code = error_code(exc)
+        if in_data and not isinstance(exc, (WorkerFailure, smtplib.SMTPDataError)):
+            code = "uncertain"  # never "connect"/"timeout": the parent must not offer a retry
+        return {"ok": False, "errors": [{"account": account.name, "code": code}]}
+    finally:
+        _close_smtp(smtp)
+    return {"ok": True, "errors": [], "account": account.name, "sent": True}
 
 
 # --- sorting (Mail-Hub stage 2): flag important mail, move automated mail to one folder ----------
@@ -1464,6 +1605,8 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
             body = _scan(request, config, deadline, today or date.today())
         elif command == "draft":
             body = _draft(request, config, deadline)
+        elif command == "send":
+            body = _send(request, config, deadline)
         elif command == "sort":
             body = _sort(request, config, deadline)
         elif command == "unsort":

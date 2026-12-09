@@ -755,6 +755,24 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     return 0 if check.ok else 1
 
 
+def level3_approver(config: Config, write=print):  # noqa: ANN001, ANN201 - write as in RemoteChannel
+    """Ask the person through the running `serve` for one level-3 action of this process: the one-time
+    link with tap plus PIN. No serve or no PA_API_TOKEN means no approval (deny), never a fallback."""
+    def approve(summary: str) -> bool:
+        if not config.api_token:
+            write("[remote approvals need `personal-agent serve` and PA_API_TOKEN: denied]")
+            return False
+        from .approval import ApprovalRequest, Level
+        from .remote import RemoteChannel
+
+        channel = RemoteChannel(_local_url(config, ""), config.api_token, threading.Lock(), write=write)
+        request = ApprovalRequest(tool_name="mail_send", level=Level.DANGER, summary=summary, tool_use_id=None,
+                                  scope_label="mail")
+        return channel.ask(request, time.monotonic() + config.approval_timeout_s)
+
+    return approve
+
+
 def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
     """mail list | search | show | sort | undo on the console. list, search, show and sort --dry-run
     only read; sort and undo change the mailbox (flag, move) when switched on. Nothing is ever
@@ -789,6 +807,17 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
         return 1 if error else 0
     if args.mail_command == "undo":
         text, error = service.sort_undo(args.run.strip().lower() if args.run else None)
+        print(text)
+        return 1 if error else 0
+    if args.mail_command == "send":
+        ref = args.id.strip().lower()
+        if not REF_RE.fullmatch(ref):
+            print("id: six hex characters from mail list or mail search")
+            return 2
+        if args.mark:
+            text, error = service.mark_sent_state(ref, args.mark)
+        else:
+            text, error = service.send_draft(ref, level3_approver(config))
         print(text)
         return 1 if error else 0
     if args.mail_command == "list":
@@ -1024,6 +1053,11 @@ def build_parser() -> argparse.ArgumentParser:
                            help="list what lies in the sort folder (last PA_MAIL_SORT_DAYS days, read only)")
     mail_undo = mail_sub.add_parser("undo", help="undo a sort run: mails back to INBOX, flags off")
     mail_undo.add_argument("run", nargs="?", help="the run id from mail sort (default: the latest)")
+    mail_send = mail_sub.add_parser("send", help="send the own draft for one mail after a level-3 approval "
+                                                 "(tap plus PIN; needs serve and PA_MAIL_SEND=on)")
+    mail_send.add_argument("id")
+    mail_send.add_argument("--mark", choices=("sent", "draft"),
+                           help="settle an open send after looking into your sent mail (sends nothing)")
     return parser
 
 
