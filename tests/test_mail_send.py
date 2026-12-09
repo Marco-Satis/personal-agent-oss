@@ -13,32 +13,51 @@ import pytest
 from fake_imap import FakeIMAP, Folder, Msg
 from fake_smtp import FakeSMTP
 from mail_helpers import PASSWORD, USER, account, certs, plain  # noqa: F401 - certs is a fixture
-from personal_agent.mail_worker import COMMANDS, ERROR_CODES, SendPin, handle, make_pin_record
+from personal_agent.mail_worker import (
+    CODE_PERIOD_S, COMMANDS, ERROR_CODES, SendCode, handle, make_code_record, totp)
 from personal_agent.mailconfig import MailConfigError, parse_connector_config
 
 ADDRESS = "me@example.org"
 VALIDITY = 1700000000
 ANSWERED = {"folder": "INBOX", "uidvalidity": VALIDITY, "uid": 1}
-PIN = "135790"
-_PINS: list = []  # the current test's SendPin (the hardened worker's PIN store, in tmp_path)
+SECRET = b"12345678901234567890"
+_CODES: list = []  # the current test's SendCode (the hardened worker's send code, in tmp_path)
 
 
-def make_pins(root):
-    """A send-PIN store like the hardened setup's: record 0600 and counter directory 0700, both ours."""
+class Steps:
+    """A clock one 30-second step further at every check: each send in a test gets its own fresh code."""
+
+    def __init__(self):
+        self.t = 1_700_000_000.0
+
+    def __call__(self):
+        self.t += CODE_PERIOD_S
+        return self.t
+
+    def next_code(self):
+        return totp(SECRET, int(self.t + CODE_PERIOD_S) // CODE_PERIOD_S)
+
+
+def make_codes(root):
+    """A send-code store like the hardened setup's: secret 0600 and state directory 0700, both ours."""
     state = root / "state"
     state.mkdir(parents=True)
     state.chmod(0o700)
-    record = root / "send-pin"
-    record.write_text(make_pin_record(PIN, iterations=1000) + "\n")
+    record = root / "send-code"
+    record.write_text(make_code_record(SECRET) + "\n")
     record.chmod(0o600)
-    return SendPin(record, state)
+    return SendCode(record, state, clock=Steps())
+
+
+def next_code():
+    return _CODES[0].clock.next_code()
 
 
 @pytest.fixture(autouse=True)
-def pins(tmp_path):
-    _PINS[:] = [make_pins(tmp_path / "pin")]
-    yield _PINS[0]
-    _PINS.clear()
+def codes(tmp_path):
+    _CODES[:] = [make_codes(tmp_path / "code")]
+    yield _CODES[0]
+    _CODES.clear()
 
 
 def config_for(*accounts):
@@ -67,8 +86,8 @@ def sender_account(certs, imap):
 def send(cfg, deadline=20, send_pin="hardened", **fields):
     request = {"protocol": 1, "command": "send", "deadline_s": deadline, "account": "work",
                "to": "alice@example.net", "subject": "Re: Budget", "body": "Thanks, done.",
-               "reply_to_mail": ANSWERED, "pin": PIN, **fields}
-    return handle(request, cfg, time.monotonic(), send_pin=_PINS[0] if send_pin == "hardened" else send_pin)
+               "reply_to_mail": ANSWERED, "pin": next_code(), **fields}
+    return handle(request, cfg, time.monotonic(), send_pin=_CODES[0] if send_pin == "hardened" else send_pin)
 
 
 @pytest.fixture
@@ -185,8 +204,8 @@ def test_send_needs_a_valid_answered_mail(smtp, sender_account, answered):
     srv = smtp()
     fields = {} if answered is None else {"reply_to_mail": answered}
     request = {"protocol": 1, "command": "send", "deadline_s": 20, "account": "work", "to": "alice@example.net",
-               "subject": "Re: Budget", "body": "Thanks", "pin": PIN, **fields}
-    response = handle(request, config_for(sender_account(srv.port)), time.monotonic(), send_pin=_PINS[0])
+               "subject": "Re: Budget", "body": "Thanks", "pin": next_code(), **fields}
+    response = handle(request, config_for(sender_account(srv.port)), time.monotonic(), send_pin=_CODES[0])
     assert response["ok"] is False and response["errors"][0]["code"] == "bad_request" and srv.commands == []
 
 
@@ -405,15 +424,15 @@ def test_mail_send_needs_serve_and_api_token(svc_config):
     assert error and "PA_API_TOKEN" in text and lines == []
 
 
-def test_the_send_pin_from_the_approval_goes_only_to_the_worker(svc_config, caplog):
+def test_the_send_code_from_the_approval_goes_only_to_the_worker(svc_config, caplog):
     worker = StubWorker()
     svc, ref = drafted(svc_config, worker)
-    text, error = svc.send_draft(ref, lambda summary: "24681357")
+    text, error = svc.send_draft(ref, lambda summary: "246813")
     assert not error, text
     [payload] = worker.sends()
-    assert payload["pin"] == "24681357"
-    assert "24681357" not in caplog.text and "24681357" not in text
-    assert "24681357" not in (svc_config.state_dir / "mail-sent.log").read_text()
+    assert payload["pin"] == "246813"
+    assert "246813" not in caplog.text and "246813" not in text
+    assert "246813" not in (svc_config.state_dir / "mail-sent.log").read_text()
 
 
 def test_an_approval_without_pin_sends_no_pin_field(svc_config):

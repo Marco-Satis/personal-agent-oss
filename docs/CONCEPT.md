@@ -118,8 +118,8 @@ receives raw mail text, only a short structured summary that you confirmed.
 
 Sending needs the hardened mail worker: systemd starts it per request as its own system user from a
 root-owned copy, behind a Unix socket that only your user may open (checked again with `SO_PEERCRED`), with
-the passwords and the send PIN's hash readable by that user alone. The agent's own processes never hold a
-mail password, need no sudo and keep `NoNewPrivileges`; the send PIN typed on the approval page is passed
+the passwords and the send code's secret (TOTP) readable by that user alone. The agent's own processes never hold a
+mail password, need no sudo and keep `NoNewPrivileges`; the send code typed on the approval page is passed
 to the worker once and never stored.
 
 One deliberate, opt-in exception: the `pa-mail` MCP server (`mail_mcp.py`) lets your own Claude Code

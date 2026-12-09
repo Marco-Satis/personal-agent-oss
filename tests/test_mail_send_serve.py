@@ -1,6 +1,6 @@
-"""Sending through serve: the one-time page asks for the send PIN, serve hands it to the mail worker.
+"""Sending through serve: the one-time page asks for the send code, serve hands it to the mail worker.
 
-The send PIN must never leave serve except on the worker's stdin: not to the app, not to Telegram,
+The send code must never leave serve except on the worker's stdin: not to the app, not to Telegram,
 not to /internal/approvals, not to the process that runs `mail send`.
 """
 import dataclasses
@@ -22,7 +22,7 @@ from personal_agent.telephony import FakeProvider
 
 TOKEN = "t" * 32
 APIN = "731946"
-SPIN = "24681357"
+SPIN = "246813"
 PUBLIC = "https://agent.tailnet.example"
 SUMMARY = "send one mail from work@example.org to alice@example.org\nsubject: Re: x\n\nHallo Alice"
 
@@ -80,6 +80,7 @@ def test_the_page_asks_for_the_send_pin_and_keeps_it_only_after_the_approval_pin
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN) == "need_send_pin"
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN, "12ab56") == "need_send_pin"
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN, "12345") == "need_send_pin"
+    assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN, "24681357") == "need_send_pin"
     assert entry.state == "pending" and entry.secret is None
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "000000", SPIN) == "bad_pin"
     assert entry.secret is None
@@ -141,7 +142,7 @@ def test_the_send_pin_field_is_only_on_send_pages():
     inbox, _, _ = make_inbox()
     send = inbox.register("mail_send", 3, SUMMARY, 120, send_pin=True)
     page = render_page(send, "de")
-    assert 'name="send_pin"' in page and "Sende-PIN" in page and 'type="password"' in page
+    assert 'name="send_pin"' in page and "Sende-Code" in page and 'type="password"' in page
     other = inbox.register("mail_send", 3, SUMMARY, 120)
     assert 'name="send_pin"' not in render_page(other, "en")
 
@@ -229,7 +230,7 @@ def test_the_page_without_a_send_pin_asks_again(served):
     thread, box = in_thread(lambda: http("POST", f"{served.base}/internal/mail-send",
                                          json.dumps({"ref": "abc123"}).encode(), bearer(), timeout=30))
     code, page = approve_on_the_page(served, send_pin="")
-    assert code == 200 and "send PIN" in page and 'name="send_pin"' in page
+    assert code == 200 and "send code" in page and 'name="send_pin"' in page
     [entry] = served.inbox.pending()
     assert served.inbox.resolve(entry.id, entry.csrf, "deny") == "ok"
     thread.join(10)
@@ -316,7 +317,7 @@ def test_mail_send_via_serve_end_to_end(served):
     assert code == 200
     thread.join(10)
     assert box["result"] == ("sent from work@example.org", False)
-    assert lines and "send PIN" in lines[0] and SPIN not in " ".join(lines)
+    assert lines and "send code" in lines[0] and SPIN not in " ".join(lines)
 
 
 @pytest.mark.parametrize("status,needle", [(401, "PA_API_TOKEN"), (429, "another send"), (503, "approval page"),

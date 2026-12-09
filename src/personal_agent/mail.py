@@ -2195,7 +2195,7 @@ class MailService:
         """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` approved this one message
         (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on, the hardened worker
         (PA_MAIL_WORKER_SERVICE=on) and allow_send on the account, and each draft at most once. `approve` returns
-        False (denied), or the send PIN typed on the approval page: the worker checks it itself, nothing here
+        False (denied), or the send code typed on the approval page: the worker checks it itself, nothing here
         keeps it. The text is the one saved by `mail draft`, never a later edit."""
         if not self.config.mail_send:
             return "sending is off (PA_MAIL_SEND=on and allow_send on the account switch it on)", True
@@ -2262,10 +2262,10 @@ class MailService:
                 return f"maybe sent ({code or 'protocol'})" + UNKNOWN_HINT, True
             store.finish(ref, "draft")
             hint = {"send_disabled": ("sending is off for this account (allow_send and smtp_host in the mail config, "
-                                      "the worker's own user and a send PIN)"),
-                    "pin_required": "the send PIN is missing",
-                    "pin_wrong": "wrong send PIN",
-                    "pin_locked": ("sending is locked after 5 wrong send PINs; unlock it in the terminal: "
+                                      "the worker's own user and a send code)"),
+                    "pin_required": "the send code is missing",
+                    "pin_wrong": "wrong send code",
+                    "pin_locked": ("sending is locked after 5 wrong send codes; unlock it in the terminal: "
                                    "sudo scripts/install_mail_worker.sh unlock"),
                     "no_starttls": "the mail server did not offer STARTTLS; nothing was sent",
                     "no_auth": "the mail server offered no login after STARTTLS; nothing was sent",

@@ -1,13 +1,13 @@
 #!/bin/sh
 # The hardened mail worker (README, "Hardened mail worker"): the worker runs as its own system user from a
-# root-owned copy, with the mail config and the send PIN under /etc. systemd starts it once per connection to
+# root-owned copy, with the mail config and the send code's secret under /etc. systemd starts it once per connection to
 # its socket (/run/personal-agent-mail/worker.sock, only your user may connect), so neither serve nor the CLI
 # needs sudo. Run it from the repository with sudo, from your own user (SUDO_USER is the user that may connect):
 #
 #   sudo scripts/install_mail_worker.sh install       system user, directories, root-owned copy, systemd units
 #   sudo scripts/install_mail_worker.sh config FILE   copy the mail config to /etc (FILE stays until you delete it)
-#   sudo scripts/install_mail_worker.sh set-pin       set or change the send PIN (asked twice, never shown)
-#   sudo scripts/install_mail_worker.sh unlock        allow sending again after five wrong send PINs
+#   sudo scripts/install_mail_worker.sh set-code      set up the send code (TOTP) in your authenticator app
+#   sudo scripts/install_mail_worker.sh unlock        allow sending again after five wrong send codes
 #   sudo scripts/install_mail_worker.sh check         show what is in place, change nothing
 #   sudo scripts/install_mail_worker.sh remove        stop the service, remove units and copy (keeps config and user)
 #
@@ -172,35 +172,36 @@ cmd_config() {
     echo "copied to $ETC/pa_mail.json (owner $WORKER_USER, 0600); delete $file yourself once mail works"
 }
 
-cmd_set_pin() {
+cmd_set_code() {
     need_root
     need_user
     [ -f "$PKG/mail_worker.py" ] || die "run install first"
-    # root runs only the root-owned copy, never a file from the repository
-    record="$("$PY" -I -S "$PKG/mail_worker.py" hash-pin)" || die "no PIN was set"
-    printf '%s\n' "$record" >"$ETC/send-pin.new"
-    chown "$WORKER_USER:$WORKER_USER" "$ETC/send-pin.new"
-    chmod 0600 "$ETC/send-pin.new"
-    mv "$ETC/send-pin.new" "$ETC/send-pin"
-    rm -f "$STATE/send-pin-fails"
-    echo "send PIN set; the count of wrong PINs is reset"
+    # root runs only the root-owned copy, never a file from the repository; the key goes to the terminal,
+    # the record (with the secret) only into the file
+    record="$("$PY" -I -S "$PKG/mail_worker.py" new-code)" || die "no send code was set up"
+    printf '%s\n' "$record" >"$ETC/send-code.new"
+    chown "$WORKER_USER:$WORKER_USER" "$ETC/send-code.new"
+    chmod 0600 "$ETC/send-code.new"
+    mv "$ETC/send-code.new" "$ETC/send-code"
+    rm -f "$STATE/send-code-state" "$ETC/send-pin" "$STATE/send-pin-fails"
+    echo "send code set up; the count of wrong codes is reset"
 }
 
 cmd_unlock() {
     need_root
-    rm -f "$STATE/send-pin-fails"
-    echo "sending is unlocked (the count of wrong PINs is reset)"
+    rm -f "$STATE/send-code-state"
+    echo "sending is unlocked (the count of wrong send codes is reset)"
 }
 
 cmd_check() {
     need_root
     status=0
     if id -u "$WORKER_USER" >/dev/null 2>&1; then echo "ok    user $WORKER_USER"; else echo "MISS  user $WORKER_USER"; status=1; fi
-    for path in "$PKG/mail_worker.py" "$ETC/pa_mail.json" "$ETC/send-pin" "$UNITS/$SOCKET_UNIT" "$UNITS/$SERVICE_UNIT"; do
+    for path in "$PKG/mail_worker.py" "$ETC/pa_mail.json" "$ETC/send-code" "$UNITS/$SOCKET_UNIT" "$UNITS/$SERVICE_UNIT"; do
         if [ -f "$path" ]; then echo "ok    $(ls -l "$path" | awk '{print $1, $3, $4}') $path"; else echo "MISS  $path"; status=1; fi
     done
     [ -d "$STATE" ] && echo "ok    $(ls -ld "$STATE" | awk '{print $1, $3, $4}') $STATE" || { echo "MISS  $STATE"; status=1; }
-    if [ -f "$STATE/send-pin-fails" ]; then echo "info  wrong send PINs in a row: $(cat "$STATE/send-pin-fails")"; fi
+    if [ -f "$STATE/send-code-state" ]; then echo "info  wrong send codes in a row: $(cut -d' ' -f1 "$STATE/send-code-state")"; fi
     for m in $MODULES; do
         if [ -f "$PKG/$m" ] && ! cmp -s "$SRC/$m" "$PKG/$m"; then echo "OLD   $PKG/$m differs from the repository: run install"; status=1; fi
     done
@@ -240,9 +241,9 @@ cmd_remove() {
 case "${1:-}" in
     install) cmd_install ;;
     config) shift; cmd_config "$@" ;;
-    set-pin) cmd_set_pin ;;
+    set-code) cmd_set_code ;;
     unlock) cmd_unlock ;;
     check) cmd_check ;;
     remove) cmd_remove ;;
-    *) die "usage: sudo $0 install|config FILE|set-pin|unlock|check|remove" ;;
+    *) die "usage: sudo $0 install|config FILE|set-code|unlock|check|remove" ;;
 esac

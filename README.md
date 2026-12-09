@@ -847,14 +847,14 @@ By default the mail worker runs as your own user and reads the connector file fr
 process of your user could read the passwords too. The hardened setup moves them out of reach:
 
 - the worker runs as its own system user `pa-mail` from a root-owned copy in `/opt/personal-agent`; the connector
-  file is `/etc/personal-agent/pa_mail.json` and the send PIN's hash is `/etc/personal-agent/send-pin` (both
-  `pa-mail`, 0600), the count of wrong send PINs lives in `/var/lib/personal-agent-mail`;
+  file is `/etc/personal-agent/pa_mail.json` and the send code's secret is `/etc/personal-agent/send-code` (both
+  `pa-mail`, 0600), the count of wrong send codes and the last used code live in `/var/lib/personal-agent-mail`;
 - systemd starts one worker per request: `personal-agent-mail.socket` listens on
   `/run/personal-agent-mail/worker.sock` (owned by your user, 0600, `Accept=yes`), and the worker answers only your
   user (checked with `SO_PEERCRED`). `serve`, the CLI and `pa-mail` just connect to the socket: no sudo, and `serve`
   keeps `NoNewPrivileges`. The service runs sandboxed (read-only system, no home, its own `/tmp`, no capabilities,
   a system-call filter) and ends at the latest 210 seconds after it started;
-- only this worker can send, and only with the send PIN typed on the approval page. Five wrong send PINs in a row
+- only this worker can send, and only with the send code typed on the approval page. Five wrong send codes in a row
   lock sending until `unlock`.
 
 Set it up from the repository, as your own user with sudo (only committed module files are installed):
@@ -862,7 +862,7 @@ Set it up from the repository, as your own user with sudo (only committed module
 ```bash
 sudo scripts/install_mail_worker.sh install          # user, directories, root-owned copy, systemd units
 sudo scripts/install_mail_worker.sh config FILE      # copy your connector file to /etc (delete FILE afterwards)
-sudo scripts/install_mail_worker.sh set-pin          # the send PIN, asked twice, never shown
+sudo scripts/install_mail_worker.sh set-code         # the send code: shows a key for your authenticator app
 sudo scripts/install_mail_worker.sh check            # what is in place, plus one describe over the socket
 ```
 

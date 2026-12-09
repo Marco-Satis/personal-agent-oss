@@ -43,8 +43,9 @@ validated fields: exactly one recipient, From is always the account's address. T
 calls `send` only after the person approved that one message at level 3 (tap plus PIN). The worker
 sends only in the hardened setup: it runs as its own system user (systemd starts the root-owned
 copy once per connection to the worker service's socket, config under /etc; it answers only the
-person's own user, checked with SO_PEERCRED) and checks the person's own send PIN against a hash
-only that user can read, with a lock after five wrong PINs. Run as the person's user it answers
+person's own user, checked with SO_PEERCRED) and checks the person's send code (TOTP from an
+authenticator app) against a secret
+only that user can read, with a lock after five wrong codes. Run as the person's user it answers
 send_disabled.
 
 Errors are fixed codes. Exceptions are reported by type name only: the text of an
@@ -65,6 +66,7 @@ if __name__ == "__main__" and not __package__:  # pragma: no cover - exercised t
     if _ROOT not in sys.path:
         sys.path.append(_ROOT)
 
+import base64  # noqa: E402
 import contextlib  # noqa: E402
 import hashlib  # noqa: E402
 import hmac  # noqa: E402
@@ -82,15 +84,16 @@ import sysconfig  # noqa: E402
 import time  # noqa: E402
 from datetime import date, timedelta  # noqa: E402
 from pathlib import Path  # noqa: E402
+from typing import Callable  # noqa: E402
 
-try:  # noqa: E402 - the send PIN's counter lock; without it sending stays off
+try:  # noqa: E402 - the send code's state lock; without it sending stays off
     import fcntl
 except ImportError:  # pragma: no cover - not Linux
     fcntl = None  # type: ignore[assignment]
 
 from personal_agent.mailconfig import (  # noqa: E402
     ADDRESS_RE,
-    SEND_PIN_FILE,
+    SEND_CODE_FILE,
     SYSTEM_CONFIG,
     WORKER_STATE_DIR,
     WORKER_USER,
@@ -275,90 +278,97 @@ def arm_alarm(request: object) -> None:
         signal.alarm(int(seconds) + ALARM_GRACE_S)
 
 
-# --- the send PIN (hardened setup) -------------------------------------------------------
+# --- the send code (hardened setup) ------------------------------------------------------
 
 
-PIN_RE = re.compile(r"[0-9]{6,32}")
-PIN_ITERATIONS = 600_000  # what `hash-pin` writes (PBKDF2-HMAC-SHA256)
-MAX_PIN_ITERATIONS = 10_000_000
-MAX_PIN_FAILS = 5
-PIN_FAILS_FILE = "send-pin-fails"
-_PIN_RECORD_RE = re.compile(r"pbkdf2-sha256\$([0-9]{1,8})\$([0-9a-f]{32,128})\$([0-9a-f]{64})")
+CODE_RE = re.compile(r"[0-9]{6}")
+CODE_DIGITS, CODE_PERIOD_S, CODE_WINDOW = 6, 30, 1  # RFC 6238 with SHA-1: what authenticator apps use
+MAX_CODE_FAILS = 5
+CODE_FAILS_FILE = "send-code-state"  # "<wrong codes in a row> <last accepted time step>"
+_CODE_RECORD_RE = re.compile(r"totp-sha1\$6\$30\$([A-Z2-7]{32})")  # 20 random bytes, base32 without padding
 _STATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def make_pin_record(pin: str, iterations: int = PIN_ITERATIONS, salt: bytes | None = None) -> str:
-    """One line for the send-PIN file: scheme, iterations, salt and the PBKDF2-HMAC-SHA256 hash (hex)."""
-    if not isinstance(pin, str) or not PIN_RE.fullmatch(pin):
-        raise ValueError("the send PIN must be 6 to 32 digits")
-    if not 1 <= iterations <= MAX_PIN_ITERATIONS:
-        raise ValueError("iterations out of range")
-    salt = secrets.token_bytes(16) if salt is None else salt
-    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("ascii"), salt, iterations)
-    return f"pbkdf2-sha256${iterations}${salt.hex()}${digest.hex()}"
+def totp(secret: bytes, step: int, digits: int = CODE_DIGITS) -> str:
+    """The RFC 6238 code for one time step (HMAC-SHA1, dynamic truncation, `digits` digits)."""
+    digest = hmac.new(secret, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return str(value % 10 ** digits).zfill(digits)
 
 
-class SendPin:
-    """The person's own send PIN, checked by this process before any connection for `send`.
+def make_code_record(secret: bytes) -> str:
+    """One line for the send-code file: scheme, digits, period and the secret (base32, as the apps take it)."""
+    if not isinstance(secret, bytes) or len(secret) != 20:
+        raise ValueError("the secret must be 20 bytes")
+    return "totp-sha1$6$30$" + base64.b32encode(secret).decode("ascii")
 
-    In the hardened setup the record (SEND_PIN_FILE) and the counter of wrong PINs (in WORKER_STATE_DIR)
-    belong to the worker's own user: no process of the person's user can read the hash or reset the counter.
-    After MAX_PIN_FAILS wrong PINs in a row, sending stays locked until root removes the counter
-    (scripts/install_mail_worker.sh unlock); a right PIN resets it. Anything unexpected about the two files
-    refuses sending (send_disabled), never the other way round.
+
+class SendCode:
+    """The person's send code from an authenticator app (TOTP), checked by this process before any connection.
+
+    In the hardened setup the secret (SEND_CODE_FILE) and the state (in WORKER_STATE_DIR) belong to the worker's
+    own user: no process of the person's user can read the secret or reset the count. A code is valid for its
+    30-second step and one step on either side; each step is accepted once (a code seen on the screen cannot be
+    used again). After MAX_CODE_FAILS wrong codes in a row, sending stays locked until root clears the state
+    (scripts/install_mail_worker.sh unlock); a right code resets the count. Anything unexpected about the two
+    files refuses sending (send_disabled), never the other way round.
     """
 
-    def __init__(self, record_file: Path, state_dir: Path, max_fails: int = MAX_PIN_FAILS) -> None:
+    def __init__(self, record_file: Path, state_dir: Path, max_fails: int = MAX_CODE_FAILS,
+                 clock: Callable[[], float] = time.time) -> None:
         self.record_file = Path(record_file)
         self.state_dir = Path(state_dir)
         self.max_fails = max_fails
+        self.clock = clock
 
-    def check(self, pin: object) -> None:
-        """Returns for the right PIN; raises WorkerFailure (pin_required, pin_wrong, pin_locked, send_disabled)."""
-        if not isinstance(pin, str) or not pin:
+    def check(self, code: object) -> None:
+        """Returns for a right, unused code; raises WorkerFailure (pin_required, pin_wrong, pin_locked,
+        send_disabled)."""
+        if not isinstance(code, str) or not code:
             raise WorkerFailure("pin_required")  # nothing was tried: not counted
         if fcntl is None:
             raise WorkerFailure("send_disabled")
-        iterations, salt, expected = self._record()
-        fd = self._open_counter()
+        secret = self._secret()
+        fd = self._open_state()
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)  # parallel workers try one PIN after the other
-            fails = self._read_count(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)  # parallel workers try one code after the other
+            fails, last = self._read_state(fd)
             if fails >= self.max_fails:
                 raise WorkerFailure("pin_locked")
-            digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8", "replace")[:64], salt, iterations)
-            if hmac.compare_digest(digest, expected) and PIN_RE.fullmatch(pin):
-                if fails:
-                    with contextlib.suppress(OSError):
-                        self._write_count(fd, 0)
-                return
+            now = int(self.clock()) // CODE_PERIOD_S
+            if CODE_RE.fullmatch(code):
+                for step in range(now - CODE_WINDOW, now + CODE_WINDOW + 1):
+                    if step > last and hmac.compare_digest(totp(secret, step), code):
+                        self._write_state(fd, 0, step)
+                        return
             fails += 1
-            self._write_count(fd, fails)
+            self._write_state(fd, fails, last)
             raise WorkerFailure("pin_locked" if fails >= self.max_fails else "pin_wrong")
         finally:
             os.close(fd)
 
-    def _record(self) -> tuple[int, bytes, bytes]:
+    def _secret(self) -> bytes:
         try:
             fd = os.open(self.record_file, _READ_FLAGS)
         except OSError:
-            raise WorkerFailure("send_disabled") from None  # no PIN set: no sending
+            raise WorkerFailure("send_disabled") from None  # no code set up: no sending
         try:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 512
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 256
                     or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
                 raise WorkerFailure("send_disabled")
-            raw = os.read(fd, 513)
+            raw = os.read(fd, 257)
         except OSError:
             raise WorkerFailure("send_disabled") from None
         finally:
             os.close(fd)
-        match = _PIN_RECORD_RE.fullmatch(raw.decode("ascii", "replace").strip())
-        if match is None or not 1 <= int(match.group(1)) <= MAX_PIN_ITERATIONS or len(match.group(2)) % 2:
+        match = _CODE_RECORD_RE.fullmatch(raw.decode("ascii", "replace").strip())
+        if match is None:
             raise WorkerFailure("send_disabled")
-        return int(match.group(1)), bytes.fromhex(match.group(2)), bytes.fromhex(match.group(3))
+        return base64.b32decode(match.group(1))
 
-    def _open_counter(self) -> int:
+    def _open_state(self) -> int:
         try:
             info = os.lstat(self.state_dir)
         except OSError:
@@ -367,7 +377,7 @@ class SendPin:
                 or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
             raise WorkerFailure("send_disabled")
         try:
-            fd = os.open(self.state_dir / PIN_FAILS_FILE, _STATE_FLAGS, 0o600)
+            fd = os.open(self.state_dir / CODE_FAILS_FILE, _STATE_FLAGS, 0o600)
         except OSError:
             raise WorkerFailure("send_disabled") from None
         try:
@@ -380,20 +390,23 @@ class SendPin:
             raise WorkerFailure("send_disabled")
         return fd
 
-    def _read_count(self, fd: int) -> int:
+    def _read_state(self, fd: int) -> tuple[int, int]:
         try:
-            text = os.pread(fd, 32, 0).decode("ascii", "replace").strip()
+            text = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
         except OSError:
             raise WorkerFailure("send_disabled") from None
         if not text:
-            return 0
-        return int(text) if text.isdigit() and len(text) < 6 else self.max_fails  # a broken counter locks
+            return 0, -1
+        parts = text.split()
+        if len(parts) != 2 or not all(p.isdigit() and len(p) < 16 for p in parts):
+            return self.max_fails, -1  # a broken state file locks
+        return int(parts[0]), int(parts[1])
 
     @staticmethod
-    def _write_count(fd: int, count: int) -> None:
+    def _write_state(fd: int, fails: int, last: int) -> None:
         try:
             os.ftruncate(fd, 0)
-            os.pwrite(fd, f"{count}\n".encode("ascii"), 0)
+            os.pwrite(fd, f"{fails} {max(last, 0)}\n".encode("ascii"), 0)
             os.fsync(fd)
         except OSError:
             raise WorkerFailure("send_disabled") from None
@@ -436,25 +449,29 @@ def peer_problem(fd: int = 0) -> str | None:
     return None if uid == int(expected) else "the peer is not the agreed user"
 
 
-def hash_pin_command() -> int:
-    """`mail_worker.py hash-pin`: read a new send PIN twice from the terminal and print its record line."""
+def new_code_command(clock: Callable[[], float] = time.time) -> int:
+    """`mail_worker.py new-code`: make a new send-code secret, show it for the authenticator app (on stderr), and
+    print its record line on stdout only after the person typed a current code from the app."""
     import getpass
 
-    try:
-        pin = getpass.getpass("New send PIN (6 to 32 digits): ")
-        again = getpass.getpass("The same PIN again: ")
-    except (EOFError, KeyboardInterrupt, OSError):
-        return 2
-    if pin != again:
-        print("the two PINs differ", file=sys.stderr)
-        return 2
-    try:
-        record = make_pin_record(pin)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    print(record)
-    return 0
+    secret = secrets.token_bytes(20)
+    key = base64.b32encode(secret).decode("ascii")
+    print("Add this key in your authenticator app (e.g. Google Authenticator: + > Enter a setup key,\n"
+          "time based):\n\n    " + " ".join(key[i:i + 4] for i in range(0, len(key), 4)) + "\n\n"
+          "or as a link: otpauth://totp/personal-agent:send?secret=" + key
+          + "&issuer=personal-agent&algorithm=SHA1&digits=6&period=30\n", file=sys.stderr)
+    for _ in range(3):
+        try:
+            code = getpass.getpass("Current 6-digit code from the app: ").strip()
+        except (EOFError, KeyboardInterrupt, OSError):
+            return 2
+        now = int(clock()) // CODE_PERIOD_S
+        if CODE_RE.fullmatch(code) and any(hmac.compare_digest(totp(secret, s), code)
+                                           for s in range(now - CODE_WINDOW, now + CODE_WINDOW + 1)):
+            print(make_code_record(secret))
+            return 0
+        print("that code does not match; check the key and the clock of the phone", file=sys.stderr)
+    return 2
 
 
 # --- TLS -------------------------------------------------------------------------------
@@ -1369,11 +1386,11 @@ def _check_reply_target(account: MailAccount, context: ssl.SSLContext, item: dic
         close_quietly(imap)
 
 
-def _send(request: dict, config: ConnectorConfig, deadline: Deadline, send_pin: SendPin | None) -> dict:
+def _send(request: dict, config: ConnectorConfig, deadline: Deadline, send_pin: SendCode | None) -> dict:
     """Send one reply for an account with "allow_send": true.
 
     The parent asks only after the person's level-3 approval; this process checks what it can on its own:
-    it runs as its own system user (send_pin is only set then) and the person's send PIN is right, the
+    it runs as its own system user (send_pin is only set then) and the person's send code is right, the
     account allows sending, the recipient is the sender of the answered mail (looked up in the account
     first), the message is built from our validated fields (one recipient, From is the account's address),
     and the password only ever travels inside TLS. The server must offer STARTTLS; without it the worker
@@ -1388,7 +1405,7 @@ def _send(request: dict, config: ConnectorConfig, deadline: Deadline, send_pin: 
         raise WorkerFailure("send_disabled")
     raw = _draft_message(account, request)
     target = _reply_target(request, account)
-    send_pin.check(request.get("pin"))  # before any connection; a wrong PIN counts towards the lock
+    send_pin.check(request.get("pin"))  # the send code, before any connection; a wrong one counts towards the lock
     smtp = None
     in_data = False
     try:
@@ -1803,7 +1820,7 @@ def _review(request: dict, config: ConnectorConfig, deadline: Deadline, today: d
 
 
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
-           clock=time.monotonic, send_pin: SendPin | None = None) -> dict:
+           clock=time.monotonic, send_pin: SendCode | None = None) -> dict:
     """One request -> one response dict (protocol, ok, errors, ...). send_pin is set only in the hardened
     setup; without it `send` answers send_disabled."""
     try:
@@ -1848,11 +1865,11 @@ def main(argv: list[str] | None = None) -> int:
 
     Run as the worker's own system user (the hardened setup: its service starts it with stdin and stdout on the
     connection), it answers only the agreed peer (exit 1 without a byte otherwise), reads the config from
-    SYSTEM_CONFIG, ignores PA_MAIL_CONFIG, and only then can `send` (with the send PIN).
-    `hash-pin` as the only argument prints the record line for a new send PIN instead (the install script)."""
+    SYSTEM_CONFIG, ignores PA_MAIL_CONFIG, and only then can `send` (with the send code).
+    `new-code` as the only argument sets up a new send code instead (the install script)."""
     args = argv or []
-    if args == ["hash-pin"]:
-        return hash_pin_command()
+    if args == ["new-code"]:
+        return new_code_command()
     if args:
         return 2
     if peer_problem(0) is not None:
@@ -1882,7 +1899,7 @@ def main(argv: list[str] | None = None) -> int:
                 # Key paths only (never a value): safe to show the person.
                 response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": "config", "detail": str(exc)}]}
             else:
-                send_pin = SendPin(SEND_PIN_FILE, WORKER_STATE_DIR) if system else None
+                send_pin = SendCode(SEND_CODE_FILE, WORKER_STATE_DIR) if system else None
                 response = handle(request, config, time.monotonic(), send_pin=send_pin)
     except WorkerFailure as exc:
         response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": exc.code}]}

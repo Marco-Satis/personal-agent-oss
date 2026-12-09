@@ -508,9 +508,9 @@ class Handler(BaseHTTPRequestHandler):
     # --- mail send: local API (Mail-Hub stage 5, hardened worker) ---
 
     def _mail_send(self, body: bytes) -> None:
-        """Send one own draft after a level-3 approval whose page also asks for the send PIN.
+        """Send one own draft after a level-3 approval whose page also asks for the send code.
 
-        `mail send` asks serve to do it because only serve shows the one-time page: the send PIN goes
+        `mail send` asks serve to do it because only serve shows the one-time page: the send code goes
         from that form to the mail worker's stdin and nowhere else. The answer waits for the approval.
         """
         from .mail import REF_RE, MailService

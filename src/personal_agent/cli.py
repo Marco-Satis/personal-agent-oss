@@ -765,7 +765,7 @@ MAIL_SEND_HTTP = {
 
 def mail_send_via_serve(config: Config, ref: str, write=print, opener=None) -> tuple[str, bool]:  # noqa: ANN001
     """`mail send`: the running `serve` asks for the level-3 approval (one-time link with tap, approval PIN
-    and send PIN) and sends the draft itself, so the send PIN never reaches this process. No serve or no
+    and send code) and sends the draft itself, so the send code never reaches this process. No serve or no
     PA_API_TOKEN means nothing is sent, never a fallback."""
     if not config.api_token:
         return "not sent: sending needs `personal-agent serve` and PA_API_TOKEN (the approval page runs there)", True
@@ -776,7 +776,7 @@ def mail_send_via_serve(config: Config, ref: str, write=print, opener=None) -> t
     request.add_unredirected_header("Authorization", f"Bearer {config.api_token}")
     request.add_header("Content-Type", "application/json")
     minutes = max(1, round(config.approval_timeout_s / 60))
-    write(f"[approval link goes out now: approve on the page with the approval PIN and the send PIN "
+    write(f"[approval link goes out now: approve on the page with the approval PIN and the send code "
           f"within {minutes} min]")
     try:  # the answer waits for the approval and the worker; serve gives up before this does
         with (opener or local_opener())(request, timeout=config.approval_timeout_s + config.mail_timeout_s + 30) \
@@ -1075,7 +1075,7 @@ def build_parser() -> argparse.ArgumentParser:
     mail_undo = mail_sub.add_parser("undo", help="undo a sort run: mails back to INBOX, flags off")
     mail_undo.add_argument("run", nargs="?", help="the run id from mail sort (default: the latest)")
     mail_send = mail_sub.add_parser("send", help="send the own draft for one mail after a level-3 approval "
-                                                 "(one-time page with approval PIN and send PIN; serve sends "
+                                                 "(one-time page with approval PIN and send code; serve sends "
                                                  "it, needs PA_MAIL_SEND=on and the hardened worker)")
     mail_send.add_argument("id")
     mail_send.add_argument("--mark", choices=("sent", "draft"),

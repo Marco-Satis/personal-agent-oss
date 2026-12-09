@@ -1,7 +1,7 @@
-"""The hardened mail worker: its own system user behind a systemd socket, config under /etc, and the send PIN.
+"""The hardened mail worker: its own system user behind a systemd socket, config under /etc, and the send code.
 
 Nothing here needs root or the system user: the units are checked as the script writes them, the socket path
-with the real worker behind a stand-in service, the PIN store lives in tmp_path.
+with the real worker behind a stand-in service, the send-code secret and its state live in tmp_path.
 """
 
 import dataclasses
@@ -25,16 +25,19 @@ from personal_agent import mail as mail_mod
 from personal_agent.config import Config, ConfigError
 from personal_agent.mail import WorkerClient, WorkerError, worker_client, worker_problem
 from personal_agent.mail_worker import (
-    MAX_PIN_FAILS,
+    CODE_FAILS_FILE,
+    CODE_PERIOD_S,
+    MAX_CODE_FAILS,
     PEER_UID_ENV,
-    PIN_FAILS_FILE,
-    SendPin,
+    SendCode,
     WorkerFailure,
     handle,
     main,
-    make_pin_record,
+    make_code_record,
+    new_code_command,
     peer_problem,
     system_mode,
+    totp,
 )
 from personal_agent.mailconfig import (
     INSTALLED_WORKER,
@@ -47,123 +50,190 @@ from personal_agent.mailconfig import (
     parse_connector_config,
 )
 
-PIN = "246801"
+SECRET = b"12345678901234567890"  # the RFC 6238 test secret (appendix B, SHA-1)
+NOW = 1_700_000_000.0
 
 
-def make_pins(root, pin=PIN, max_fails=MAX_PIN_FAILS):
+class Clock:
+    def __init__(self, t=NOW):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def make_codes(root, secret=SECRET, max_fails=MAX_CODE_FAILS, now=NOW):
     state = root / "state"
     state.mkdir(parents=True)
     state.chmod(0o700)
-    record = root / "send-pin"
-    record.write_text(make_pin_record(pin, iterations=1000) + "\n")
+    record = root / "send-code"
+    record.write_text(make_code_record(secret) + "\n")
     record.chmod(0o600)
-    return SendPin(record, state, max_fails=max_fails)
+    return SendCode(record, state, max_fails=max_fails, clock=Clock(now))
 
 
-def fails(pins):
-    path = pins.state_dir / PIN_FAILS_FILE
-    return path.read_text().strip() if path.exists() else ""
+def code_at(codes, steps=0):
+    """The app's code `steps` time steps away from the store's clock."""
+    return totp(SECRET, int(codes.clock()) // CODE_PERIOD_S + steps)
 
 
-# --- the PIN store ---------------------------------------------------------------------------------
+def wrong_code(codes):
+    window = {code_at(codes, k) for k in (-1, 0, 1)}
+    return next(c for c in ("000000", "111111", "999999") if c not in window)
 
 
-def test_the_right_pin_passes_and_counts_nothing(tmp_path):
-    pins = make_pins(tmp_path)
-    pins.check(PIN)
-    assert fails(pins) in ("", "0")
+def state(codes):
+    path = codes.state_dir / CODE_FAILS_FILE
+    return path.read_text().split() if path.exists() else []
 
 
-def test_a_missing_pin_is_not_counted(tmp_path):
-    pins = make_pins(tmp_path)
+# --- the send code ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("t", "code"), [(59, "94287082"), (1111111109, "07081804"), (1111111111, "14050471"),
+                                         (1234567890, "89005924"), (2000000000, "69279037"),
+                                         (20000000000, "65353130")])
+def test_totp_matches_the_rfc_6238_vectors(t, code):
+    assert totp(SECRET, t // 30, digits=8) == code
+    assert totp(SECRET, t // 30) == code[-6:]  # the apps show the last 6 digits
+
+
+def test_the_record_is_the_secret_in_base32_as_the_apps_take_it():
+    assert make_code_record(SECRET) == "totp-sha1$6$30$GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+
+@pytest.mark.parametrize("secret", [b"", b"x" * 19, b"x" * 21, "12345678901234567890", None])
+def test_make_code_record_takes_only_20_bytes(secret):
+    with pytest.raises(ValueError):
+        make_code_record(secret)
+
+
+def test_the_current_code_passes_once(tmp_path):
+    codes = make_codes(tmp_path)
+    codes.check(code_at(codes))
+    assert state(codes) == ["0", str(int(NOW) // 30)]
+    with pytest.raises(WorkerFailure) as err:
+        codes.check(code_at(codes))  # read off the screen and tried again: refused
+    assert err.value.code == "pin_wrong" and state(codes)[0] == "1"
+
+
+@pytest.mark.parametrize(("steps", "passes"), [(-2, False), (-1, True), (0, True), (1, True), (2, False)])
+def test_one_step_either_side_passes_and_no_more(tmp_path, steps, passes):
+    codes = make_codes(tmp_path)
+    if passes:
+        codes.check(code_at(codes, steps))
+        assert state(codes)[0] == "0"
+    else:
+        with pytest.raises(WorkerFailure) as err:
+            codes.check(code_at(codes, steps))
+        assert err.value.code == "pin_wrong"
+
+
+def test_an_older_code_after_a_newer_one_is_refused(tmp_path):
+    codes = make_codes(tmp_path)
+    codes.check(code_at(codes, 1))
+    with pytest.raises(WorkerFailure) as err:
+        codes.check(code_at(codes, 0))
+    assert err.value.code == "pin_wrong"
+
+
+def test_the_next_step_works_again(tmp_path):
+    codes = make_codes(tmp_path)
+    codes.check(code_at(codes))
+    codes.clock.t += CODE_PERIOD_S
+    codes.check(code_at(codes))
+    assert state(codes) == ["0", str(int(NOW) // 30 + 1)]
+
+
+def test_a_missing_code_is_not_counted(tmp_path):
+    codes = make_codes(tmp_path)
     for value in (None, "", 123456):
         with pytest.raises(WorkerFailure) as err:
-            pins.check(value)
+            codes.check(value)
         assert err.value.code == "pin_required"
-    assert fails(pins) == ""
+    assert state(codes) == []
 
 
-def test_wrong_pins_lock_after_the_limit_and_the_right_one_no_longer_helps(tmp_path):
-    pins = make_pins(tmp_path)
-    codes = []
-    for _ in range(MAX_PIN_FAILS):
+def test_wrong_codes_lock_after_the_limit_and_the_right_one_no_longer_helps(tmp_path):
+    codes = make_codes(tmp_path)
+    found = []
+    for _ in range(MAX_CODE_FAILS):
         with pytest.raises(WorkerFailure) as err:
-            pins.check("000000")
-        codes.append(err.value.code)
-    assert codes == ["pin_wrong"] * (MAX_PIN_FAILS - 1) + ["pin_locked"]
+            codes.check(wrong_code(codes))
+        found.append(err.value.code)
+    assert found == ["pin_wrong"] * (MAX_CODE_FAILS - 1) + ["pin_locked"]
     with pytest.raises(WorkerFailure) as err:
-        pins.check(PIN)
-    assert err.value.code == "pin_locked" and fails(pins) == str(MAX_PIN_FAILS)
+        codes.check(code_at(codes))
+    assert err.value.code == "pin_locked" and state(codes)[0] == str(MAX_CODE_FAILS)
 
 
-def test_a_right_pin_resets_the_counter(tmp_path):
-    pins = make_pins(tmp_path)
+def test_a_right_code_resets_the_counter(tmp_path):
+    codes = make_codes(tmp_path)
     for _ in range(2):
         with pytest.raises(WorkerFailure):
-            pins.check("999999")
-    assert fails(pins) == "2"
-    pins.check(PIN)
-    assert fails(pins) == "0"
+            codes.check(wrong_code(codes))
+    assert state(codes)[0] == "2"
+    codes.check(code_at(codes))
+    assert state(codes)[0] == "0"
 
 
-@pytest.mark.parametrize("guess", ["24680", "246801 ", "２４６８０１", "x" * 500])
-def test_malformed_pins_are_wrong_pins(tmp_path, guess):
-    pins = make_pins(tmp_path)
+@pytest.mark.parametrize("guess", ["short", "spaced", "fullwidth", "long"])
+def test_malformed_codes_are_wrong_codes(tmp_path, guess):
+    codes = make_codes(tmp_path)
+    right = code_at(codes)
+    value = {"short": right[:5], "spaced": right + " ",
+             "fullwidth": right.translate({ord(d): 0xFF10 + int(d) for d in "0123456789"}),
+             "long": right * 50}[guess]
     with pytest.raises(WorkerFailure) as err:
-        pins.check(guess)
-    assert err.value.code == "pin_wrong" and fails(pins) == "1"
+        codes.check(value)
+    assert err.value.code == "pin_wrong" and state(codes)[0] == "1"
 
 
-def test_a_broken_counter_locks(tmp_path):
-    pins = make_pins(tmp_path)
-    (pins.state_dir / PIN_FAILS_FILE).write_text("garbage")
+@pytest.mark.parametrize("broken", ["garbage", "3", "1 2 3", "-1 5"])
+def test_a_broken_state_locks(tmp_path, broken):
+    codes = make_codes(tmp_path)
+    (codes.state_dir / CODE_FAILS_FILE).write_text(broken)
     with pytest.raises(WorkerFailure) as err:
-        pins.check(PIN)
+        codes.check(code_at(codes))
     assert err.value.code == "pin_locked"
 
 
-@pytest.mark.parametrize("damage", ["missing", "group_readable", "garbage", "symlink"])
+@pytest.mark.parametrize("damage", ["missing", "group_readable", "garbage", "old_pin_record", "short_secret",
+                                    "symlink"])
 def test_an_unusable_record_means_no_sending(tmp_path, damage):
-    pins = make_pins(tmp_path)
+    codes = make_codes(tmp_path)
     if damage == "missing":
-        pins.record_file.unlink()
+        codes.record_file.unlink()
     elif damage == "group_readable":
-        pins.record_file.chmod(0o640)
+        codes.record_file.chmod(0o640)
     elif damage == "garbage":
-        pins.record_file.write_text("246801\n")
+        codes.record_file.write_text("246801\n")
+    elif damage == "old_pin_record":
+        codes.record_file.write_text("pbkdf2-sha256$600000$c2FsdA==$aGFzaA==\n")
+    elif damage == "short_secret":
+        codes.record_file.write_text("totp-sha1$6$30$GEZDGNBVGY3TQOJQ\n")
     else:
-        real = tmp_path / "real-pin"
-        pins.record_file.rename(real)
-        pins.record_file.symlink_to(real)
+        real = tmp_path / "real-code"
+        codes.record_file.rename(real)
+        codes.record_file.symlink_to(real)
     with pytest.raises(WorkerFailure) as err:
-        pins.check(PIN)
+        codes.check(code_at(codes))
     assert err.value.code == "send_disabled"
 
 
-@pytest.mark.parametrize("damage", ["open_dir", "missing_dir", "counter_symlink"])
-def test_an_unsafe_counter_means_no_sending(tmp_path, damage):
-    pins = make_pins(tmp_path)
+@pytest.mark.parametrize("damage", ["open_dir", "missing_dir", "state_symlink"])
+def test_an_unsafe_state_means_no_sending(tmp_path, damage):
+    codes = make_codes(tmp_path)
     if damage == "open_dir":
-        pins.state_dir.chmod(0o755)
+        codes.state_dir.chmod(0o755)
     elif damage == "missing_dir":
-        pins.state_dir.rmdir()
+        codes.state_dir.rmdir()
     else:
-        (tmp_path / "elsewhere").write_text("0")
-        (pins.state_dir / PIN_FAILS_FILE).symlink_to(tmp_path / "elsewhere")
+        (tmp_path / "elsewhere").write_text("0 0")
+        (codes.state_dir / CODE_FAILS_FILE).symlink_to(tmp_path / "elsewhere")
     with pytest.raises(WorkerFailure) as err:
-        pins.check(PIN)
+        codes.check(code_at(codes))
     assert err.value.code == "send_disabled"
-
-
-@pytest.mark.parametrize("pin", ["12345", "12a456", "1" * 33, "", None])
-def test_make_pin_record_only_takes_6_to_32_digits(pin):
-    with pytest.raises(ValueError):
-        make_pin_record(pin, iterations=1000)
-
-
-def test_the_record_holds_no_pin_and_differs_per_salt():
-    one, two = make_pin_record(PIN, iterations=1000), make_pin_record(PIN, iterations=1000)
-    assert one != two and PIN not in one and one.startswith("pbkdf2-sha256$1000$")
 
 
 # --- the worker's send command with and without the hardened setup ---------------------------------
@@ -189,16 +259,17 @@ def send_request(**fields):
 
 
 def test_without_the_hardened_setup_the_worker_never_sends(smtp_server, certs):
-    response = handle(send_request(pin=PIN), send_config(smtp_server.port, certs), time.monotonic())
+    response = handle(send_request(pin="123456"), send_config(smtp_server.port, certs), time.monotonic())
     assert response["errors"][0]["code"] == "send_disabled" and smtp_server.commands == []
 
 
-@pytest.mark.parametrize(("pin", "code"), [(None, "pin_required"), ("111111", "pin_wrong")])
-def test_a_missing_or_wrong_pin_stops_before_any_connection(tmp_path, smtp_server, certs, pin, code):
-    fields = {} if pin is None else {"pin": pin}
+@pytest.mark.parametrize(("pin", "code"), [(None, "pin_required"), ("wrong", "pin_wrong")])
+def test_a_missing_or_wrong_code_stops_before_any_connection(tmp_path, smtp_server, certs, pin, code):
+    codes = make_codes(tmp_path)
+    fields = {} if pin is None else {"pin": wrong_code(codes)}
     response = handle(send_request(**fields), send_config(smtp_server.port, certs), time.monotonic(),
-                      send_pin=make_pins(tmp_path))
-    # the IMAP port 993 is never contacted either: the PIN is checked before the reply lookup
+                      send_pin=codes)
+    # the IMAP port 993 is never contacted either: the code is checked before the reply lookup
     assert response["errors"][0]["code"] == code and smtp_server.commands == []
 
 
@@ -208,21 +279,58 @@ def test_the_worker_runs_as_the_person_here():
 
 def test_the_worker_refuses_unknown_arguments():
     assert main(["--debug"]) == 2
+    assert main(["hash-pin"]) == 2  # the old fixed PIN is gone
 
 
-def test_hash_pin_prints_one_record_and_never_the_pin(monkeypatch, capsys):
-    answers = iter([PIN, PIN])
-    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(answers))
-    assert main(["hash-pin"]) == 0
-    out = capsys.readouterr().out.strip()
-    assert out.startswith("pbkdf2-sha256$600000$") and PIN not in out
+def new_code(monkeypatch, answers, clock=Clock()):
+    """Runs `new-code` with the RFC secret instead of a random one and `answers` typed at the prompt."""
+    typed = iter(answers)
+
+    def prompt(text=""):
+        answer = next(typed)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("secrets.token_bytes", lambda n: SECRET[:n])
+    monkeypatch.setattr("getpass.getpass", prompt)
+    return new_code_command(clock=clock)
 
 
-def test_hash_pin_refuses_two_different_pins(monkeypatch, capsys):
-    answers = iter([PIN, "135791"])
-    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(answers))
-    assert main(["hash-pin"]) == 2
+def test_new_code_prints_the_record_after_a_matching_code(monkeypatch, capsys):
+    now = totp(SECRET, int(NOW) // CODE_PERIOD_S)
+    assert new_code(monkeypatch, [" " + now + " "]) == 0
+    out, err = capsys.readouterr()
+    assert out.strip() == make_code_record(SECRET)
+    assert "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ" in err  # typed into the app by hand
+    assert "otpauth://totp/personal-agent:send?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&" in err
+
+
+def test_new_code_takes_the_code_of_a_neighbouring_step(monkeypatch, capsys):
+    previous = totp(SECRET, int(NOW) // CODE_PERIOD_S - 1)
+    assert new_code(monkeypatch, [previous]) == 0
+
+
+def test_new_code_writes_nothing_after_three_wrong_codes(monkeypatch, capsys):
+    window = {totp(SECRET, int(NOW) // CODE_PERIOD_S + k) for k in (-1, 0, 1)}
+    wrong = next(c for c in ("000000", "111111", "999999") if c not in window)
+    assert new_code(monkeypatch, [wrong, "12345", wrong]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and err.count("that code does not match") == 3
+
+
+@pytest.mark.parametrize("stop", [EOFError(), KeyboardInterrupt()])
+def test_new_code_stops_quietly_when_the_prompt_ends(monkeypatch, capsys, stop):
+    assert new_code(monkeypatch, [stop]) == 2
     assert capsys.readouterr().out == ""
+
+
+def test_main_runs_new_code(monkeypatch, capsys):
+    monkeypatch.setattr("secrets.token_bytes", lambda n: SECRET[:n])
+    monkeypatch.setattr("getpass.getpass",
+                        lambda text="": totp(SECRET, int(time.time()) // CODE_PERIOD_S))
+    assert main(["new-code"]) == 0
+    assert capsys.readouterr().out.strip() == make_code_record(SECRET)
 
 
 # --- the install script matches the code -----------------------------------------------------------
