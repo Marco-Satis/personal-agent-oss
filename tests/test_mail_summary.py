@@ -172,3 +172,17 @@ def test_a_busy_machine_is_not_asked():
         raise AssertionError("must not be called")
 
     assert LocalSummarizer("http://127.0.0.1:1", "m", post=post, busy=lambda: True).summarize("a", "b c d") == []
+
+
+def test_filler_points_are_left_out():
+    from personal_agent.mailsum import clean_answer
+
+    answer = ("- Es handelt sich um eine Nachricht von Kim vom Beispielshop zu deiner Bestellung Nr.1000000001.\n"
+              "- Die Lieferung verschiebt sich.\n"
+              "- Die E-Mail enthält keine spezifischen Beträge, Fristen oder Termine; sie dient als Information.")
+    assert clean_answer(answer, "Bestellung Nr.1000000001") == ["Die Lieferung verschiebt sich."]
+    for kept in ("Die Rechnung enthält keine Mehrwertsteuer.",
+                 "Keine Termine mehr frei.",
+                 "Es handelt sich um eine Nachricht von deiner Bank, dass das Konto gesperrt ist."):
+        assert clean_answer(f"- {kept}", "Betreff") == [kept]
+    assert clean_answer("- Keine Beträge oder Fristen genannt.", "Betreff") == []
