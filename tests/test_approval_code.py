@@ -60,6 +60,7 @@ def test_three_wrong_codes_deny_the_request():
 @pytest.mark.parametrize("result,outcome,state", [
     ("pin_locked", "code_locked", "denied"),
     ("pin_required", "need_code", "pending"),
+    ("pin_used", "used_code", "pending"),
     ("unavailable", "code_unavailable", "pending"),
     ("bad_request", "code_unavailable", "pending"),   # a worker older than the verify command
     ("send_disabled", "code_unavailable", "pending"),  # no code set up: never the PIN instead
@@ -95,6 +96,26 @@ def test_a_second_tap_during_the_check_burns_no_second_try():
     assert answers == ["invalid"] and calls == [CODE]
 
 
+def test_a_used_code_burns_no_try_and_counts_nowhere():
+    inbox = inbox_with(lambda code: "pin_used")
+    entry = inbox.register("mcp__mail__delete", 3, SUMMARY, 120)
+    for _ in range(10):
+        assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "", CODE) == "used_code"
+    assert entry.state == "pending" and entry.pin_attempts == 0 and not inbox.lockout.disabled()
+
+
+def test_a_link_alone_never_reaches_the_workers_limit():
+    tried = []
+    inbox = inbox_with(lambda code: tried.append(code) or "pin_wrong")
+    for _ in range(5):
+        entry = inbox.register("mcp__mail__delete", 3, SUMMARY, 120)
+        if entry is None:
+            break
+        for _ in range(3):
+            inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "", CODE)
+    assert len(tried) < MAX_CODE_FAILS  # serve's own lockout stops first
+
+
 def test_deny_never_needs_a_code():
     inbox = inbox_with(lambda code: pytest.fail("deny checks nothing"))
     entry = inbox.register("mcp__mail__delete", 3, SUMMARY, 120)
@@ -128,8 +149,8 @@ def test_verify_checks_counts_and_locks(tmp_path):
     wrong = "000000" if right != "000000" else "111111"
     assert verify(codes, "") == "pin_required"
     assert verify(codes, right) == "ok"
-    assert verify(codes, right) == "pin_wrong"  # each time step counts once
-    for _ in range(MAX_CODE_FAILS - 2):
+    assert verify(codes, right) == "pin_used"  # each time step counts once, and a repeat is no guess
+    for _ in range(MAX_CODE_FAILS - 1):
         assert verify(codes, wrong) == "pin_wrong"
     assert verify(codes, wrong) == "pin_locked"
 

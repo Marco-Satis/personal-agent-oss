@@ -160,7 +160,7 @@ ERROR_CODES = frozenset((
     "append_disabled", "drafts_folder_missing", "mismatch", "http_status", "redirect_refused", "not_calendar",
     "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing", "sort_folder_special",
     "sort_folder_changed", "send_disabled", "no_starttls", "rejected", "uncertain", "no_auth", "not_a_reply",
-    "pin_required", "pin_wrong", "pin_locked",
+    "pin_required", "pin_wrong", "pin_used", "pin_locked",
 ))
 COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send", "verify")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
@@ -303,8 +303,9 @@ def arm_alarm(request: object) -> None:
 
 CODE_RE = re.compile(r"[0-9]{6}")
 CODE_DIGITS, CODE_PERIOD_S, CODE_WINDOW = 6, 30, 1  # RFC 6238 with SHA-1: what authenticator apps use
-MAX_CODE_FAILS = 5
-CODE_FAILS_FILE = "send-code-state"  # "<wrong codes in a row> <last accepted time step>"
+MAX_CODE_FAILS = 10                  # wrong codes within CODE_FAIL_WINDOW_S; serve stops its own pages at 6
+CODE_FAIL_WINDOW_S = 24 * 60 * 60
+CODE_FAILS_FILE = "send-code-state"  # "<count> <last accepted time step> <time of each wrong code>"
 _CODE_RECORD_RE = re.compile(r"totp-sha1\$6\$30\$([A-Z2-7]{32})")  # 20 random bytes, base32 without padding
 _STATE_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -330,9 +331,11 @@ class SendCode:
     In the hardened setup the secret (SEND_CODE_FILE) and the state (in WORKER_STATE_DIR) belong to the worker's
     own user: no process of the person's user can read the secret or reset the count. A code is valid for its
     30-second step and one step on either side; each step is accepted once (a code seen on the screen cannot be
-    used again). After MAX_CODE_FAILS wrong codes in a row, sending stays locked until root clears the state
-    (scripts/install_mail_worker.sh unlock); a right code resets the count. Anything unexpected about the two
-    files refuses sending (send_disabled), never the other way round.
+    used again, and offering it a second time is pin_used, not a wrong guess). With MAX_CODE_FAILS wrong codes
+    within 24 hours the code is locked until the oldest one is a day old, or until root clears the state
+    (scripts/install_mail_worker.sh unlock). A right code does NOT reset the count: otherwise a process of the
+    person's user could guess a few times after every real use, forever. Anything unexpected about the two files
+    refuses sending (send_disabled or pin_locked), never the other way round.
     """
 
     def __init__(self, record_file: Path, state_dir: Path, max_fails: int = MAX_CODE_FAILS,
@@ -343,8 +346,8 @@ class SendCode:
         self.clock = clock
 
     def check(self, code: object) -> None:
-        """Returns for a right, unused code; raises WorkerFailure (pin_required, pin_wrong, pin_locked,
-        send_disabled)."""
+        """Returns for a right, unused code; raises WorkerFailure (pin_required, pin_wrong, pin_used,
+        pin_locked, send_disabled)."""
         if not isinstance(code, str) or not code:
             raise WorkerFailure("pin_required")  # nothing was tried: not counted
         if fcntl is None:
@@ -353,18 +356,24 @@ class SendCode:
         fd = self._open_state()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)  # parallel workers try one code after the other
-            fails, last = self._read_state(fd)
-            if fails >= self.max_fails:
+            wrong, last = self._read_state(fd)
+            clock = self.clock()
+            wrong = [t for t in wrong if clock - t < CODE_FAIL_WINDOW_S]
+            if len(wrong) >= self.max_fails:
                 raise WorkerFailure("pin_locked")
-            now = int(self.clock()) // CODE_PERIOD_S
+            now = int(clock) // CODE_PERIOD_S
             if CODE_RE.fullmatch(code):
-                for step in range(now - CODE_WINDOW, now + CODE_WINDOW + 1):
-                    if step > last and hmac.compare_digest(totp(secret, step), code):
-                        self._write_state(fd, 0, step)
+                matched = [step for step in range(now - CODE_WINDOW, now + CODE_WINDOW + 1)
+                           if hmac.compare_digest(totp(secret, step), code)]
+                for step in matched:
+                    if step > last:
+                        self._write_state(fd, wrong, step)
                         return
-            fails += 1
-            self._write_state(fd, fails, last)
-            raise WorkerFailure("pin_locked" if fails >= self.max_fails else "pin_wrong")
+                if matched:
+                    raise WorkerFailure("pin_used")  # the right code once more: nothing was guessed
+            wrong.append(int(clock))
+            self._write_state(fd, wrong, last)
+            raise WorkerFailure("pin_locked" if len(wrong) >= self.max_fails else "pin_wrong")
         finally:
             os.close(fd)
 
@@ -410,23 +419,30 @@ class SendCode:
             raise WorkerFailure("send_disabled")
         return fd
 
-    def _read_state(self, fd: int) -> tuple[int, int]:
+    def _read_state(self, fd: int) -> tuple[list[float], int]:
+        """(times of the wrong codes, last accepted step). A broken file locks (pin_locked)."""
         try:
-            text = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+            text = os.pread(fd, 1024, 0).decode("ascii", "replace").strip()
         except OSError:
             raise WorkerFailure("send_disabled") from None
         if not text:
-            return 0, -1
+            return [], -1
         parts = text.split()
-        if len(parts) != 2 or not all(p.isdigit() and len(p) < 16 for p in parts):
-            return self.max_fails, -1  # a broken state file locks
-        return int(parts[0]), int(parts[1])
+        if len(parts) < 2 or not all(p.isdigit() and len(p) < 16 for p in parts):
+            raise WorkerFailure("pin_locked")
+        count, last, times = int(parts[0]), int(parts[1]), [int(p) for p in parts[2:]]
+        if not times:  # the state of an older worker: that many wrong codes, counted from now
+            return [self.clock()] * min(count, self.max_fails), last
+        if len(times) != count or any(t < 10 ** 9 for t in times):
+            raise WorkerFailure("pin_locked")
+        return times, last
 
     @staticmethod
-    def _write_state(fd: int, fails: int, last: int) -> None:
+    def _write_state(fd: int, wrong: list[float], last: int) -> None:
+        line = " ".join(str(v) for v in (len(wrong), max(last, 0), *(int(t) for t in wrong)))
         try:
             os.ftruncate(fd, 0)
-            os.pwrite(fd, f"{fails} {max(last, 0)}\n".encode("ascii"), 0)
+            os.pwrite(fd, f"{line}\n".encode("ascii"), 0)
             os.fsync(fd)
         except OSError:
             raise WorkerFailure("send_disabled") from None

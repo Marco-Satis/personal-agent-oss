@@ -30,6 +30,7 @@ from personal_agent.mail_worker import (
     MAX_CODE_FAILS,
     PEER_UID_ENV,
     SendCode,
+    CODE_FAIL_WINDOW_S,
     WorkerFailure,
     handle,
     main,
@@ -112,9 +113,11 @@ def test_the_current_code_passes_once(tmp_path):
     codes = make_codes(tmp_path)
     codes.check(code_at(codes))
     assert state(codes) == ["0", str(int(NOW) // 30)]
-    with pytest.raises(WorkerFailure) as err:
-        codes.check(code_at(codes))  # read off the screen and tried again: refused
-    assert err.value.code == "pin_wrong" and state(codes)[0] == "1"
+    for _ in range(MAX_CODE_FAILS + 1):
+        with pytest.raises(WorkerFailure) as err:
+            codes.check(code_at(codes))  # read off the screen and tried again: refused
+        assert err.value.code == "pin_used"  # and never counted, so the owner cannot lock himself out
+    assert state(codes)[0] == "0"
 
 
 @pytest.mark.parametrize(("steps", "passes"), [(-2, False), (-1, True), (0, True), (1, True), (2, False)])
@@ -134,7 +137,7 @@ def test_an_older_code_after_a_newer_one_is_refused(tmp_path):
     codes.check(code_at(codes, 1))
     with pytest.raises(WorkerFailure) as err:
         codes.check(code_at(codes, 0))
-    assert err.value.code == "pin_wrong"
+    assert err.value.code == "pin_used"
 
 
 def test_the_next_step_works_again(tmp_path):
@@ -167,14 +170,35 @@ def test_wrong_codes_lock_after_the_limit_and_the_right_one_no_longer_helps(tmp_
     assert err.value.code == "pin_locked" and state(codes)[0] == str(MAX_CODE_FAILS)
 
 
-def test_a_right_code_resets_the_counter(tmp_path):
+def test_a_right_code_does_not_reset_the_count(tmp_path):
     codes = make_codes(tmp_path)
     for _ in range(2):
         with pytest.raises(WorkerFailure):
             codes.check(wrong_code(codes))
     assert state(codes)[0] == "2"
     codes.check(code_at(codes))
+    assert state(codes)[0] == "2"
+
+
+def test_the_lock_opens_after_a_day(tmp_path):
+    codes = make_codes(tmp_path)
+    for _ in range(MAX_CODE_FAILS):
+        with pytest.raises(WorkerFailure):
+            codes.check(wrong_code(codes))
+    codes.clock.t += CODE_FAIL_WINDOW_S - 60
+    with pytest.raises(WorkerFailure) as err:
+        codes.check(code_at(codes))
+    assert err.value.code == "pin_locked"
+    codes.clock.t += 120
+    codes.check(code_at(codes))
     assert state(codes)[0] == "0"
+
+
+def test_the_state_of_an_older_worker_is_taken_over(tmp_path):
+    codes = make_codes(tmp_path)
+    (codes.state_dir / CODE_FAILS_FILE).write_text("2 5\n")
+    codes.check(code_at(codes))
+    assert state(codes)[0] == "2"
 
 
 @pytest.mark.parametrize("guess", ["short", "spaced", "fullwidth", "long"])

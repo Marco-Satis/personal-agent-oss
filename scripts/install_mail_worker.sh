@@ -7,7 +7,7 @@
 #   sudo scripts/install_mail_worker.sh install       system user, directories, root-owned copy, systemd units
 #   sudo scripts/install_mail_worker.sh config FILE   copy the mail config to /etc (FILE stays until you delete it)
 #   sudo scripts/install_mail_worker.sh set-code      set up the send code (TOTP) in your authenticator app
-#   sudo scripts/install_mail_worker.sh unlock        allow sending again after five wrong send codes
+#   sudo scripts/install_mail_worker.sh unlock        allow sending again after too many wrong send codes (else after 24 h)
 #   sudo scripts/install_mail_worker.sh check         show what is in place, change nothing
 #   sudo scripts/install_mail_worker.sh remove        stop the service, remove units and copy (keeps config and user)
 #
@@ -201,7 +201,7 @@ cmd_check() {
         if [ -f "$path" ]; then echo "ok    $(ls -l "$path" | awk '{print $1, $3, $4}') $path"; else echo "MISS  $path"; status=1; fi
     done
     [ -d "$STATE" ] && echo "ok    $(ls -ld "$STATE" | awk '{print $1, $3, $4}') $STATE" || { echo "MISS  $STATE"; status=1; }
-    if [ -f "$STATE/send-code-state" ]; then echo "info  wrong send codes in a row: $(cut -d' ' -f1 "$STATE/send-code-state")"; fi
+    if [ -f "$STATE/send-code-state" ]; then echo "info  wrong send codes counted at the last attempt: $(cut -d' ' -f1 "$STATE/send-code-state")"; fi
     for m in $MODULES; do
         if [ -f "$PKG/$m" ] && ! cmp -s "$SRC/$m" "$PKG/$m"; then echo "OLD   $PKG/$m differs from the repository: run install"; status=1; fi
     done

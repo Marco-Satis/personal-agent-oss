@@ -405,6 +405,19 @@ def test_a_refused_send_frees_the_draft_again(svc_config):
     assert SendableDrafts(svc_config.state_dir).get(ref)["state"] == "draft"
 
 
+@pytest.mark.parametrize(("code", "counted", "text_part"), [
+    ("pin_wrong", 1, "wrong send code"), ("pin_locked", 1, "too many wrong send codes"),
+    ("pin_used", 0, "already used"), ("pin_required", 0, "missing"),
+])
+def test_wrong_send_codes_are_counted_for_the_caller(svc_config, code, counted, text_part):
+    worker = StubWorker(send={"ok": False, "errors": [{"account": "work", "code": code}]})
+    svc, ref = drafted(svc_config, worker)
+    seen = []
+    text, error = svc.send_draft(ref, Approver("123456"), on_wrong_code=lambda: seen.append(1))
+    assert error and text_part in text and len(seen) == counted
+    assert SendableDrafts(svc_config.state_dir).get(ref)["state"] == "draft"
+
+
 def test_claim_lets_only_one_parallel_send_through(tmp_path):
     store = SendableDrafts(tmp_path)
     assert store.put("abc123", {"account": "work", "to": "a@example.org", "subject": "Re: x", "body": "hi"})

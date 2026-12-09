@@ -929,7 +929,7 @@ SEND_STATES = ("draft", "sending", "sent", "unknown")
 SEND_NOT_SENT_CODES = frozenset(("send_disabled", "no_starttls", "no_auth", "tls", "auth", "login_disabled",
                                  "rejected", "config", "bad_request", "connect", "timeout", "protocol",
                                  "not_a_reply", "folder_missing", "mismatch", "pin_required", "pin_wrong",
-                                 "pin_locked"))
+                                 "pin_used", "pin_locked"))
 WORKER_NOT_STARTED = frozenset(("unavailable", "config"))  # WorkerError codes before the worker ran
 UNKNOWN_HINT = ": look into your sent mail; this draft is not sent again (mail send <id> --mark sent|draft)"
 
@@ -2229,10 +2229,10 @@ class MailService:
         done = SendableDrafts(self.cache.state_dir).settle(ref, state)
         return (f"draft {ref} marked as {state}", False) if done else ("nothing to settle for this id", True)
 
-    def send_draft(self, ref: str, approve: Callable[[str], "bool | str"],
-                   origin: str = "console") -> tuple[str, bool]:
+    def send_draft(self, ref: str, approve: Callable[[str], "bool | str"], origin: str = "console",
+                   on_wrong_code: Callable[[], object] | None = None) -> tuple[str, bool]:
         """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` approved this one message
-        (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on, the hardened worker
+        (the caller asks at level 3: tap plus the send code), only with PA_MAIL_SEND=on, the hardened worker
         (PA_MAIL_WORKER_SERVICE=on) and allow_send on the account, and each draft at most once. `approve` returns
         False (denied), or the send code typed on the approval page: the worker checks it itself, nothing here
         keeps it. The text is the one saved by `mail draft`, never a later edit."""
@@ -2296,6 +2296,8 @@ class MailService:
             code = _code(errors[0].get("code")) if isinstance(errors[0], dict) else None
             if code in PAUSE_CODES:
                 self._note_login(record["account"], code)
+            if code in ("pin_wrong", "pin_locked") and on_wrong_code is not None:
+                on_wrong_code()  # a wrong send code counts toward the lockout of the approval pages too
             if code not in SEND_NOT_SENT_CODES:  # "uncertain" (lost answer after DATA) or anything unknown
                 store.finish(ref, "unknown")
                 return f"maybe sent ({code or 'protocol'})" + UNKNOWN_HINT, True
@@ -2304,8 +2306,9 @@ class MailService:
                                       "the worker's own user and a send code)"),
                     "pin_required": "the send code is missing",
                     "pin_wrong": "wrong send code",
-                    "pin_locked": ("sending is locked after 5 wrong send codes; unlock it in the terminal: "
-                                   "sudo scripts/install_mail_worker.sh unlock"),
+                    "pin_used": "this send code was already used; wait for the next one and ask again",
+                    "pin_locked": ("sending is locked after too many wrong send codes within 24 hours; it opens again "
+                                   "by itself, or at once with: sudo scripts/install_mail_worker.sh unlock"),
                     "no_starttls": "the mail server did not offer STARTTLS; nothing was sent",
                     "no_auth": "the mail server offered no login after STARTTLS; nothing was sent",
                     "rejected": "the mail server refused the message", "auth": PAUSED_TEXT,

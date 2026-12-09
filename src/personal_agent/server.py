@@ -578,7 +578,7 @@ class Handler(BaseHTTPRequestHandler):
             return inbox.ask_send_pin("mail_send", page, timeout_s) or False
 
         try:
-            text, error = service.send_draft(ref, approve)
+            text, error = service.send_draft(ref, approve, on_wrong_code=inbox.lockout.record_wrong)
         except Exception as exc:  # noqa: BLE001 - the caller gets an answer, the log the type only
             log.warning("mail send failed: %s", type(exc).__name__)
             self._json(500, {"error": "internal error"})
@@ -682,7 +682,8 @@ class Handler(BaseHTTPRequestHandler):
                                 field("send_pin"))
         if outcome == "ok":
             self._html(200, render_message(_page_text(language, "approved" if decision == "allow" else "denied"), language))
-        elif outcome in ("need_confirm", "need_send_pin", "need_code", "bad_pin", "bad_code", "code_unavailable"):
+        elif outcome in ("need_confirm", "need_send_pin", "need_code", "bad_pin", "bad_code", "used_code",
+                         "code_unavailable"):
             entry = inbox.get(approval_id)
             if entry is None:
                 self._not_found_page()

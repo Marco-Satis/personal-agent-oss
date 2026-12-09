@@ -84,7 +84,8 @@ TEXTS = {
         "code": "Code (6 digits from your authenticator app; only the mail worker checks it)",
         "need_code": "Type the current code (6 digits from your authenticator app).",
         "bad_code": "Wrong or already used code. Wait for the next one. {left} attempt(s) left.",
-        "code_locked": "Locked after too many wrong codes. Unlock it in the terminal (install_mail_worker.sh unlock).",
+        "used_code": "This code was already used. Wait for the next one.",
+        "code_locked": "Locked after too many wrong codes. It opens again within 24 hours, or at once with install_mail_worker.sh unlock.",
         "code_unavailable": "The code could not be checked (mail worker up to date and a code set up?). Nothing was approved.",
         "allow": "Allow",
         "deny": "Deny",
@@ -107,7 +108,8 @@ TEXTS = {
         "code": "Code (6 Ziffern aus der Authenticator-App; prüft nur der Mail-Worker)",
         "need_code": "Bitte den aktuellen Code (6 Ziffern aus der Authenticator-App) eingeben.",
         "bad_code": "Code falsch oder schon benutzt. Bitte den nächsten abwarten. Noch {left} Versuch(e).",
-        "code_locked": "Nach zu vielen falschen Codes gesperrt. Im Terminal entsperren (install_mail_worker.sh unlock).",
+        "used_code": "Dieser Code wurde schon benutzt. Bitte den nächsten abwarten.",
+        "code_locked": "Nach zu vielen falschen Codes gesperrt. Öffnet innerhalb von 24 Stunden wieder, sofort mit install_mail_worker.sh unlock.",
         "code_unavailable": "Der Code konnte nicht geprüft werden (Mail-Worker aktuell und Code eingerichtet?). Nichts wurde freigegeben.",
         "allow": "Erlauben",
         "deny": "Ablehnen",
@@ -664,7 +666,7 @@ class ApprovalInbox:
     def resolve(self, approval_id: str, csrf: str, decision: str, confirm: str = "", pin: str = "",
                 send_pin: str = "") -> str:
         """ok | invalid | bad_csrf | bad_request | need_confirm | need_send_pin | need_code | bad_pin | bad_code |
-        locked | code_locked | code_unavailable. send_pin carries the authenticator code for both."""
+        used_code | locked | code_locked | code_unavailable. send_pin carries the authenticator code for both."""
         with self._lock:
             outcome = self._resolve(approval_id, csrf, decision, confirm, pin, send_pin)
         if outcome == "check_code":
@@ -770,6 +772,8 @@ class ApprovalInbox:
                 return "ok"
             if result == "pin_required":
                 return "need_code"
+            if result == "pin_used":
+                return "used_code"  # a right code a second time: no try is burnt, nothing counted
             if result == "pin_locked":
                 self._finish(entry, "denied")
                 return "code_locked"

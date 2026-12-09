@@ -170,7 +170,8 @@ class FakeService:
     def __init__(self):
         self.granted = []
 
-    def send_draft(self, ref, approve, origin="console"):
+    def send_draft(self, ref, approve, origin="console", on_wrong_code=None):
+        self.on_wrong_code = on_wrong_code
         granted = approve(SUMMARY)
         self.granted.append(granted)
         return ("sent from work@example.org", False) if granted else ("not sent: the approval was denied", True)
@@ -223,6 +224,7 @@ def test_serve_sends_after_the_page_with_the_send_pin(served):
     assert code == 200 and json.loads(body) == {"text": "sent from work@example.org", "error": False}
     assert served.service.granted == [SPIN]
     assert SPIN not in page  # the page never echoes it
+    assert served.service.on_wrong_code == served.inbox.lockout.record_wrong  # wrong send codes count in serve
 
 
 def test_the_page_without_a_send_pin_asks_again(served):
