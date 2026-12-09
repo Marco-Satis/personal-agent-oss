@@ -401,9 +401,9 @@ class Config:
     mail_keep_subjects: tuple[str, ...] = ()  # PA_MAIL_KEEP_SUBJECTS: subject markers never sorted away (case-folded)
     mail_sort: bool = False  # PA_MAIL_SORT: `mail sort` may change the mailbox (plus allow_sort per account)
     mail_send: bool = False  # PA_MAIL_SEND: `mail send` may send own drafts after a level-3 approval (plus allow_send)
-    # PA_MAIL_WORKER_SUDO: start the mail worker through sudo as its own system user from the root-owned copy, with
-    # the config in /etc/personal-agent (the hardened setup; sending needs it)
-    mail_worker_sudo: bool = False
+    # PA_MAIL_WORKER_SERVICE: reach the mail worker through its systemd service (its own system user, root-owned
+    # copy, config in /etc/personal-agent, socket in /run/personal-agent-mail): the hardened setup; sending needs it
+    mail_worker_service: bool = False
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
     mail_push: str = "count"  # PA_MAIL_PUSH: off | count (number and account) | detail (plus sender, subject)
@@ -594,12 +594,12 @@ class Config:
         mail_config = _optional_path("PA_MAIL_CONFIG") if "mail" in modules else None
         if mail_config is not None and not mail_config.is_absolute():
             raise ConfigError("PA_MAIL_CONFIG must be an absolute path")
-        mail_worker_sudo = _env_bool("PA_MAIL_WORKER_SUDO", False)
-        if mail_worker_sudo and "mail" in modules:
+        mail_worker_service = _env_bool("PA_MAIL_WORKER_SERVICE", False)
+        if mail_worker_service and "mail" in modules:
             from .mailconfig import SYSTEM_CONFIG
 
             if mail_config is not None and mail_config != SYSTEM_CONFIG:
-                raise ConfigError(f"with PA_MAIL_WORKER_SUDO=on the mail config is {SYSTEM_CONFIG}: "
+                raise ConfigError(f"with PA_MAIL_WORKER_SERVICE=on the mail config is {SYSTEM_CONFIG}: "
                                   "set PA_MAIL_CONFIG to it or remove PA_MAIL_CONFIG")
             mail_config = SYSTEM_CONFIG
         mail_days = _env_int("PA_MAIL_DAYS", 7)
@@ -726,7 +726,7 @@ class Config:
             mail_keep_subjects=mail_keep_subjects,
             mail_sort=_env_bool("PA_MAIL_SORT", False),
             mail_send=_env_bool("PA_MAIL_SEND", False),
-            mail_worker_sudo=mail_worker_sudo,
+            mail_worker_service=mail_worker_service,
             mail_sort_days=mail_sort_days,
             mail_poll_min=mail_poll_min,
             mail_push=mail_push,

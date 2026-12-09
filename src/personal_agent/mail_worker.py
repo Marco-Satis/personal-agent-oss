@@ -41,9 +41,11 @@ STARTTLS (or a socket that is not TLS afterwards) stops the request before AUTH,
 password never travels in plain text. The message is built like a draft from our own
 validated fields: exactly one recipient, From is always the account's address. The parent
 calls `send` only after the person approved that one message at level 3 (tap plus PIN). The worker
-sends only in the hardened setup: it runs as its own system user (started through sudo from a
-root-owned copy, config under /etc) and checks the person's own send PIN against a hash only that
-user can read, with a lock after five wrong PINs. Run as the person's user it answers send_disabled.
+sends only in the hardened setup: it runs as its own system user (systemd starts the root-owned
+copy once per connection to the worker service's socket, config under /etc; it answers only the
+person's own user, checked with SO_PEERCRED) and checks the person's own send PIN against a hash
+only that user can read, with a lock after five wrong PINs. Run as the person's user it answers
+send_disabled.
 
 Errors are fixed codes. Exceptions are reported by type name only: the text of an
 imaplib or ssl exception can contain server text or host names. imaplib's
@@ -75,6 +77,7 @@ import smtplib  # noqa: E402
 import socket  # noqa: E402
 import ssl  # noqa: E402
 import stat  # noqa: E402
+import struct  # noqa: E402
 import sysconfig  # noqa: E402
 import time  # noqa: E402
 from datetime import date, timedelta  # noqa: E402
@@ -260,7 +263,7 @@ class Deadline:
         return Deadline(min(self.end, self.clock() + seconds), self.clock)
 
 
-ALARM_GRACE_S = 10  # the parent kills its child 5 s after the deadline; through sudo that SIGKILL never arrives
+ALARM_GRACE_S = 10  # the parent kills its child 5 s after the deadline; the service's worker has no such parent
 
 
 def arm_alarm(request: object) -> None:
@@ -397,13 +400,40 @@ class SendPin:
 
 
 def system_mode() -> bool:
-    """True when this process runs as the worker's own system user (the hardened setup, started through sudo)."""
+    """True when this process runs as the worker's own system user (the hardened setup, started by its service)."""
     try:
         import pwd
 
         return pwd.getpwuid(os.getuid()).pw_name == WORKER_USER
     except (ImportError, KeyError, AttributeError):
         return False
+
+
+PEER_UID_ENV = "PA_MAIL_PEER_UID"  # set by the service unit: the one user that may talk to the worker
+
+
+def peer_problem(fd: int = 0) -> str | None:
+    """Started by systemd for one connection (stdin is the socket): only the user named in PA_MAIL_PEER_UID may
+    talk to the worker, checked with SO_PEERCRED. A pipe from a parent process (the default setup) is no peer."""
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            return None
+    except OSError:
+        return None
+    expected = os.environ.get(PEER_UID_ENV, "")
+    if not expected.isdigit():
+        return f"{PEER_UID_ENV} is not set"
+    if not hasattr(socket, "SO_PEERCRED"):
+        return "SO_PEERCRED is not available"
+    sock = socket.socket(fileno=os.dup(fd))
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    except OSError:
+        return "the peer is unknown"
+    finally:
+        sock.close()
+    _pid, uid, _gid = struct.unpack("3i", creds)
+    return None if uid == int(expected) else "the peer is not the agreed user"
 
 
 def hash_pin_command() -> int:
@@ -1816,16 +1846,20 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
 def main(argv: list[str] | None = None) -> int:
     """Read one request from stdin, write one response to stdout, exit 0. Never raises.
 
-    Run as the worker's own system user (the hardened setup, through sudo with a reset environment), it reads
-    the config from SYSTEM_CONFIG and ignores PA_MAIL_CONFIG, and only then can `send` (with the send PIN).
+    Run as the worker's own system user (the hardened setup: its service starts it with stdin and stdout on the
+    connection), it answers only the agreed peer (exit 1 without a byte otherwise), reads the config from
+    SYSTEM_CONFIG, ignores PA_MAIL_CONFIG, and only then can `send` (with the send PIN).
     `hash-pin` as the only argument prints the record line for a new send PIN instead (the install script)."""
     args = argv or []
     if args == ["hash-pin"]:
         return hash_pin_command()
     if args:
         return 2
+    if peer_problem(0) is not None:
+        return 1  # a stranger on the service's socket gets nothing, not even an error code
     try:
         harden_process()
+        arm_alarm(None)  # a peer that never closes its side must not hold the worker past MAX_DEADLINE_S
         problem = stdlib_problem()
         if problem:
             response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": "internal", "type": "stdlib"}]}

@@ -47,14 +47,15 @@ _PRINTABLE_ASCII = re.compile(r"[\x20-\x7e]+")
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 FILE_PROBLEM = "the mail config file must be a regular 0600 file owned by you"
 
-# The hardened setup (PA_MAIL_WORKER_SUDO=on): the worker runs as its own system user, started through
-# sudo from a root-owned copy, so no process of the person's own user can read the passwords or the send PIN.
+# The hardened setup (PA_MAIL_WORKER_SERVICE=on): systemd starts the worker from a root-owned copy as its own
+# system user, once per connection to WORKER_SOCKET, so no process of the person's own user can read the
+# passwords or the send PIN, and the caller needs no sudo (serve keeps NoNewPrivileges).
 WORKER_USER = "pa-mail"
 SYSTEM_CONFIG = Path("/etc/personal-agent/pa_mail.json")  # owned by WORKER_USER, 0600, in a 0755 root directory
 SEND_PIN_FILE = Path("/etc/personal-agent/send-pin")  # the send PIN's PBKDF2 record, owned by WORKER_USER, 0600
 WORKER_STATE_DIR = Path("/var/lib/personal-agent-mail")  # WORKER_USER, 0700: the failed-PIN counter
 INSTALLED_WORKER = Path("/opt/personal-agent/personal_agent/mail_worker.py")  # root-owned copy of the package
-SUDO = "/usr/bin/sudo"
+WORKER_SOCKET = Path("/run/personal-agent-mail/worker.sock")  # the service's socket: the person's user only, 0600
 SYSTEM_PYTHON = "/usr/bin/python3"
 
 _TOP_KEYS = frozenset(("version", "accounts", "calendars"))
@@ -403,8 +404,8 @@ __all__ = [
     "ADDRESS_RE", "CalendarSource", "ConnectorConfig", "MAX_ACCOUNTS", "MAX_CALENDARS", "MAX_CONFIG_BYTES",
     "MAX_FOLDERS", "MailAccount", "MailConfigError", "NAME_RE", "file_problem", "imap_utf7",
     "load_connector_config", "normalise_calendar_url", "parse_connector_config", "quote_astring", "quote_mailbox",
-    "INSTALLED_WORKER", "SEND_PIN_FILE", "SUDO", "SYSTEM_CONFIG", "SYSTEM_PYTHON", "WORKER_STATE_DIR", "WORKER_USER",
-    "worker_uid",
+    "INSTALLED_WORKER", "SEND_PIN_FILE", "SYSTEM_CONFIG", "SYSTEM_PYTHON", "WORKER_SOCKET", "WORKER_STATE_DIR",
+    "WORKER_USER", "worker_uid",
 ]
 
 

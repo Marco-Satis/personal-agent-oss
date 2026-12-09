@@ -4,7 +4,9 @@ This module runs in the chat and `serve` processes. It never holds a mail passwo
 `WorkerClient` starts `mail_worker.py` per operation as a separate process
 (`python -I -S`, minimal environment, one JSON request on stdin, one JSON response
 on stdout, output capped, killed after its timeout) and only that process reads the
-connector config file. This module never imports imaplib, ssl or socket.
+connector config file. In the hardened setup systemd starts it instead, as its own
+user, for each connection to the worker service's Unix socket. This module never
+imports imaplib or ssl; it uses socket only for that local Unix socket.
 
 `MailCache` keeps message metadata (never bodies) in state_dir/mail-cache.json:
 atomic 0600 writes, every read-modify-write under an flock on state_dir/mail.lock,
@@ -33,6 +35,7 @@ import math
 import os
 import re
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -48,8 +51,7 @@ from .mailconfig import (
     ADDRESS_RE,
     INSTALLED_WORKER,
     NAME_RE,
-    SUDO,
-    SYSTEM_PYTHON,
+    WORKER_SOCKET,
     WORKER_USER,
     file_problem,
     worker_uid,
@@ -221,13 +223,15 @@ class WorkerError(RuntimeError):
 
 
 class WorkerClient:
-    """Starts the mail worker for one request at a time."""
+    """Runs one request in the mail worker: as a child process (the default), or through the worker service's
+    Unix socket in the hardened setup, where systemd starts the worker as its own user for each connection."""
 
     KILL_GRACE_S = 5.0  # after the request's own deadline
+    CONNECT_TIMEOUT_S = 5.0
 
     def __init__(self, config_path: Path, timeout_s: int, *, run_dir: Path, python: str = sys.executable,
                  worker: Path | None = None, env_base: Mapping[str, str] | None = None,
-                 clock: Callable[[], float] = time.monotonic, sudo: bool = False) -> None:
+                 clock: Callable[[], float] = time.monotonic, socket_path: Path | None = None) -> None:
         self.config_path = Path(config_path)
         self.timeout_s = timeout_s
         self.run_dir = Path(run_dir)
@@ -235,24 +239,20 @@ class WorkerClient:
         self.worker = Path(worker) if worker is not None else WORKER_PATH
         self.env_base = env_base
         self.clock = clock
-        self.sudo = sudo
+        self.socket_path = Path(socket_path) if socket_path is not None else None
 
     def __repr__(self) -> str:
         return "WorkerClient(<mail worker>)"
 
     def argv(self) -> list[str]:
-        if self.sudo:
-            # exactly the command of the sudo rule (no further arguments): the root-owned copy as the worker's user
-            return [SUDO, "-n", "-u", WORKER_USER, SYSTEM_PYTHON, "-I", "-S", str(INSTALLED_WORKER)]
         return [self.python, "-I", "-S", str(self.worker.resolve())]
 
     def environment(self) -> dict[str, str]:
-        """Only harmless variables plus PA_MAIL_CONFIG: never tokens, PINs or Claude settings. Through sudo the
-        worker reads its config from /etc and sudo resets the environment anyway."""
+        """Only harmless variables plus PA_MAIL_CONFIG: never tokens, PINs or Claude settings (child process only;
+        the service's worker gets its environment from its unit and reads its config from /etc)."""
         base = os.environ if self.env_base is None else self.env_base
         env = {name: base[name] for name in ENV_KEEP if name in base}
-        if not self.sudo:
-            env["PA_MAIL_CONFIG"] = str(self.config_path)
+        env["PA_MAIL_CONFIG"] = str(self.config_path)
         return env
 
     def call(self, command: str, payload: dict, timeout_s: float | None = None) -> dict:
@@ -262,15 +262,82 @@ class WorkerClient:
         data = json.dumps(request, ensure_ascii=False).encode("utf-8")
         if len(data) > MAX_REQUEST:
             raise WorkerError("unavailable")
+        started = self.clock()
+        if self.socket_path is not None:
+            out = self._exchange(command, data, timeout)
+        else:
+            out = self._run(command, data, timeout)
+        duration = self.clock() - started
+        try:
+            response = json.loads(out.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise WorkerError("bad_output") from None
+        if not isinstance(response, dict) or response.get("protocol") != PROTOCOL \
+                or not isinstance(response.get("ok"), bool):
+            raise WorkerError("bad_output")
+        errors = response.get("errors")
+        if not isinstance(errors, list):
+            raise WorkerError("bad_output")
+        codes = sorted({str(e.get("code")) for e in errors if isinstance(e, dict)})
+        log.info("mail worker %s: %.1fs%s", command, duration, f" ({', '.join(codes)})" if codes else "")
+        for error in errors:
+            if isinstance(error, dict) and error.get("code") == "config" and "account" not in error:
+                detail = error.get("detail")
+                raise WorkerError("config", clean_line(detail, 160) if isinstance(detail, str) else None)
+        return response
+
+    def _exchange(self, command: str, data: bytes, timeout: float) -> bytes:
+        """The hardened setup: send the request over the service's socket, half-close, read to EOF.
+
+        Only the person's user may connect (socket 0600, and the worker checks the peer's uid). The worker ends
+        itself after its deadline (its alarm, and RuntimeMaxSec in the unit); here closing the socket is enough.
+        No answer at all means the service could not start the worker or refused the caller: unavailable."""
+        end = time.monotonic() + timeout + self.KILL_GRACE_S
+        out = bytearray()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self.CONNECT_TIMEOUT_S)
+            try:
+                sock.connect(str(self.socket_path))
+            except OSError as exc:
+                log.warning("mail worker %s: the service is not reachable (%s)", command, type(exc).__name__)
+                raise WorkerError("unavailable") from None
+            try:
+                sock.sendall(data)
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # the worker hung up early: whatever it wrote is read below
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    log.warning("mail worker %s: timeout after %.1fs", command, timeout + self.KILL_GRACE_S)
+                    raise WorkerError("timeout")
+                sock.settimeout(left)
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break  # reset by the other side: what arrived so far is the answer
+                if not chunk:
+                    break
+                if len(out) + len(chunk) > MAX_WORKER_OUTPUT:
+                    log.warning("mail worker %s: output too large", command)
+                    raise WorkerError("output_too_large")
+                out.extend(chunk)
+        if not out:
+            log.warning("mail worker %s: no answer from the service", command)
+            raise WorkerError("unavailable")
+        return bytes(out)
+
+    def _run(self, command: str, data: bytes, timeout: float) -> bytes:
+        """The default: the worker as a child process of this one, killed after its deadline."""
         if not os.path.isabs(self.python):
             raise WorkerError("unavailable")
-        started = self.clock()
         try:
             self.run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
                 self.argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd="/" if self.sudo else self.run_dir, env=self.environment(), start_new_session=True,
-                close_fds=True,
+                cwd=self.run_dir, env=self.environment(), start_new_session=True, close_fds=True,
             )
         except OSError as exc:
             log.warning("mail worker %s: cannot start (%s)", command, type(exc).__name__)
@@ -313,6 +380,7 @@ class WorkerClient:
         for thread in threads:
             thread.start()
         timed_out = False
+        started = time.monotonic()
         try:
             proc.wait(timeout=timeout + self.KILL_GRACE_S)
         except subprocess.TimeoutExpired:
@@ -323,60 +391,48 @@ class WorkerClient:
         for stream in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError, ValueError):
                 stream.close()  # type: ignore[union-attr]
-        duration = self.clock() - started
         if err_size[0]:
             log.debug("mail worker %s: stderr discarded (%d bytes)", command, err_size[0])
         if timed_out:
-            log.warning("mail worker %s: timeout after %.1fs", command, duration)
+            log.warning("mail worker %s: timeout after %.1fs", command, time.monotonic() - started)
             raise WorkerError("timeout")
         if overflow.is_set():
             log.warning("mail worker %s: output too large", command)
             raise WorkerError("output_too_large")
         if not out:
             log.warning("mail worker %s: no output (exit %s)", command, proc.returncode)
-            if self.sudo and proc.returncode == 1:
-                # sudo refused or could not start it (or the worker failed on import): main() never ran
-                raise WorkerError("unavailable")
             raise WorkerError("crashed" if proc.returncode else "bad_output")
-        try:
-            response = json.loads(bytes(out).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError, RecursionError):
-            raise WorkerError("bad_output") from None
-        if not isinstance(response, dict) or response.get("protocol") != PROTOCOL \
-                or not isinstance(response.get("ok"), bool):
-            raise WorkerError("bad_output")
-        errors = response.get("errors")
-        if not isinstance(errors, list):
-            raise WorkerError("bad_output")
-        codes = sorted({str(e.get("code")) for e in errors if isinstance(e, dict)})
-        log.info("mail worker %s: %.1fs%s", command, duration, f" ({', '.join(codes)})" if codes else "")
-        for error in errors:
-            if isinstance(error, dict) and error.get("code") == "config" and "account" not in error:
-                detail = error.get("detail")
-                raise WorkerError("config", clean_line(detail, 160) if isinstance(detail, str) else None)
-        return response
+        return bytes(out)
+
+
+def _is_socket(path: Path) -> bool:
+    try:
+        return stat.S_ISSOCK(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def worker_problem(config: "Config") -> str | None:
     """Why the mail worker cannot be used, from lstat alone (never opens the config). In the hardened setup
-    (PA_MAIL_WORKER_SUDO=on) the config belongs to the worker's own user and the root-owned copy must exist."""
+    (PA_MAIL_WORKER_SERVICE=on) the config belongs to the worker's own user, and the root-owned copy and the
+    service's socket must exist."""
     if config.mail_config is None:
         return "mail is not configured (PA_MAIL_CONFIG)"
-    if not config.mail_worker_sudo:
+    if not config.mail_worker_service:
         return file_problem(config.mail_config)
     owner = worker_uid()
     if owner is None:
         return f"the mail worker user {WORKER_USER} does not exist (see the hardened setup in the README)"
-    if not os.path.isfile(INSTALLED_WORKER) or not os.path.isfile(SUDO):
-        return "the installed mail worker is missing (sudo scripts/install_mail_worker.sh)"
+    if not os.path.isfile(INSTALLED_WORKER) or not _is_socket(WORKER_SOCKET):
+        return "the mail worker service is not installed or not running (sudo scripts/install_mail_worker.sh install)"
     return file_problem(config.mail_config, owner=owner)
 
 
 def worker_client(config: "Config") -> WorkerClient:
-    """The worker client for this configuration (through sudo in the hardened setup)."""
+    """The worker client for this configuration (through the worker service in the hardened setup)."""
     assert config.mail_config is not None
     return WorkerClient(config.mail_config, config.mail_timeout_s, run_dir=config.state_dir / "run",
-                        sudo=config.mail_worker_sudo)
+                        socket_path=WORKER_SOCKET if config.mail_worker_service else None)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -2138,13 +2194,13 @@ class MailService:
                    origin: str = "console") -> tuple[str, bool]:
         """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` approved this one message
         (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on, the hardened worker
-        (PA_MAIL_WORKER_SUDO=on) and allow_send on the account, and each draft at most once. `approve` returns
+        (PA_MAIL_WORKER_SERVICE=on) and allow_send on the account, and each draft at most once. `approve` returns
         False (denied), or the send PIN typed on the approval page: the worker checks it itself, nothing here
         keeps it. The text is the one saved by `mail draft`, never a later edit."""
         if not self.config.mail_send:
             return "sending is off (PA_MAIL_SEND=on and allow_send on the account switch it on)", True
-        if not self.config.mail_worker_sudo:
-            return ("sending is off: it needs the mail worker as its own user (PA_MAIL_WORKER_SUDO=on, see the "
+        if not self.config.mail_worker_service:
+            return ("sending is off: it needs the mail worker as its own user (PA_MAIL_WORKER_SERVICE=on, see the "
                     "hardened setup in the README)"), True
         if self.problem or self.worker is None:
             return f"not sent: {self.problem or 'mail worker unavailable'}", True

@@ -287,8 +287,8 @@ def svc_config(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     (tmp_path / "state").mkdir()
     (tmp_path / "vault").mkdir()
-    # the hardened worker (PA_MAIL_WORKER_SUDO) would force the /etc config: the switch is set on the result
-    return dataclasses.replace(Config.from_env(), mail_worker_sudo=True)
+    # the hardened worker (PA_MAIL_WORKER_SERVICE) would force the /etc config: the switch is set on the result
+    return dataclasses.replace(Config.from_env(), mail_worker_service=True)
 
 
 def drafted(config, worker):

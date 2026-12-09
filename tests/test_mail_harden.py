@@ -1,14 +1,21 @@
-"""The hardened mail worker: its own system user through sudo, config under /etc, and the send PIN.
+"""The hardened mail worker: its own system user behind a systemd socket, config under /etc, and the send PIN.
 
-Nothing here runs sudo or needs the system user: the sudo path is checked through its argv and a stand-in
-child, the PIN store lives in tmp_path.
+Nothing here needs root or the system user: the units are checked as the script writes them, the socket path
+with the real worker behind a stand-in service, the PIN store lives in tmp_path.
 """
 
 import dataclasses
 import json
 import os
+import re
+import shutil
+import socket
+import subprocess
 import sys
+import tempfile
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -19,17 +26,22 @@ from personal_agent.config import Config, ConfigError
 from personal_agent.mail import WorkerClient, WorkerError, worker_client, worker_problem
 from personal_agent.mail_worker import (
     MAX_PIN_FAILS,
+    PEER_UID_ENV,
     PIN_FAILS_FILE,
     SendPin,
     WorkerFailure,
     handle,
     main,
     make_pin_record,
+    peer_problem,
     system_mode,
 )
 from personal_agent.mailconfig import (
     INSTALLED_WORKER,
     SYSTEM_CONFIG,
+    SYSTEM_PYTHON,
+    WORKER_SOCKET,
+    WORKER_STATE_DIR,
     WORKER_USER,
     file_problem,
     parse_connector_config,
@@ -238,59 +250,210 @@ def test_the_script_copies_exactly_the_modules_the_worker_loads():
     assert loaded == set(script_value("MODULES").split())
 
 
-def test_the_sudo_rule_is_the_command_the_client_starts(tmp_path):
-    pkg = script_value("PKG").replace("$OPT", script_value("OPT"))
-    assert f"{script_value('PY')} -I -S {pkg}/mail_worker.py".split() == \
-        WorkerClient(SYSTEM_CONFIG, 30, run_dir=tmp_path, sudo=True).argv()[4:]
+def test_the_service_starts_the_copy_the_script_installs():
+    text = SCRIPT.read_text()
+    assert "ExecStart=$PY -I -S $PKG/mail_worker.py" in text
+    assert script_value("PY") == SYSTEM_PYTHON
+    assert script_value("PKG").replace("$OPT", script_value("OPT")) == str(INSTALLED_WORKER.parent)
+    assert script_value("SOCKET") == str(WORKER_SOCKET)
     assert script_value("WORKER_USER") == WORKER_USER
     assert script_value("ETC") == str(SYSTEM_CONFIG.parent)
-    assert f"{script_value('STATE')}" == str(__import__("personal_agent.mailconfig").mailconfig.WORKER_STATE_DIR)
-    assert 'NOPASSWD: $PY -I -S $PKG/mail_worker.py"' in SCRIPT.read_text()
+    assert script_value("STATE") == str(WORKER_STATE_DIR)
+    assert f"Environment={PEER_UID_ENV}=$1" in text and "SocketMode=0600" in text and "Accept=yes" in text
+    assert "sudoers" not in text.replace("OLD_SUDOERS=/etc/sudoers.d/", "")
 
 
-# --- the parent: sudo start, environment, config owner ---------------------------------------------
+def rendered_units(directory, uid="1001"):
+    """The two unit files exactly as `install` writes them, with sample values."""
+    text = SCRIPT.read_text()
+    values = {"CALLER": "someone", "WORKER_USER": WORKER_USER, "SOCKET": str(WORKER_SOCKET), "PY": SYSTEM_PYTHON,
+              "PKG": str(INSTALLED_WORKER.parent), "STATE": str(WORKER_STATE_DIR), "1": uid}
+    names = {"SOCKET_UNIT": "personal-agent-mail.socket", "SERVICE_UNIT": "personal-agent-mail@.service"}
+    paths = []
+    for var, body in re.findall(r'cat >"\$UNITS/\$(\w+)\.new" <<EOF\n(.*?)\nEOF\n', text, re.S):
+        path = directory / names[var]
+        path.write_text(re.sub(r"\$(\w+)", lambda m: values[m.group(1)], body) + "\n")
+        paths.append(path)
+    assert [p.name for p in paths] == list(names.values())
+    return paths
 
 
-def test_the_sudo_argv_is_exactly_the_sudo_rule(tmp_path):
-    client = WorkerClient(SYSTEM_CONFIG, 30, run_dir=tmp_path, sudo=True)
-    assert client.argv() == ["/usr/bin/sudo", "-n", "-u", WORKER_USER, "/usr/bin/python3", "-I", "-S",
-                             str(INSTALLED_WORKER)]
-    env = client.environment()
-    assert "PA_MAIL_CONFIG" not in env
+def test_the_units_pass_systemd_analyze_without_a_warning(tmp_path):
+    if shutil.which("systemd-analyze") is None:
+        pytest.skip("no systemd-analyze")
+    paths = rendered_units(tmp_path)
+    out = subprocess.run(["systemd-analyze", "verify", *map(str, paths)], capture_output=True, text=True,
+                         cwd=tmp_path, timeout=60)
+    # verify also reports unrelated units of this machine and exits 0 even on unknown keys: only ours count
+    ours = [line for line in (out.stdout + out.stderr).splitlines() if "personal-agent-mail" in line]
+    assert ours == []
+    service = paths[1].read_text()
+    for line in ("User=pa-mail", "StandardInput=socket", "StandardOutput=socket", "NoNewPrivileges=yes",
+                 "ProtectSystem=strict", "ProtectHome=yes", f"ReadWritePaths={WORKER_STATE_DIR}", "RuntimeMaxSec=210"):
+        assert line in service.splitlines()
 
 
-def test_without_sudo_nothing_changes(tmp_path):
+def test_the_unit_outlives_the_worker_deadline():
+    from personal_agent.mail_worker import ALARM_GRACE_S, MAX_DEADLINE_S
+
+    runtime = int(re.search(r"RuntimeMaxSec=(\d+)", SCRIPT.read_text()).group(1))
+    assert MAX_DEADLINE_S + ALARM_GRACE_S < runtime
+
+
+# --- the worker answers only the agreed peer ------------------------------------------------------
+
+
+def test_a_pipe_is_no_peer(monkeypatch):
+    monkeypatch.delenv(PEER_UID_ENV, raising=False)
+    read, write = os.pipe()
+    try:
+        assert peer_problem(read) is None
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+def test_the_peer_must_be_the_agreed_user(monkeypatch):
+    one, two = socket.socketpair()
+    try:
+        monkeypatch.delenv(PEER_UID_ENV, raising=False)
+        assert peer_problem(two.fileno()) == f"{PEER_UID_ENV} is not set"
+        monkeypatch.setenv(PEER_UID_ENV, str(os.getuid() + 1))
+        assert peer_problem(two.fileno()) == "the peer is not the agreed user"
+        monkeypatch.setenv(PEER_UID_ENV, str(os.getuid()))
+        assert peer_problem(two.fileno()) is None
+        two.getsockname()  # the fd is still open: peer_problem closed only its own duplicate
+    finally:
+        one.close()
+        two.close()
+
+
+@pytest.fixture
+def mail_conf(tmp_path):
+    conf = tmp_path / "mail.json"
+    conf.write_text(json.dumps({"version": 1, "accounts": [account()]}))
+    conf.chmod(0o600)
+    return conf
+
+
+def worker_env(conf, uid):
+    return {"PATH": os.environ.get("PATH", "/usr/bin"), "PA_MAIL_CONFIG": str(conf), PEER_UID_ENV: str(uid)}
+
+
+@pytest.mark.parametrize("uid_offset", [0, 1])
+def test_the_worker_on_a_socket_answers_only_the_agreed_user(mail_conf, uid_offset):
+    one, two = socket.socketpair()
+    with one, two:
+        proc = subprocess.Popen([sys.executable, "-I", "-S", str(mail_mod.WORKER_PATH)], stdin=two, stdout=two,
+                                stderr=subprocess.DEVNULL, env=worker_env(mail_conf, os.getuid() + uid_offset))
+        two.close()
+        one.sendall(json.dumps({"protocol": 1, "command": "describe", "deadline_s": 10}).encode())
+        one.shutdown(socket.SHUT_WR)
+        try:
+            out = b"".join(iter(lambda: one.recv(65536), b""))
+        except ConnectionResetError:  # the refusing worker closes with the request unread: a reset, no data
+            out = b""
+        assert proc.wait(30) == (0 if uid_offset == 0 else 1)
+    if uid_offset:
+        assert out == b""  # a stranger gets nothing, not even an error code
+    else:
+        answer = json.loads(out)
+        assert answer["ok"] is True and answer["accounts"][0]["name"] == "work" and PASSWORD not in out.decode()
+
+
+# --- the client: through the service's socket ------------------------------------------------------
+
+
+@pytest.fixture
+def short_dir():
+    directory = Path(tempfile.mkdtemp(prefix="pa-", dir="/tmp"))  # AF_UNIX paths are limited to 108 bytes
+    yield directory
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def fake_service(path, handle, count=1):
+    """Accept `count` connections on a Unix socket like systemd with Accept=yes; handle(conn) per connection."""
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen()
+
+    def loop():
+        with server:
+            for _ in range(count):
+                conn, _ = server.accept()
+                with conn:
+                    handle(conn)
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_the_client_talks_to_the_real_worker_through_a_socket(short_dir, mail_conf):
+    def run_worker(conn):
+        subprocess.run([sys.executable, "-I", "-S", str(mail_mod.WORKER_PATH)], stdin=conn, stdout=conn,
+                       stderr=subprocess.DEVNULL, env=worker_env(mail_conf, os.getuid()), timeout=30)
+
+    sock = short_dir / "worker.sock"
+    fake_service(sock, run_worker)
+    client = WorkerClient(Path("/nonexistent/never-read.json"), 10, run_dir=short_dir, socket_path=sock)
+    response = client.call("describe", {})
+    assert response["ok"] is True and response["accounts"][0]["name"] == "work"
+
+
+def test_no_socket_is_unavailable(short_dir):
+    client = WorkerClient(SYSTEM_CONFIG, 10, run_dir=short_dir, socket_path=short_dir / "missing.sock")
+    with pytest.raises(WorkerError) as err:
+        client.call("describe", {})
+    assert err.value.code == "unavailable"
+
+
+def test_a_service_that_hangs_up_without_an_answer_is_unavailable(short_dir):
+    sock = short_dir / "worker.sock"
+    fake_service(sock, lambda conn: conn.recv(65536))  # reads, then closes: no worker started
+    with pytest.raises(WorkerError) as err:
+        WorkerClient(SYSTEM_CONFIG, 10, run_dir=short_dir, socket_path=sock).call("send", {})
+    assert err.value.code == "unavailable"
+
+
+def test_a_silent_service_times_out(short_dir):
+    sock = short_dir / "worker.sock"
+    release = threading.Event()
+    fake_service(sock, lambda conn: release.wait(10))
+    client = WorkerClient(SYSTEM_CONFIG, 1, run_dir=short_dir, socket_path=sock)
+    client.KILL_GRACE_S = 0.2
+    started = time.monotonic()
+    try:
+        with pytest.raises(WorkerError) as err:
+            client.call("describe", {})
+    finally:
+        release.set()
+    assert err.value.code == "timeout" and time.monotonic() - started < 5
+
+
+def test_too_much_output_is_refused(short_dir, monkeypatch):
+    monkeypatch.setattr(mail_mod, "MAX_WORKER_OUTPUT", 1000)
+    sock = short_dir / "worker.sock"
+    fake_service(sock, lambda conn: (conn.recv(65536), conn.sendall(b"x" * 5000)))
+    with pytest.raises(WorkerError) as err:
+        WorkerClient(SYSTEM_CONFIG, 10, run_dir=short_dir, socket_path=sock).call("describe", {})
+    assert err.value.code == "output_too_large"
+
+
+def test_through_the_service_the_client_passes_no_config_path(tmp_path):
+    client = WorkerClient(SYSTEM_CONFIG, 30, run_dir=tmp_path, socket_path=WORKER_SOCKET)
+    assert client.socket_path == WORKER_SOCKET
     client = WorkerClient(tmp_path / "mail.json", 30, run_dir=tmp_path)
     assert client.argv()[1:3] == ["-I", "-S"] and client.environment()["PA_MAIL_CONFIG"] == str(tmp_path / "mail.json")
 
 
-class EchoSudo(WorkerClient):
-    """Stands in for sudo: a child that answers with its own working directory and environment names."""
+def test_a_crashing_child_is_still_a_crash(tmp_path):
+    class Crash(WorkerClient):
+        def argv(self):
+            return [sys.executable, "-c", "import sys; sys.exit(1)"]
 
-    def __init__(self, *args, code=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.code = code
-
-    def argv(self):
-        if self.code is not None:
-            return [sys.executable, "-c", f"import sys; sys.exit({self.code})"]
-        script = ("import json, os, sys; sys.stdin.read(); print(json.dumps({'protocol': 1, 'ok': True, "
-                  "'errors': [], 'cwd': os.getcwd(), 'env': sorted(os.environ)}))")
-        return [sys.executable, "-c", script]
-
-
-def test_through_sudo_the_child_starts_in_root_without_the_config_path(tmp_path):
-    response = EchoSudo(SYSTEM_CONFIG, 10, run_dir=tmp_path, sudo=True).call("describe", {})
-    assert response["cwd"] == "/" and "PA_MAIL_CONFIG" not in response["env"]
-
-
-def test_a_sudo_refusal_is_unavailable_not_a_crash(tmp_path):
-    # sudo -n exits 1 without output when the rule is missing: the worker never ran, a draft stays a draft
     with pytest.raises(WorkerError) as err:
-        EchoSudo(SYSTEM_CONFIG, 10, run_dir=tmp_path, sudo=True, code=1).call("send", {})
-    assert err.value.code == "unavailable"
-    with pytest.raises(WorkerError) as err:
-        EchoSudo(SYSTEM_CONFIG, 10, run_dir=tmp_path, sudo=False, code=1).call("send", {})
+        Crash(tmp_path / "mail.json", 10, run_dir=tmp_path).call("send", {})
     assert err.value.code == "crashed"
 
 
@@ -308,33 +471,33 @@ def base_config(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("PA_VAULT_DIR", str(tmp_path / "vault"))
-    for name in ("PA_LANGUAGE", "PA_MODULES", "PA_MAIL_CONFIG", "PA_MAIL_WORKER_SUDO"):
+    for name in ("PA_LANGUAGE", "PA_MODULES", "PA_MAIL_CONFIG", "PA_MAIL_WORKER_SERVICE"):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
 
 def test_the_switch_points_the_config_to_etc(base_config):
-    base_config.setenv("PA_MAIL_WORKER_SUDO", "on")
+    base_config.setenv("PA_MAIL_WORKER_SERVICE", "on")
     config = Config.from_env()
-    assert config.mail_worker_sudo is True and config.mail_config == SYSTEM_CONFIG
-    assert worker_client(config).sudo is True
+    assert config.mail_worker_service is True and config.mail_config == SYSTEM_CONFIG
+    assert worker_client(config).socket_path == WORKER_SOCKET
 
 
 def test_the_switch_refuses_another_config_path(base_config, tmp_path):
-    base_config.setenv("PA_MAIL_WORKER_SUDO", "on")
+    base_config.setenv("PA_MAIL_WORKER_SERVICE", "on")
     base_config.setenv("PA_MAIL_CONFIG", str(tmp_path / "mail.json"))
-    with pytest.raises(ConfigError, match="PA_MAIL_WORKER_SUDO"):
+    with pytest.raises(ConfigError, match="PA_MAIL_WORKER_SERVICE"):
         Config.from_env()
     base_config.setenv("PA_MAIL_CONFIG", str(SYSTEM_CONFIG))
     assert Config.from_env().mail_config == SYSTEM_CONFIG
 
 
 def test_the_switch_is_off_by_default(base_config):
-    assert Config.from_env().mail_worker_sudo is False
+    assert Config.from_env().mail_worker_service is False
 
 
 def test_worker_problem_names_what_is_missing(base_config, tmp_path, monkeypatch):
-    base_config.setenv("PA_MAIL_WORKER_SUDO", "on")
+    base_config.setenv("PA_MAIL_WORKER_SERVICE", "on")
     config = Config.from_env()
     monkeypatch.setattr(mail_mod, "worker_uid", lambda: None)
     assert WORKER_USER in worker_problem(config)
@@ -347,8 +510,17 @@ def test_worker_problem_names_what_is_missing(base_config, tmp_path, monkeypatch
     conn.write_text("{}")
     conn.chmod(0o600)
     monkeypatch.setattr(mail_mod, "INSTALLED_WORKER", installed)
-    monkeypatch.setattr(mail_mod, "SUDO", sys.executable)
-    assert worker_problem(dataclasses.replace(config, mail_config=conn)) is None
+    monkeypatch.setattr(mail_mod, "WORKER_SOCKET", tmp_path / "missing.sock")
+    assert "not running" in worker_problem(dataclasses.replace(config, mail_config=conn))
+    listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    short = Path(tempfile.mkdtemp(prefix="pa-", dir="/tmp"))
+    try:
+        listening.bind(str(short / "w.sock"))
+        monkeypatch.setattr(mail_mod, "WORKER_SOCKET", short / "w.sock")
+        assert worker_problem(dataclasses.replace(config, mail_config=conn)) is None
+    finally:
+        listening.close()
+        shutil.rmtree(short, ignore_errors=True)
 
 
 def test_sending_needs_the_hardened_worker(base_config, tmp_path):
@@ -365,4 +537,4 @@ def test_sending_needs_the_hardened_worker(base_config, tmp_path):
 
     svc = mail_mod.MailService(config, NoWorker(), mail_mod.MailCache(config.state_dir))
     text, error = svc.send_draft("abc", lambda summary: True)
-    assert error and "PA_MAIL_WORKER_SUDO" in text
+    assert error and "PA_MAIL_WORKER_SERVICE" in text
