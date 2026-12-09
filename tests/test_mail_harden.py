@@ -653,3 +653,30 @@ def test_check_sort_and_backlog_together_fit_the_hourly_limit():
     starts used, every sort run after a check refused for an hour)."""
     assert (mail_mod.POLL_SPAWNS_PER_HOUR + mail_mod.SORT_SPAWNS_PER_HOUR + mail_mod.BACKLOG_SPAWNS_PER_HOUR
             <= mail_mod.SPAWNS_PER_HOUR)
+
+
+# --- refused login: only the RFC 5530 code leaves the worker (09.12., web.de refused two accounts) ---
+
+
+@pytest.mark.parametrize("arg,reason", [
+    (b"[AUTHENTICATIONFAILED] Authentication failed.", "AUTHENTICATIONFAILED"),
+    (b"[UNAVAILABLE] Temporary failure", "UNAVAILABLE"),
+    ("b'[LIMIT] Too many logins'", "LIMIT"),
+    (b"[ALERT] Bitte melden Sie sich im Webmailer an", "ALERT"),
+    (b"[SECRETCODE] password=hunter2", None),  # unknown token: nothing leaves
+    (b"Login failed: user marco@example.org", None),
+    (b"", None),
+])
+def test_login_reason_passes_only_known_rfc5530_codes(arg, reason):
+    from personal_agent.mail_worker import WorkerFailure, login_reason
+    import imaplib
+    assert login_reason(imaplib.IMAP4.error(arg)) == reason
+    failure = WorkerFailure("auth", login_reason(imaplib.IMAP4.error(arg)))
+    assert failure.code == "auth" and failure.reason == reason
+    assert WorkerFailure("auth", "hunter2").reason is None
+
+
+def test_serve_shows_only_a_well_formed_reason():
+    from personal_agent.mail import _reason
+    assert _reason("AUTHENTICATIONFAILED") == " [AUTHENTICATIONFAILED]"
+    assert _reason("lower") == "" and _reason("A]B") == "" and _reason(None) == "" and _reason("X" * 30) == ""

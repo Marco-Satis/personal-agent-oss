@@ -178,12 +178,32 @@ _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _STDLIB_MODULES = ("ssl", "imaplib", "smtplib", "email", "json", "urllib", "socket", "html")
 
 
-class WorkerFailure(Exception):
-    """An expected failure with a fixed code."""
+# RFC 5530 response codes a server may put in brackets on a refused LOGIN. Only these fixed
+# tokens ever leave the worker; the server's free text never does (it could echo anything).
+LOGIN_REASONS = frozenset((
+    "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "UNAVAILABLE", "EXPIRED", "PRIVACYREQUIRED", "CONTACTADMIN",
+    "NOPERM", "INUSE", "LIMIT", "OVERQUOTA", "SERVERBUG", "CLIENTBUG", "ALERT",
+))
+_REASON_RE = re.compile(rb"\[([A-Z]{2,24})[\] ]")
 
-    def __init__(self, code: str) -> None:
+
+def login_reason(exc: BaseException) -> str | None:
+    """The RFC 5530 code of a refused LOGIN (e.g. AUTHENTICATIONFAILED), if the server sent a known one."""
+    for arg in exc.args[:1]:
+        raw = arg if isinstance(arg, bytes) else str(arg).encode("ascii", "replace")
+        match = _REASON_RE.search(raw[:300])
+        if match and match.group(1).decode() in LOGIN_REASONS:
+            return match.group(1).decode()
+    return None
+
+
+class WorkerFailure(Exception):
+    """An expected failure with a fixed code (and, for a refused login, an RFC 5530 reason)."""
+
+    def __init__(self, code: str, reason: str | None = None) -> None:
         super().__init__(code)
         self.code = code if code in ERROR_CODES else "internal"
+        self.reason = reason if reason in LOGIN_REASONS else None
 
 
 class ProtocolGuard(Exception):
@@ -688,8 +708,8 @@ def connect(account: MailAccount, context: ssl.SSLContext, deadline: Deadline, m
             imap.login(quote_astring(account.user), account.password)
         except imaplib.IMAP4.abort:
             raise WorkerFailure("protocol") from None
-        except imaplib.IMAP4.error:
-            raise WorkerFailure("auth") from None
+        except imaplib.IMAP4.error as exc:
+            raise WorkerFailure("auth", login_reason(exc)) from None
     except BaseException:
         close_quietly(imap)
         raise
@@ -1068,6 +1088,8 @@ def scan_account(account: MailAccount, deadline: Deadline, days: int, max_per_fo
                                              "unseen": None, "error": code, "records": [], "skipped": 0}
     except Exception as exc:  # noqa: BLE001 - mapped to a fixed code; other accounts continue
         result["error"] = error_code(exc)
+        if isinstance(exc, WorkerFailure) and exc.reason:
+            result["reason"] = exc.reason
     finally:
         close_quietly(imap)
     return result
@@ -1240,7 +1262,8 @@ def _scan(request: dict, config: ConnectorConfig, deadline: Deadline, today: dat
             results.append({"name": account.name, "error": "timeout", "folders": {}})
             continue
         results.append(scan_account(account, deadline.share(share), days, per_folder, today, roots))
-    errors = [{"account": r["name"], "code": r["error"]} for r in results if r["error"]]
+    errors = [{"account": r["name"], "code": r["error"], **({"reason": r["reason"]} if r.get("reason") else {})}
+              for r in results if r["error"]]
     return {"ok": not errors, "errors": errors, "accounts": results}
 
 

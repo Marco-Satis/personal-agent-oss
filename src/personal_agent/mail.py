@@ -526,6 +526,11 @@ def _code(value: object) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(r"[a-z_]{1,24}", value) else None
 
 
+def _reason(value: object) -> str:
+    """ ' [AUTHENTICATIONFAILED]' for a refused login's RFC 5530 code from the worker, else ''."""
+    return f" [{value}]" if isinstance(value, str) and re.fullmatch(r"[A-Z]{2,24}", value) else ""
+
+
 def _address(value: object) -> str | None:
     if not isinstance(value, str) or len(value) > 254 or not ADDRESS_RE.fullmatch(value):
         return None
@@ -1281,7 +1286,7 @@ class MailService:
             self.cache.record_logins(response, stamp)
         except (OSError, TimeoutError) as exc:
             return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
-        failed = [f"{e.get('account')}: {e.get('code')}" for e in response.get("errors", [])
+        failed = [f"{e.get('account')}: {e.get('code')}{_reason(e.get('reason'))}" for e in response.get("errors", [])
                   if isinstance(e, dict) and isinstance(e.get("account"), str) and NAME_RE.fullmatch(e["account"])
                   and _code(e.get("code"))]
         refused = [r["name"] for r in (response.get("accounts") or [])[:MAX_ACCOUNTS]
