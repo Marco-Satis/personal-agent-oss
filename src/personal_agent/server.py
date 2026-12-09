@@ -9,12 +9,16 @@ Endpoints:
   POST /internal/approvals                local, bearer: register a remote approval
   GET  /internal/approvals/<id>?wait=N    local, bearer: state of an approval (long poll)
   POST /internal/approvals/<id>/cancel    local, bearer: the agent stopped waiting
+  POST /internal/notes                    local, `Authorization: Bearer <note token>`: store a confidential
+                                          note, answers its one-time link (confidential.py)
+  GET  /note/<id>                         note page behind the one-time link (public): level, area, title
+  POST /note/<id>                         approval PIN (CSRF token, origin checks): the text once, then gone
   POST /chat                              tailnet only, `Authorization: Bearer <device token>` (devchat.py)
   GET  /chat/<id>?wait=N                  the same: pick up a reply that took longer
   GET  /healthz                           liveness
 
 Bind to 127.0.0.1 and put a reverse proxy or tunnel in front that forwards only
-`/twilio/` and `/approve/` (with the trailing slash) to the outside. `/escalate`
+`/twilio/`, `/approve/` and `/note/` (with the trailing slash) to the outside. `/escalate`
 and `/internal/` must never be forwarded. As defense in depth, both answer 404
 unless the client is on loopback (or in PA_TRUSTED_CLIENTS, e.g. a container's
 bridge gateway) and the request carries no forwarding header, because many
@@ -49,8 +53,12 @@ from .conversation import Call, CallRegistry
 from .devchat import WAIT_S
 from .escalation import EscalationPolicy, Event
 from .approval import CONFIRM_WORD
+from .confidential import (
+    MAX_NOTE_BODY, NOTE_ID_RE, NOTE_TOKEN_FILE, NoteStore, ensure_note_token, parse_note, render_note_message,
+    render_note_page, render_note_text, texts as note_texts,
+)
 from .notify import Notifier, alert_notice, alert_outcome, resolve_route
-from .remote import ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, render_message, render_page
+from .remote import ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, PinLockout, render_message, render_page
 from .status import read_statuses
 from .telephony import CallProvider, CallRefused, FakeProvider, TwilioProvider, render_twiml, valid_twilio_signature
 
@@ -66,6 +74,8 @@ HANGUP_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Respo
 FORWARDING_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip")
 APPROVE_PREFIX = "/approve/"
 INTERNAL_PREFIX = "/internal/approvals"
+NOTE_PREFIX = "/note/"
+NOTES_PATH = "/internal/notes"
 CHAT_PATH = "/chat"
 TAILNET_IDENTITY = "tailscale-user-login"  # set by tailscale serve for tailnet traffic, never for Funnel
 PAGE_HEADERS = {
@@ -108,6 +118,11 @@ class Agent:
                 state_dir=config.state_dir,
             )
         self.approvals = approvals
+        # Confidential notes (confidential.py): wrong PINs count toward the approval page's lockout.
+        lockout = getattr(approvals, "lockout", None)
+        self.notes = NoteStore(config.public_approval_url, config.approval_pin,
+                               lockout if isinstance(lockout, PinLockout) else PinLockout(config.state_dir))
+        self.note_token: str | None = None  # serve reads or creates <state_dir>/note-token
         self.policy = EscalationPolicy(
             config.state_dir / "escalation.json",
             config.max_calls_per_day,
@@ -219,6 +234,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path.startswith(APPROVE_PREFIX):
             path = APPROVE_PREFIX + "…"  # the one-time id is a capability
+        elif path.startswith(NOTE_PREFIX):
+            path = NOTE_PREFIX + "…"  # so is a note id
         elif path.startswith(INTERNAL_PREFIX + "/"):
             path = INTERNAL_PREFIX + "/…" + ("/cancel" if path.endswith("/cancel") else "")
         elif path.startswith(CHAT_PATH + "/"):
@@ -241,12 +258,18 @@ class Handler(BaseHTTPRequestHandler):
     def _html(self, code: int, body: str) -> None:
         self._send(code, body, "text/html; charset=utf-8", PAGE_HEADERS)
 
-    def _read_body(self) -> bytes | None:
+    def _empty(self, code: int) -> None:
+        """An error answer without a body (the confidential notes API)."""
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _read_body(self, limit: int = MAX_BODY) -> bytes | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return None
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > limit:
             return None
         return self.rfile.read(length)
 
@@ -287,6 +310,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif path.startswith(APPROVE_PREFIX):
             self._approve_page(path[len(APPROVE_PREFIX):])
+        elif path.startswith(NOTE_PREFIX):
+            self._note_page(path[len(NOTE_PREFIX):])
         elif path.startswith(INTERNAL_PREFIX + "/"):
             self._internal_state(path[len(INTERNAL_PREFIX) + 1:], parts.query)
         elif path.startswith(CHAT_PATH + "/"):
@@ -296,6 +321,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
+        if path == NOTES_PATH:
+            self._notes_post(self._read_body(MAX_NOTE_BODY))  # a full note exceeds the generic 8 KiB
+            return
         body = self._read_body()
         if body is None:
             self._json(413, {"error": "body too large or invalid"})
@@ -308,6 +336,8 @@ class Handler(BaseHTTPRequestHandler):
             self._twilio(path, body)
         elif path.startswith(APPROVE_PREFIX):
             self._approve_post(path[len(APPROVE_PREFIX):], body)
+        elif path.startswith(NOTE_PREFIX):
+            self._note_post(path[len(NOTE_PREFIX):], body)
         elif path == INTERNAL_PREFIX:
             self._internal_register(body)
         elif path.startswith(INTERNAL_PREFIX + "/") and path.endswith("/cancel"):
@@ -453,6 +483,41 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"cancelled": True})
 
+    # --- confidential notes: local API (confidential.py) ---
+
+    def _notes_post(self, body: bytes | None) -> None:
+        """Store a note. 404 like every /internal/ route off loopback; other errors carry no body.
+
+        body is None when it was too large (413, answered only after the access checks).
+        """
+        if not self._local():
+            self._json(404, {"error": "not found"})
+            return
+        token = self.agent.note_token
+        if not token:  # the token file is missing or was refused at start: the endpoint is off
+            self._empty(503)
+            return
+        auth = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(auth.encode("utf-8", "replace"), f"Bearer {token}".encode()):
+            self._empty(401)
+            return
+        store = self.agent.notes
+        if not store.ready:  # no PA_PUBLIC_APPROVAL_URL or no PA_APPROVAL_PIN
+            self._empty(503)
+            return
+        if body is None:
+            self._empty(413)
+            return
+        fields = parse_note(body)
+        if fields is None:
+            self._empty(400)
+            return
+        note = store.add(**fields)
+        if note is None:
+            self._empty(429)
+            return
+        self._json(201, {"id": note.id, "link": store.link(note), "expires": int(note.expires_at)})
+
     # --- remote approvals: the public page ---
 
     def _language(self) -> str:
@@ -526,6 +591,52 @@ class Handler(BaseHTTPRequestHandler):
             self._html(403, render_message(_page_text(language, "rejected"), language))
         elif outcome == "bad_request":
             self._html(400, render_message(_page_text(language, "rejected"), language))
+        else:
+            self._not_found_page()
+
+    # --- confidential notes: the public page ---
+
+    def _note_page(self, note_id: str) -> None:
+        note = self.agent.notes.get(note_id) if NOTE_ID_RE.fullmatch(note_id) else None
+        if note is None:
+            self._not_found_page()  # the same neutral page as for approvals
+            return
+        self._html(200, render_note_page(note, self._language()))
+
+    def _note_post(self, note_id: str, body: bytes) -> None:
+        """The approval PIN shows the text once; the same type, origin and CSRF checks as /approve/."""
+        store = self.agent.notes
+        language = self._language()
+        if not NOTE_ID_RE.fullmatch(note_id):
+            self._not_found_page()
+            return
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type.lower().startswith("application/x-www-form-urlencoded"):
+            self._html(415, render_note_message("rejected", language))
+            return
+        if not self._origin_ok():
+            self._html(403, render_note_message("rejected", language))
+            return
+        try:
+            form = urllib.parse.parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=10)
+        except (ValueError, UnicodeDecodeError):
+            self._html(400, render_note_message("rejected", language))
+            return
+
+        def field(name: str) -> str:
+            values = form.get(name) or [""]
+            return values[0]
+
+        outcome, note = store.open(note_id, field("csrf"), field("pin"))
+        if outcome == "ok" and note is not None:
+            self._html(200, render_note_text(note, language))
+        elif outcome == "bad_pin" and note is not None:
+            error = note_texts(language)["bad_pin"].format(left=store.attempts_left(note))
+            self._html(200, render_note_page(note, language, error))
+        elif outcome in ("locked", "disabled"):
+            self._html(403, render_note_message(outcome, language))
+        elif outcome == "bad_csrf":
+            self._html(403, render_note_message("rejected", language))
         else:
             self._not_found_page()
 
@@ -656,6 +767,13 @@ def serve(config: Config) -> None:
     agent = Agent(config, notifier=notifier, telegram=telegram)
     if agent.approvals is not None:
         log.info("remote approvals enabled: forward only /approve/ (never /internal/) to your phone")
+    agent.note_token = ensure_note_token(config.state_dir)
+    if agent.note_token is not None and agent.notes.ready:
+        log.info("confidential notes on: POST /internal/notes with the token in %s; forward /note/ like /approve/",
+                 NOTE_TOKEN_FILE)
+    elif agent.note_token is not None:
+        log.info("confidential notes: /internal/notes answers 503 until PA_PUBLIC_APPROVAL_URL and "
+                 "PA_APPROVAL_PIN are set")
     server = make_server(agent)
     stop = threading.Event()
     watcher = threading.Thread(target=_watch_loop, args=(agent, stop), daemon=True, name="session-watch")

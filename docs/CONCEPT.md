@@ -71,6 +71,7 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 | `console.py` | The chat terminal: one owner of stdin for `you>` and approval prompts, non-blocking notices |
 | `textsafe.py` | One definition of invisible and control characters for all untrusted text |
 | `remote.py` | Remote approvals: one inbox for two delivery paths (Discord notice plus one-time page, Telegram buttons), button presses and the Telegram PIN, PIN lockouts across both paths, the chat-side channel |
+| `confidential.py` | Confidential notes: the note token file (`note-token`, 0600, never overwritten), input checks for `/internal/notes`, the in-memory store (50 notes, 30 per hour, read once behind the approval PIN, wrong PINs counted in the approval lockout), the escaped `/note/` pages |
 | `assistant.py` | Shared construction of the assistant for `chat` and serve's Telegram assistant: workdir guard, vault, plugins, broker, quota guard, latch, sessions and Router |
 | `telegram.py` | The Bot API client (HTTPS, long polling, no webhook), token redaction, the state files (owner, pairing code, offset, poll lock), pairing, the Telegram notice channel and approval prompts |
 | `telegram_bot.py` | The Telegram assistant in `serve`: supervisor, poller, inbound owner messages through the Router, approval channel, outbox |
@@ -559,8 +560,8 @@ servers. Discord keeps counts by default.
 
 ### 5. Network exposure
 
-- The server binds to `127.0.0.1` by default. Only `/twilio/` and `/approve/` may be forwarded, through
-  a reverse proxy or tunnel with TLS (for `/approve/`, tailnet-only access is preferred).
+- The server binds to `127.0.0.1` by default. Only `/twilio/`, `/approve/` and `/note/` may be forwarded,
+  through a reverse proxy or tunnel with TLS (for `/approve/` and `/note/`, tailnet-only access is preferred).
   `/escalate` and `/internal/` stay local and need a bearer token. Because many tunnel tools forward
   the whole port when no path is given, both also answer 404 unless the client is on loopback and the
   request has no forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Tailscale-*`).
@@ -568,8 +569,8 @@ servers. Discord keeps counts by default.
   `PA_TRUSTED_CLIENTS` (private networks only), otherwise `escalate` and remote approvals get 404.
   A whole-port tunnel running on the host would then also arrive from that gateway, so the
   forwarding-header check is the remaining guard there.
-- Approval pages send `no-store`, `X-Frame-Options: DENY`, `nosniff`, a same-origin referrer policy and
-  a CSP without scripts. Request sockets time out after 15 seconds.
+- Approval and note pages send `no-store`, `X-Frame-Options: DENY`, `nosniff`, a same-origin referrer
+  policy and a CSP without scripts. Request sockets time out after 15 seconds.
 - Local calls from the CLI to the server never go through an `HTTP_PROXY`, so the bearer token cannot
   leak to a proxy.
 - Docker deployments must publish ports as `127.0.0.1:PORT:PORT`; a bare `PORT:PORT` bypasses host

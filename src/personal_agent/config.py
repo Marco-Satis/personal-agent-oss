@@ -734,8 +734,11 @@ class Config:
             raise ConfigError("PA_PROVIDER=twilio needs PA_CALL_TO and PA_CALL_PIN")
         if self.provider == "twilio" and not (self.public_url or "").startswith("https://"):
             raise ConfigError("PA_PUBLIC_URL must be an https:// URL when using Twilio")
-        if self.public_approval_url and not (self.discord_webhook or self.telegram_token):
-            raise ConfigError("PA_PUBLIC_APPROVAL_URL needs PA_DISCORD_WEBHOOK or PA_TELEGRAM_TOKEN")
+        # The URL alone is a misconfiguration; with PA_APPROVAL_PIN it serves confidential notes (/note/).
+        if self.public_approval_url and not (self.discord_webhook or self.telegram_token or self.approval_pin):
+            raise ConfigError("PA_PUBLIC_APPROVAL_URL needs PA_DISCORD_WEBHOOK, PA_TELEGRAM_TOKEN or PA_APPROVAL_PIN")
+        if self.public_approval_url and self.approval_pin:
+            validate_pin(self.approval_pin, "PA_APPROVAL_PIN")
         if self.brief_time is not None and not (self.discord_webhook or self.telegram_token
                                                 or "ntfy" in (self.route("brief") or ())):
             raise ConfigError("PA_BRIEF_TIME needs PA_DISCORD_WEBHOOK, PA_TELEGRAM_TOKEN or PA_NOTIFY_BRIEF=ntfy")

@@ -381,8 +381,9 @@ explicitly. The Discord setup:
 
 1. Create a Discord webhook for a private channel and set `PA_DISCORD_WEBHOOK` (treat it as a secret).
 2. Set `PA_PUBLIC_APPROVAL_URL` to the address your phone uses to reach the server, for example your
-   tailnet name. Forward **only** `/approve/` (with the trailing slash) to `127.0.0.1:8787`. Never
-   forward `/internal/` or `/escalate`; prefer tailnet-only access over a public URL.
+   tailnet name. Forward **only** `/approve/` (with the trailing slash; `/note/` too if you use
+   confidential notes) to `127.0.0.1:8787`. Never forward `/internal/` or `/escalate`; prefer
+   tailnet-only access over a public URL.
 3. Set `PA_APPROVAL_PIN` (at least 6 digits). Level 3 needs the typed `confirm` **and** this PIN on the
    page; three wrong PINs deny the request.
 4. Run `personal-agent serve` (same `PA_API_TOKEN`), then `personal-agent chat --remote-approvals`.
@@ -394,9 +395,30 @@ notices or prompts are sent per ten minutes (console approvals and Telegram turn
 | Variable | Default | Meaning |
 |---|---|---|
 | `PA_DISCORD_WEBHOOK` | – | Discord webhook URL (`https://discord.com/api/webhooks/...`), never logged |
-| `PA_PUBLIC_APPROVAL_URL` | – | base URL of the approval page, `https://` is added if missing |
-| `PA_APPROVAL_PIN` | – | PIN for level-3 approvals on the page and over Telegram, required when remote approvals or `PA_TELEGRAM_TOKEN` are set; choose one that differs from `PA_CALL_PIN` |
+| `PA_PUBLIC_APPROVAL_URL` | – | base URL of the approval page and of confidential note links, `https://` is added if missing; needs `PA_DISCORD_WEBHOOK`, `PA_TELEGRAM_TOKEN` or `PA_APPROVAL_PIN` |
+| `PA_APPROVAL_PIN` | – | PIN for level-3 approvals on the page and over Telegram, and for reading confidential notes; required when remote approvals or `PA_TELEGRAM_TOKEN` are set; choose one that differs from `PA_CALL_PIN` |
 | `PA_TRUSTED_CLIENTS` | – | extra private networks allowed on `/escalate` and `/internal/`, e.g. `172.17.0.1/32` when `serve` runs in a container (host clients then arrive from the bridge gateway and otherwise get 404) |
+
+**Confidential notes.** A script or session on the same machine can hand `serve` a short text that
+should not travel through a notice channel: `POST /internal/notes` with a JSON body (`title` up to 120
+characters, `level` one of `notfall`, `sofort`, `bald`, `leise`, `info`, `area` up to 30, `text` up to
+8000, optional `ttl_min` 10–1440, default 720) and `Authorization: Bearer <note token>`. The note token
+is not `PA_API_TOKEN`: `serve` creates it on start in `note-token` in the state directory (mode 0600)
+and only reads an existing file; a symlinked file, another owner or group/other permissions switch the
+endpoint off with a warning. Like `/internal/approvals`, it answers 404 off loopback or with a
+forwarding header, and 503 until `PA_PUBLIC_APPROVAL_URL` and `PA_APPROVAL_PIN` are set. The answer is
+`{"id", "link", "expires"}`; send the link wherever you like (forward `/note/` like `/approve/`). The
+page shows only level, area and title; the text appears once after the approval PIN and is deleted in
+the same step. Three wrong PINs delete the note, and wrong PINs count toward the same lockout as
+level-3 approvals. Notes live only in the memory of `serve` (at most 50, at most 30 new ones per hour),
+never on disk or in a log line, and are gone after a restart.
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/internal/notes \
+  -H "Authorization: Bearer $(cat ~/.local/state/personal-agent/note-token)" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Door code", "level": "bald", "area": "home", "text": "4711", "ttl_min": 60}'
+```
 
 ### Morning brief
 
