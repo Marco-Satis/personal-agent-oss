@@ -945,8 +945,9 @@ morning brief then reads a cache that is at most a few minutes old. After each c
   its own request, without tools, with codes masked and IBANs shortened. An answer with a link, an address,
   or a domain or number the mail does not have is dropped, and suspicious, login and confidential mails
   are never given to the model. All summaries of one push get four minutes; what does not fit shows the
-  first lines as before, so on a CPU the push can arrive a few minutes after the check. A summary can be
-  wrong or steered by the mail's author: it is a reason to look, never to act.
+  first lines as before, so on a CPU the push can arrive a few minutes after the check. While the machine
+  has more work than cores, no summary is tried and the push goes out at once. A summary can be wrong or
+  steered by the mail's author: it is a reason to look, never to act.
 - **a paused account:** once per pause, which account needs a renewed password in the mail config file.
 
 Accounts are named by their `address` from the mail config, else by their name. A push that reached no

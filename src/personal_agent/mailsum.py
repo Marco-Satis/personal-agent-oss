@@ -174,6 +174,14 @@ def clean_answer(answer: str, source: str, subject: str = "") -> list[str]:
     return out
 
 
+def machine_busy() -> bool:
+    """More work waiting than cores: the model would miss its time limit and only delay the push."""
+    try:
+        return os.getloadavg()[0] > (os.cpu_count() or 4)
+    except (AttributeError, OSError):
+        return False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003, D102
         return None
@@ -189,7 +197,9 @@ def _post(url: str, body: bytes, timeout_s: float) -> bytes:
 class LocalSummarizer:
     """One request per mail to the local model; an empty list on any problem."""
 
-    def __init__(self, url: str, model: str, *, post: Callable[[str, bytes, float], bytes] = _post) -> None:
+    def __init__(self, url: str, model: str, *, post: Callable[[str, bytes, float], bytes] = _post,
+                 busy: Callable[[], bool] = machine_busy) -> None:
+        self.busy = busy
         self.url = loopback_url(url)
         self.model = model
         self.post = post
@@ -215,6 +225,9 @@ class LocalSummarizer:
             log.warning("mail summary: mail text not usable (%s)", type(exc).__name__)
             return []
         if not prepared:
+            return []
+        if self.busy():
+            log.info("mail summary: skipped, the machine is busy")
             return []
         title = mask_codes(subject)[:300]
         user = f"<mail>\nBetreff: {_escape(title)}\n{_escape(prepared)}\n</mail>"
