@@ -397,12 +397,31 @@ def test_claim_lets_only_one_parallel_send_through(tmp_path):
     assert store.get("abc123")["state"] == "draft"  # a sent draft may be followed by a new reply
 
 
-def test_level3_approver_denies_without_api_token(svc_config):
-    from personal_agent.cli import level3_approver
+def test_mail_send_needs_serve_and_api_token(svc_config):
+    from personal_agent.cli import mail_send_via_serve
 
     lines = []
-    assert level3_approver(svc_config, write=lines.append)("summary") is False
-    assert lines and "PA_API_TOKEN" in lines[0]
+    text, error = mail_send_via_serve(svc_config, "abc123", write=lines.append)
+    assert error and "PA_API_TOKEN" in text and lines == []
+
+
+def test_the_send_pin_from_the_approval_goes_only_to_the_worker(svc_config, caplog):
+    worker = StubWorker()
+    svc, ref = drafted(svc_config, worker)
+    text, error = svc.send_draft(ref, lambda summary: "24681357")
+    assert not error, text
+    [payload] = worker.sends()
+    assert payload["pin"] == "24681357"
+    assert "24681357" not in caplog.text and "24681357" not in text
+    assert "24681357" not in (svc_config.state_dir / "mail-sent.log").read_text()
+
+
+def test_an_approval_without_pin_sends_no_pin_field(svc_config):
+    worker = StubWorker()
+    svc, ref = drafted(svc_config, worker)
+    svc.send_draft(ref, Approver())
+    [payload] = worker.sends()
+    assert "pin" not in payload
 
 
 def test_mail_is_an_accepted_approval_origin():

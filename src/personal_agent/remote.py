@@ -66,6 +66,7 @@ PIN_LOCK_KEEP_S = 24 * 60 * 60
 PIN_LOCK_FILE = "approval-pinlock.json"
 CALLBACK_TOKEN_BYTES = 16    # token_urlsafe(16): 22 characters, far below Telegram's 64-byte callback limit
 CALLBACK_RE = re.compile(r"[A-Za-z0-9_-]{22}")
+SEND_PIN_RE = re.compile(r"[0-9]{6,32}")  # the mail worker's send PIN (mail_worker.PIN_RE); checked there
 # The trusted origin labels a chat process may send with a console approval (broker scope labels).
 ORIGIN_RE = re.compile(r"chat|mail|task [0-9a-f]{6}( \([a-z0-9-]{1,32}\))?( · delegated)?( · telegram)?")
 STATES = ("pending", "allowed", "denied", "expired")
@@ -78,6 +79,8 @@ TEXTS = {
         "expires": "Expires at {time}",
         "confirm": 'Type "{word}" to allow',
         "pin": "Approval PIN",
+        "send_pin": "Send PIN (only the mail worker checks it)",
+        "need_send_pin": "Type the send PIN (6 to 32 digits) to send this mail.",
         "allow": "Allow",
         "deny": "Deny",
         "need_confirm": 'Type "{word}" to allow this level-3 action.',
@@ -94,6 +97,8 @@ TEXTS = {
         "expires": "Läuft ab um {time}",
         "confirm": '"{word}" eingeben, um zu erlauben',
         "pin": "Freigabe-PIN",
+        "send_pin": "Sende-PIN (prüft nur der Mail-Worker)",
+        "need_send_pin": "Bitte die Sende-PIN (6 bis 32 Ziffern) eingeben, um diese Mail zu senden.",
         "allow": "Erlauben",
         "deny": "Ablehnen",
         "need_confirm": 'Für Stufe 3 bitte "{word}" eingeben.',
@@ -403,6 +408,10 @@ class PendingApproval:
     stop_requested: bool = False
     initiator: str | None = None    # login id of the person whose turn asked (M4); None: not known yet
     decided_by: str | None = None   # login id of the person who decided in the app (audit, B9 W2)
+    # Mail send (hardened worker): the one-time page also asks for the send PIN, which only the mail worker
+    # checks. It stays in memory until take_secret hands it out once; only the page can carry it.
+    send_pin: bool = False
+    secret: str | None = field(default=None, repr=False)
 
 
 class ApprovalInbox:
@@ -467,6 +476,7 @@ class ApprovalInbox:
         for entry in list(self._entries.values()):
             self._expire(entry, now)
             if now > entry.expires_at + PRUNE_AFTER_S:
+                entry.secret = None
                 del self._entries[entry.id]
 
     # --- outside the lock ---
@@ -511,7 +521,8 @@ class ApprovalInbox:
     # --- API ---
 
     def register(self, tool_name: str, level: int, summary: str, timeout_s: int, *, via: str | None = None,
-                 origin: str = "chat", context: bool = False, stoppable: bool = False) -> PendingApproval | None:
+                 origin: str = "chat", context: bool = False, stoppable: bool = False,
+                 send_pin: bool = False) -> PendingApproval | None:
         """Create a pending approval and send the notice or prompt. None means: deny.
 
         via None means the configured route (console approvals). Telegram-origin turns pass
@@ -529,6 +540,9 @@ class ApprovalInbox:
             return None
         if via is None:
             via = "discord" if self._route is None else self._route()
+        if send_pin and (level != Level.DANGER or via != "discord"):
+            log.warning("send approval refused: the send PIN needs the one-time page (level 3)")
+            return None
         if via == "discord":
             available = self.notifier is not None and bool(self.public_base)
         elif via == "telegram":
@@ -560,6 +574,7 @@ class ApprovalInbox:
                 origin=origin,
                 context=bool(context),
                 sequence=self._sequence,
+                send_pin=bool(send_pin),
             )
             if via == "telegram":
                 entry.approve_token = secrets.token_urlsafe(CALLBACK_TOKEN_BYTES)
@@ -606,10 +621,11 @@ class ApprovalInbox:
         self._drain()
         return result
 
-    def resolve(self, approval_id: str, csrf: str, decision: str, confirm: str = "", pin: str = "") -> str:
-        """ok | invalid | bad_csrf | bad_request | need_confirm | bad_pin | locked."""
+    def resolve(self, approval_id: str, csrf: str, decision: str, confirm: str = "", pin: str = "",
+                send_pin: str = "") -> str:
+        """ok | invalid | bad_csrf | bad_request | need_confirm | need_send_pin | bad_pin | locked."""
         with self._lock:
-            outcome = self._resolve(approval_id, csrf, decision, confirm, pin)
+            outcome = self._resolve(approval_id, csrf, decision, confirm, pin, send_pin)
         outcome = self._count_wrong_pin(approval_id, outcome)
         self._drain()
         return outcome
@@ -655,6 +671,8 @@ class ApprovalInbox:
             entry.decided_by = person
             self._finish(entry, "denied")
             return "ok"
+        if entry.send_pin:
+            return "bad_request"  # the send PIN only travels through the one-time page
         if entry.level >= Level.DANGER:
             if not allowed(role, "approve.level3"):
                 return "forbidden"
@@ -688,7 +706,36 @@ class ApprovalInbox:
             return "locked"
         return outcome
 
-    def _resolve(self, approval_id: str, csrf: str, decision: str, confirm: str, pin: str) -> str:
+    def take_secret(self, entry: PendingApproval) -> str | None:
+        """The send PIN typed with an allowed send approval, handed out once and then wiped."""
+        with self._lock:
+            value, entry.secret = entry.secret, None
+            return value if entry.state == "allowed" else None
+
+    def ask_send_pin(self, tool_name: str, summary: str, timeout_s: int, *, origin: str = "mail") -> str | None:
+        """A level-3 approval whose one-time page also asks for the send PIN; serve then sends the mail
+        itself, so the PIN never leaves this process except on the mail worker's stdin. The PIN after an
+        approval, None for every other ending (denied, expired, no channel); the entry never outlives the call."""
+        entry = self.register(tool_name, Level.DANGER, summary, timeout_s, via="discord", origin=origin,
+                              send_pin=True)
+        if entry is None:
+            return None
+        deadline = time.monotonic() + timeout_s
+        state: str | None = "pending"
+        try:
+            while state == "pending" and time.monotonic() < deadline:
+                state = self.wait(entry.id, min(MAX_WAIT_S, max(0.0, deadline - time.monotonic())))
+        finally:
+            if state != "allowed":
+                self.cancel(entry.id)
+        if state != "allowed":
+            with self._lock:
+                entry.secret = None
+            return None
+        return self.take_secret(entry)
+
+    def _resolve(self, approval_id: str, csrf: str, decision: str, confirm: str, pin: str,
+                 send_pin: str = "") -> str:
         entry = self._entries.get(approval_id)
         if entry is None:
             return "invalid"
@@ -705,6 +752,8 @@ class ApprovalInbox:
         if entry.level >= Level.DANGER:
             if confirm.strip().lower() != CONFIRM_WORD:
                 return "need_confirm"
+            if entry.send_pin and not SEND_PIN_RE.fullmatch(send_pin.strip()):
+                return "need_send_pin"  # only its form here: the mail worker checks and counts it
             if self.lockout.disabled():
                 self._finish(entry, "denied")
                 return "invalid"
@@ -716,6 +765,8 @@ class ApprovalInbox:
                     self._finish(entry, "denied")
                     return "locked"
                 return "bad_pin"
+            if entry.send_pin:
+                entry.secret = send_pin.strip()
         self._finish(entry, "allowed")
         return "ok"
 
@@ -933,6 +984,9 @@ def render_page(p: PendingApproval, language: str = "en", error: str | None = No
             f'<p><label>{html.escape(t["pin"])}<br>'
             '<input name="pin" type="password" inputmode="numeric" autocomplete="off"></label></p>',
         ]
+        if p.send_pin:
+            form.append(f'<p><label>{html.escape(t["send_pin"])}<br>'
+                        '<input name="send_pin" type="password" inputmode="numeric" autocomplete="off"></label></p>')
     form += [
         f'<p><button name="decision" value="allow">{html.escape(t["allow"])}</button>'
         f'<button name="decision" value="deny">{html.escape(t["deny"])}</button></p>',

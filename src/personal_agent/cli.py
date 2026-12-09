@@ -755,22 +755,44 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     return 0 if check.ok else 1
 
 
-def level3_approver(config: Config, write=print):  # noqa: ANN001, ANN201 - write as in RemoteChannel
-    """Ask the person through the running `serve` for one level-3 action of this process: the one-time
-    link with tap plus PIN. No serve or no PA_API_TOKEN means no approval (deny), never a fallback."""
-    def approve(summary: str) -> bool:
-        if not config.api_token:
-            write("[remote approvals need `personal-agent serve` and PA_API_TOKEN: denied]")
-            return False
-        from .approval import ApprovalRequest, Level
-        from .remote import RemoteChannel
+MAIL_SEND_HTTP = {
+    401: "PA_API_TOKEN here differs from the one of `personal-agent serve`",
+    404: "serve does not offer sending (an older version, or this is no local call)",
+    429: "another send is waiting for its approval; finish or let it expire first",
+    503: "serve has no approval page (PA_PUBLIC_APPROVAL_URL, PA_APPROVAL_PIN) or no mail configuration",
+}
 
-        channel = RemoteChannel(_local_url(config, ""), config.api_token, threading.Lock(), write=write)
-        request = ApprovalRequest(tool_name="mail_send", level=Level.DANGER, summary=summary, tool_use_id=None,
-                                  scope_label="mail")
-        return channel.ask(request, time.monotonic() + config.approval_timeout_s)
 
-    return approve
+def mail_send_via_serve(config: Config, ref: str, write=print, opener=None) -> tuple[str, bool]:  # noqa: ANN001
+    """`mail send`: the running `serve` asks for the level-3 approval (one-time link with tap, approval PIN
+    and send PIN) and sends the draft itself, so the send PIN never reaches this process. No serve or no
+    PA_API_TOKEN means nothing is sent, never a fallback."""
+    if not config.api_token:
+        return "not sent: sending needs `personal-agent serve` and PA_API_TOKEN (the approval page runs there)", True
+    from .remote import local_opener
+
+    request = urllib.request.Request(_local_url(config, "/internal/mail-send"),
+                                     data=json.dumps({"ref": ref}).encode(), method="POST")
+    request.add_unredirected_header("Authorization", f"Bearer {config.api_token}")
+    request.add_header("Content-Type", "application/json")
+    minutes = max(1, round(config.approval_timeout_s / 60))
+    write(f"[approval link goes out now: approve on the page with the approval PIN and the send PIN "
+          f"within {minutes} min]")
+    try:  # the answer waits for the approval and the worker; serve gives up before this does
+        with (opener or local_opener())(request, timeout=config.approval_timeout_s + config.mail_timeout_s + 30) \
+                as response:
+            reply = json.loads(response.read(16384) or b"{}")
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        return f"not sent: {MAIL_SEND_HTTP.get(code, f'serve answered HTTP {code}')}", True
+    except (OSError, ValueError) as exc:  # refused, timed out, broken answer
+        return (f"no answer from serve ({type(exc).__name__}): if you approved, look into your sent mail "
+                "before you try again"), True
+    text = reply.get("text") if isinstance(reply, dict) else None
+    if not isinstance(text, str):
+        return "no valid answer from serve: look into your sent mail before you try again", True
+    return text, reply.get("error") is not False
 
 
 def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
@@ -817,7 +839,7 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
         if args.mark:
             text, error = service.mark_sent_state(ref, args.mark)
         else:
-            text, error = service.send_draft(ref, level3_approver(config))
+            text, error = mail_send_via_serve(config, ref)
         print(text)
         return 1 if error else 0
     if args.mail_command == "list":
@@ -1053,7 +1075,8 @@ def build_parser() -> argparse.ArgumentParser:
     mail_undo = mail_sub.add_parser("undo", help="undo a sort run: mails back to INBOX, flags off")
     mail_undo.add_argument("run", nargs="?", help="the run id from mail sort (default: the latest)")
     mail_send = mail_sub.add_parser("send", help="send the own draft for one mail after a level-3 approval "
-                                                 "(tap plus PIN; needs serve and PA_MAIL_SEND=on)")
+                                                 "(one-time page with approval PIN and send PIN; serve sends "
+                                                 "it, needs PA_MAIL_SEND=on and the hardened worker)")
     mail_send.add_argument("id")
     mail_send.add_argument("--mark", choices=("sent", "draft"),
                            help="settle an open send after looking into your sent mail (sends nothing)")

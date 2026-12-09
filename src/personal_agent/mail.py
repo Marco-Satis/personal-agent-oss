@@ -2134,12 +2134,13 @@ class MailService:
         done = SendableDrafts(self.cache.state_dir).settle(ref, state)
         return (f"draft {ref} marked as {state}", False) if done else ("nothing to settle for this id", True)
 
-    def send_draft(self, ref: str, approve: Callable[[str], bool], origin: str = "console",
-                   send_pin: str | None = None) -> tuple[str, bool]:
-        """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` returned True for this one
-        message (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on, the hardened worker
-        (PA_MAIL_WORKER_SUDO=on) and allow_send on the account, and each draft at most once. The worker checks
-        send_pin itself. The text is the one saved by `mail draft`, never a later edit."""
+    def send_draft(self, ref: str, approve: Callable[[str], "bool | str"],
+                   origin: str = "console") -> tuple[str, bool]:
+        """Send the own draft for mail <ref> (Mail-Hub stage 5): only after `approve` approved this one message
+        (the caller asks at level 3: tap plus PIN), only with PA_MAIL_SEND=on, the hardened worker
+        (PA_MAIL_WORKER_SUDO=on) and allow_send on the account, and each draft at most once. `approve` returns
+        False (denied), or the send PIN typed on the approval page: the worker checks it itself, nothing here
+        keeps it. The text is the one saved by `mail draft`, never a later edit."""
         if not self.config.mail_send:
             return "sending is off (PA_MAIL_SEND=on and allow_send on the account switch it on)", True
         if not self.config.mail_worker_sudo:
@@ -2176,14 +2177,15 @@ class MailService:
             return f"not sent (cache {type(exc).__name__})", True
         if not allowed:
             return "not sent now (too many mail requests this hour; try later)", True
-        if not approve(summary):
+        granted = approve(summary)
+        if not granted:
             return "not sent: the approval was denied or timed out", True
         if not store.claim(ref, record):
             return "not sent: the draft changed or was sent while the approval was pending; ask again", True
         payload = {"account": record["account"], "to": record["to"], "subject": record["subject"],
                    "body": record["body"], "reply_to_mail": record["mail"], "forbidden_roots": self.forbidden_roots()}
-        if send_pin is not None:
-            payload["pin"] = send_pin  # only on the worker's stdin, never logged or stored
+        if isinstance(granted, str):
+            payload["pin"] = granted  # only on the worker's stdin, never logged or stored
         try:
             response = self.worker.call("send", payload)
         except BaseException as exc:

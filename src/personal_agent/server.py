@@ -52,13 +52,15 @@ from .config import Config, ConfigError
 from .conversation import Call, CallRegistry
 from .devchat import WAIT_S
 from .escalation import EscalationPolicy, Event
-from .approval import CONFIRM_WORD
+from .approval import CONFIRM_WORD, ApprovalRequest, Level
 from .confidential import (
     MAX_NOTE_BODY, NOTE_ID_RE, NOTE_TOKEN_FILE, NoteStore, ensure_note_token, parse_note, render_note_message,
     render_note_page, render_note_text, texts as note_texts,
 )
 from .notify import Notifier, alert_notice, alert_outcome, resolve_route
-from .remote import ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, PinLockout, render_message, render_page
+from .remote import (
+    ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, PinLockout, RemoteChannel, render_message, render_page,
+)
 from .status import read_statuses
 from .telephony import CallProvider, CallRefused, FakeProvider, TwilioProvider, render_twiml, valid_twilio_signature
 
@@ -76,6 +78,7 @@ APPROVE_PREFIX = "/approve/"
 INTERNAL_PREFIX = "/internal/approvals"
 NOTE_PREFIX = "/note/"
 NOTES_PATH = "/internal/notes"
+MAIL_SEND_PATH = "/internal/mail-send"
 CHAT_PATH = "/chat"
 TAILNET_IDENTITY = "tailscale-user-login"  # set by tailscale serve for tailnet traffic, never for Funnel
 PAGE_HEADERS = {
@@ -123,6 +126,7 @@ class Agent:
         self.notes = NoteStore(config.public_approval_url, config.approval_pin,
                                lockout if isinstance(lockout, PinLockout) else PinLockout(config.state_dir))
         self.note_token: str | None = None  # serve reads or creates <state_dir>/note-token
+        self.mail_send_lock = threading.Lock()  # one send approval page at a time (POST /internal/mail-send)
         self.policy = EscalationPolicy(
             config.state_dir / "escalation.json",
             config.max_calls_per_day,
@@ -338,6 +342,8 @@ class Handler(BaseHTTPRequestHandler):
             self._approve_post(path[len(APPROVE_PREFIX):], body)
         elif path.startswith(NOTE_PREFIX):
             self._note_post(path[len(NOTE_PREFIX):], body)
+        elif path == MAIL_SEND_PATH:
+            self._mail_send(body)
         elif path == INTERNAL_PREFIX:
             self._internal_register(body)
         elif path.startswith(INTERNAL_PREFIX + "/") and path.endswith("/cancel"):
@@ -483,6 +489,53 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"cancelled": True})
 
+    # --- mail send: local API (Mail-Hub stage 5, hardened worker) ---
+
+    def _mail_send(self, body: bytes) -> None:
+        """Send one own draft after a level-3 approval whose page also asks for the send PIN.
+
+        `mail send` asks serve to do it because only serve shows the one-time page: the send PIN goes
+        from that form to the mail worker's stdin and nowhere else. The answer waits for the approval.
+        """
+        from .mail import REF_RE, MailService
+
+        inbox = self._internal_guard()
+        if inbox is None:
+            return
+        try:
+            data = json.loads(body.decode() or "{}")
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        ref = data.get("ref") if isinstance(data, dict) else None
+        if not isinstance(ref, str) or set(data) != {"ref"} or not REF_RE.fullmatch(ref):
+            self._json(400, {"error": "invalid request"})
+            return
+        service = MailService.from_config(self.agent.config)
+        if service is None:
+            self._json(503, {"error": "mail is not configured"})
+            return
+        if not self.agent.mail_send_lock.acquire(blocking=False):
+            self._json(429, {"error": "another send is waiting for its approval"})
+            return
+        timeout_s = self.agent.config.approval_timeout_s
+
+        def approve(summary: str) -> str | bool:
+            page = RemoteChannel.page_summary(ApprovalRequest(
+                tool_name="mail_send", level=Level.DANGER, summary=summary, tool_use_id=None, scope_label="mail"))
+            if len(page) > 2000:  # the page shows everything that goes out, or nothing is asked
+                return False
+            return inbox.ask_send_pin("mail_send", page, timeout_s) or False
+
+        try:
+            text, error = service.send_draft(ref, approve)
+        except Exception as exc:  # noqa: BLE001 - the caller gets an answer, the log the type only
+            log.warning("mail send failed: %s", type(exc).__name__)
+            self._json(500, {"error": "internal error"})
+            return
+        finally:
+            self.agent.mail_send_lock.release()
+        self._json(200, {"text": text, "error": bool(error)})
+
     # --- confidential notes: local API (confidential.py) ---
 
     def _notes_post(self, body: bytes | None) -> None:
@@ -572,16 +625,19 @@ class Handler(BaseHTTPRequestHandler):
         if decision not in ("allow", "deny"):
             self._html(400, render_message(_page_text(language, "rejected"), language))
             return
-        outcome = inbox.resolve(approval_id, field("csrf"), decision, field("confirm"), field("pin"))
+        outcome = inbox.resolve(approval_id, field("csrf"), decision, field("confirm"), field("pin"),
+                                field("send_pin"))
         if outcome == "ok":
             self._html(200, render_message(_page_text(language, "approved" if decision == "allow" else "denied"), language))
-        elif outcome in ("need_confirm", "bad_pin"):
+        elif outcome in ("need_confirm", "need_send_pin", "bad_pin"):
             entry = inbox.get(approval_id)
             if entry is None:
                 self._not_found_page()
                 return
             if outcome == "need_confirm":
                 error = _page_text(language, "need_confirm").format(word=CONFIRM_WORD)
+            elif outcome == "need_send_pin":
+                error = _page_text(language, "need_send_pin")
             else:
                 error = _page_text(language, "bad_pin").format(left=inbox.pin_attempts_left(entry))
             self._html(200, render_page(entry, language, error))
