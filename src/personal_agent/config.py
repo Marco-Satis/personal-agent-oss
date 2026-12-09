@@ -240,14 +240,13 @@ def _validate_routes(routes: tuple[tuple[str, tuple[str, ...]], ...], telegram_t
         name = f"PA_NOTIFY_{kind.upper()}"
         if "ntfy" in route and not ntfy_url:
             raise ConfigError(f"{name}=ntfy needs PA_NTFY_URL")
-        if kind == "approval" and "ntfy" in route:
-            raise ConfigError("PA_NOTIFY_APPROVAL cannot be ntfy (no approval buttons there); use telegram or discord")
         if "telegram" in route and not telegram_token:
             raise ConfigError(f"{name}=telegram needs PA_TELEGRAM_TOKEN")
         if "discord" in route and not discord_webhook:
             raise ConfigError(f"{name}=discord needs PA_DISCORD_WEBHOOK")
-        if kind == "approval" and route == ("discord",) and not public_approval_url:
-            raise ConfigError("PA_NOTIFY_APPROVAL=discord needs PA_PUBLIC_APPROVAL_URL")
+        # discord and ntfy post a notice with the one-time page link: the page decides (MB356 2b)
+        if kind == "approval" and route in (("discord",), ("ntfy",)) and not public_approval_url:
+            raise ConfigError(f"PA_NOTIFY_APPROVAL={route[0]} needs PA_PUBLIC_APPROVAL_URL")
 
 
 _BRIEF_TIME = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -414,9 +413,10 @@ class Config:
 
     @property
     def remote_approvals(self) -> bool:
-        """Whether `serve` offers approvals from the phone: Telegram buttons, or a Discord
-        notice plus the one-time link."""
-        return bool(self.discord_webhook and self.public_approval_url) or bool(self.telegram_token)
+        """Whether `serve` offers approvals from the phone: Telegram buttons, or an ntfy or
+        Discord notice plus the one-time link."""
+        return (bool((self.discord_webhook or self.ntfy_url) and self.public_approval_url)
+                or bool(self.telegram_token))
 
     @property
     def escalation_enabled(self) -> bool:

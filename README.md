@@ -373,11 +373,13 @@ through the running `personal-agent serve`:
   the level, where the request comes from and **Approve** / **Deny** buttons. Level 3 also needs your
   approval PIN as the next message. With `PA_PUBLIC_APPROVAL_URL` set, the message also carries a review
   link to the one-time page, where you can see the request before you decide.
-- Otherwise, with Discord: a short notice with the tool name, the level and a one-time link. The link
-  opens a small page served by `personal-agent serve`, where you allow or deny.
+- Otherwise, with your own [ntfy](#ntfy-your-own-push-server) topic (preferred) or Discord: a short notice with the tool
+  name, the level and a one-time link. The link opens a small page served by `personal-agent serve`,
+  where you allow or deny; on ntfy, tapping the notice opens the page. Both need
+  `PA_PUBLIC_APPROVAL_URL`, and a mail send asks for the send code on that page.
 
-Neither ever contains the tool input. `PA_NOTIFY_APPROVAL=telegram|discord|none` picks the path
-explicitly. The Discord setup:
+None of them ever contains the tool input. `PA_NOTIFY_APPROVAL=telegram|ntfy|discord|none` picks the
+path explicitly. The Discord setup:
 
 1. Create a Discord webhook for a private channel and set `PA_DISCORD_WEBHOOK` (treat it as a secret).
 2. Set `PA_PUBLIC_APPROVAL_URL` to the address your phone uses to reach the server, for example your
@@ -526,7 +528,7 @@ hour (a channel that failed then gets no second try).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO`, `PA_NOTIFY_MAIL`, `PA_NOTIFY_SECURITY` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (never `ntfy`) |
+| `PA_NOTIFY_BRIEF`, `PA_NOTIFY_ALERT`, `PA_NOTIFY_APPROVAL`, `PA_NOTIFY_TASK_DONE`, `PA_NOTIFY_INFO`, `PA_NOTIFY_MAIL`, `PA_NOTIFY_SECURITY` | default rule above | `telegram`, `discord`, `ntfy`, a comma list, or `none`; `PA_NOTIFY_APPROVAL` takes one value (`ntfy` and `discord` need `PA_PUBLIC_APPROVAL_URL`) |
 | `PA_NOTIFY_TASK_DETAIL` | `counts` | `title` adds task id, status and cleaned title to task notices |
 | `PA_TELEGRAM_TOKEN` | – | Telegram bot token (a secret, never logged or shown); needed by any `telegram` route |
 
@@ -536,9 +538,10 @@ Set `PA_NTFY_URL` to the full topic URL of your own ntfy server (`https://host/t
 on this machine) and, with access control, `PA_NTFY_TOKEN` (`tk_…`). Both are secrets and never logged.
 Alerts, mail and security notices go to ntfy by default once `PA_NTFY_URL` is set (unless a paired Telegram bot is
 ready or `PA_NOTIFY_ALERT`/`PA_NOTIFY_MAIL`/`PA_NOTIFY_SECURITY` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
-`PA_NOTIFY_TASK_DONE=ntfy` (or combined, e.g. `telegram,ntfy`). Approvals never go to ntfy: it has no
-approval buttons, use Telegram or the approval page. Messages are plain text (no markdown, links
-defanged), split at 3800 bytes, at most three per notice. The brief on ntfy follows `PA_BRIEF_TELEGRAM`.
+`PA_NOTIFY_TASK_DONE=ntfy` (or combined, e.g. `telegram,ntfy`). With `PA_PUBLIC_APPROVAL_URL` set,
+approval notices go to ntfy by default too: they carry only the tool name, the level and the one-time
+link, and tapping the notice opens the approval page, where you decide. Messages are plain text (no
+markdown, links defanged), split at 3800 bytes, at most three per notice. The brief on ntfy follows `PA_BRIEF_TELEGRAM`.
 
 **Talking back (`PA_NTFY_INBOUND=on`, default off).** `serve` then reads the same topic: every message
 that is not the agent's own is handled like a message from you over Telegram (tier-1 commands, notes,

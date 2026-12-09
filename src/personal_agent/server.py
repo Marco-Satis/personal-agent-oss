@@ -59,7 +59,8 @@ from .confidential import (
 )
 from .notify import Notifier, alert_notice, alert_outcome, resolve_route
 from .remote import (
-    ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, PinLockout, RemoteChannel, render_message, render_page,
+    ID_RE, ORIGIN_RE, TEXTS, ApprovalInbox, DiscordWebhook, NtfyClient, PinLockout, RemoteChannel, render_message,
+    render_page,
 )
 from .status import read_statuses
 from .telephony import CallProvider, CallRefused, FakeProvider, TwilioProvider, render_twiml, valid_twilio_signature
@@ -119,6 +120,7 @@ class Agent:
                 telegram=telegram.approval_sender if telegram is not None else None,
                 on_final=telegram.on_final if telegram is not None else None,
                 state_dir=config.state_dir,
+                ntfy=self._approval_ntfy(config),
             )
         self.approvals = approvals
         # Confidential notes (confidential.py): wrong PINs count toward the approval page's lockout.
@@ -144,6 +146,14 @@ class Agent:
 
     def statuses(self):
         return read_statuses(self.config.status_dir, self.config.status_max_age_min)
+
+    @staticmethod
+    def _approval_ntfy(config: Config) -> NtfyClient | None:
+        """The own ntfy topic for approval notices (MB356 2b); its posts carry the own tag (no inbox loop)."""
+        if not config.ntfy_url:
+            return None
+        from .ntfy_inbox import NTFY_OWN
+        return NtfyClient(config.ntfy_url, config.ntfy_token, own=NTFY_OWN)
 
     def approval_route(self) -> str | None:
         """The channel of a console approval right now (PA_NOTIFY_APPROVAL or the default)."""

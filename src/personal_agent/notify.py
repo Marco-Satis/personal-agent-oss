@@ -328,6 +328,8 @@ def render_approval_notice(target_name: str, tool_name: str, level: int, origin_
     trusted origin label, a per-serve sequence number and the link: there is no parameter
     for the tool input."""
     t = _lang(NOTICE_TEXTS, language)
+    if target_name == "ntfy" and not link:
+        raise ValueError("an ntfy approval notice needs the one-time link")
     if target_name == "discord":
         if not link:
             raise ValueError("a Discord approval notice needs the one-time link")
@@ -470,8 +472,12 @@ def resolve_route(config: "Config", kind: str, telegram_ready: bool) -> tuple[st
         return ("telegram",)
     if kind == "brief":
         return ("discord",) if config.discord_webhook else ()
-    if kind == "approval":
-        return ("discord",) if config.discord_webhook and config.public_approval_url else ()
+    if kind == "approval":  # a notice with the one-time page link; your own ntfy first (MB356 2b, like 2c)
+        if not config.public_approval_url:
+            return ()
+        if config.ntfy_url:
+            return ("ntfy",)
+        return ("discord",) if config.discord_webhook else ()
     if kind == "task_done":
         return ("discord",) if config.task_discord == "counts" and config.discord_webhook else ()
     if kind in ("alert", "mail", "security"):  # your own ntfy server is the push channel once it is set up

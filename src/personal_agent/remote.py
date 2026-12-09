@@ -177,6 +177,8 @@ class DiscordWebhook:
 
 
 NTFY_OWN_TAG = "pa-agent"  # every message the agent sends carries it; the inbox skips them (no loops)
+_CLICK_RE = re.compile(r"https?://[\x21-\x7e]{1,500}")  # printable ASCII only: it travels in a header
+PAGE_ROUTES = ("discord", "ntfy")  # approval paths that post a notice with the one-time page link
 
 
 class NtfyRateLimited(OSError):
@@ -216,7 +218,9 @@ class NtfyClient:
     def __repr__(self) -> str:
         return "NtfyClient(<hidden>)"
 
-    def post(self, text: str, title: str | None = None, priority: int | None = None) -> bool:
+    def post(self, text: str, title: str | None = None, priority: int | None = None,
+             click: str | None = None) -> bool:
+        """`click`: an http(s) URL the phone opens when the notice is tapped (the approval page)."""
         try:
             request = urllib.request.Request(self._url, data=text.encode("utf-8")[:4000], method="POST")
             request.add_header("Content-Type", "text/plain; charset=utf-8")
@@ -227,6 +231,8 @@ class NtfyClient:
                 request.add_header("Title", title.encode("ascii", "replace").decode()[:80])
             if priority is not None:
                 request.add_header("Priority", str(max(1, min(5, int(priority)))))
+            if click and _CLICK_RE.fullmatch(click):
+                request.add_header("Click", click)
             if self._token:
                 request.add_header("Authorization", f"Bearer {self._token}")
             with self._opener(request, timeout=self.timeout_s) as response:
@@ -436,11 +442,13 @@ class ApprovalInbox:
         telegram: object | None = None,
         on_final: Callable[[PendingApproval], None] | None = None,
         state_dir: Path | None = None,
+        ntfy: "NtfyClient | None" = None,
     ) -> None:
         self.notifier = notifier
+        self.ntfy = ntfy  # the own ntfy topic: notice plus page link, a tap opens the page (MB356 2b)
         self.public_base = public_base.rstrip("/") if public_base else None
         # Which channel delivers a console approval (PA_NOTIFY_APPROVAL, see notify.resolve_route):
-        # "telegram", "discord", or None when no approval channel is ready. Default: Discord.
+        # "telegram", "ntfy", "discord", or None when no approval channel is ready.
         self._route = route
         self.telegram = telegram  # telegram.TelegramApprovalSender: send(entry), close(entry)
         self.on_final = on_final  # called outside the lock for every entry that reached a final state
@@ -540,11 +548,11 @@ class ApprovalInbox:
             return None
         if via is None:
             via = "discord" if self._route is None else self._route()
-        if send_pin and (level != Level.DANGER or via != "discord"):
+        if send_pin and (level != Level.DANGER or via not in PAGE_ROUTES):
             log.warning("send approval refused: the send code needs the one-time page (level 3)")
             return None
-        if via == "discord":
-            available = self.notifier is not None and bool(self.public_base)
+        if via in PAGE_ROUTES:
+            available = self._page_client(via) is not None and bool(self.public_base)
         elif via == "telegram":
             available = self.telegram is not None
         else:
@@ -583,15 +591,20 @@ class ApprovalInbox:
                     entry.stop_token = secrets.token_urlsafe(CALLBACK_TOKEN_BYTES)
             self._entries[entry.id] = entry
         # The post may take seconds: never hold the lock over the network.
-        if via == "discord":
-            assert self.notifier is not None
-            notice = render_approval_notice(
-                "discord", tool_name, entry.level, "chat", False,
-                minutes=max(1, round(lifetime / 60)),
-                link=f"{self.public_base}/approve/{entry.id}",
-                language=self.language,
-            )
-            sent = self.notifier.post(notice)
+        if via in PAGE_ROUTES:
+            link = f"{self.public_base}/approve/{entry.id}"
+            minutes = max(1, round(lifetime / 60))
+            if via == "discord":
+                assert self.notifier is not None
+                notice = render_approval_notice("discord", tool_name, entry.level, "chat", False,
+                                                minutes=minutes, link=link, language=self.language)
+                sent = self.notifier.post(notice)
+            else:  # ntfy: the same few fields, no tool input; a tap on the notice opens the page
+                assert self.ntfy is not None
+                notice = render_approval_notice("ntfy", tool_name, entry.level, origin, entry.context,
+                                                minutes=minutes, link=link, language=self.language,
+                                                sequence=entry.sequence)
+                sent = self.ntfy.post(notice, priority=4, click=link)
         else:
             sent = self._deliver_telegram(entry)
         if not sent:
@@ -602,10 +615,21 @@ class ApprovalInbox:
             self._drain()
             return None
         log.info("approval %s level %s pending, %s sent", entry.id[:6], entry.level,
-                 "notice" if via == "discord" else "prompt")
+                 f"{via} notice" if via in PAGE_ROUTES else "prompt")
         self._emit("new", entry)
         self._drain()
         return entry
+
+    def _page_client(self, via: str) -> object | None:
+        return self.notifier if via == "discord" else self.ntfy if via == "ntfy" else None
+
+    def page_route(self) -> str:
+        """The path for an approval that needs the one-time page (the send code): the configured
+        route when it posts the page link, else ntfy when it is set up, else Discord."""
+        route = self._route() if self._route is not None else None
+        if route in PAGE_ROUTES:
+            return route
+        return "ntfy" if self.ntfy is not None else "discord"
 
     def review_link(self, entry: PendingApproval) -> str | None:
         """The one-time page link (a bearer capability), when PA_PUBLIC_APPROVAL_URL is set."""
@@ -716,7 +740,7 @@ class ApprovalInbox:
         """A level-3 approval whose one-time page also asks for the send code; serve then sends the mail
         itself, so the PIN never leaves this process except on the mail worker's stdin. The PIN after an
         approval, None for every other ending (denied, expired, no channel); the entry never outlives the call."""
-        entry = self.register(tool_name, Level.DANGER, summary, timeout_s, via="discord", origin=origin,
+        entry = self.register(tool_name, Level.DANGER, summary, timeout_s, via=self.page_route(), origin=origin,
                               send_pin=True)
         if entry is None:
             return None

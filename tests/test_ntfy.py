@@ -14,12 +14,16 @@ from personal_agent.remote import NtfyClient
 
 URL = "https://push.example.org/agent-k3x9q2"
 TOKEN = "tk_" + "A1" * 15  # synthetic, has the shape of an ntfy token  # pragma: allowlist secret
+PUBLIC = "https://agent.tailnet.example"
+APIN = "731946"
+HOOK = "https://discord.com/api/webhooks/1/abcdef"
 
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
     for name in ("PA_NTFY_URL", "PA_NTFY_TOKEN", "PA_TELEGRAM_TOKEN", "PA_DISCORD_WEBHOOK",
+                 "PA_PUBLIC_APPROVAL_URL", "PA_APPROVAL_PIN",
                  *(f"PA_NOTIFY_{kind.upper()}" for kind in notify.KINDS)):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -47,7 +51,9 @@ def test_bad_urls_are_rejected_without_echo(env, bad):
     assert "PA_NTFY_URL" in str(info.value) and bad not in str(info.value)
 
 
-def test_token_shape_routes_and_no_approvals(env):
+def test_token_shape_routes_and_approvals_need_the_page(env):
+    env.delenv("PA_PUBLIC_APPROVAL_URL", raising=False)
+    env.delenv("PA_APPROVAL_PIN", raising=False)
     env.setenv("PA_NTFY_TOKEN", TOKEN)
     with pytest.raises(ConfigError, match="PA_NTFY_TOKEN is set but PA_NTFY_URL is not"):
         Config.from_env()
@@ -57,9 +63,15 @@ def test_token_shape_routes_and_no_approvals(env):
         Config.from_env()
     assert "SSSSSS" not in str(info.value)
     env.delenv("PA_NTFY_TOKEN")
-    env.setenv("PA_NOTIFY_APPROVAL", "ntfy")
-    with pytest.raises(ConfigError, match="cannot be ntfy"):
+    env.setenv("PA_NOTIFY_APPROVAL", "ntfy")  # an ntfy notice only carries the link: the page decides
+    with pytest.raises(ConfigError, match="PA_NOTIFY_APPROVAL=ntfy needs PA_PUBLIC_APPROVAL_URL"):
         Config.from_env()
+    env.setenv("PA_PUBLIC_APPROVAL_URL", PUBLIC)
+    env.setenv("PA_APPROVAL_PIN", APIN)
+    config = Config.from_env()
+    assert config.route("approval") == ("ntfy",) and config.remote_approvals  # serve then demands the PIN
+    env.delenv("PA_APPROVAL_PIN")
+    env.delenv("PA_PUBLIC_APPROVAL_URL")
     env.delenv("PA_NOTIFY_APPROVAL")
     env.delenv("PA_NTFY_URL")
     env.setenv("PA_NOTIFY_INFO", "ntfy")
@@ -170,3 +182,77 @@ def test_brief_time_with_only_ntfy_passes_the_serve_check(env):
     config = Config.from_env()
     config.validate_for_serve()
     assert [t.name for t in Notifier.from_config(config, run_thread=False).targets_for("brief")] == ["ntfy"]
+
+
+# --- approvals over ntfy: a notice with the one-time page link (MB356 2b) ------
+
+
+class FakeNtfy:
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.posts = []
+
+    def post(self, text, title=None, priority=None, click=None):
+        self.posts.append({"text": text, "priority": priority, "click": click})
+        return self.ok
+
+
+def test_default_approval_route_prefers_the_own_ntfy_once_the_page_is_set(env):
+    env.setenv("PA_NTFY_URL", URL)
+    assert resolve_route(Config.from_env(), "approval", telegram_ready=False) == ()  # no page: no path
+    env.setenv("PA_PUBLIC_APPROVAL_URL", PUBLIC)
+    env.setenv("PA_APPROVAL_PIN", APIN)
+    assert resolve_route(Config.from_env(), "approval", telegram_ready=False) == ("ntfy",)
+    env.setenv("PA_DISCORD_WEBHOOK", HOOK)
+    assert resolve_route(Config.from_env(), "approval", telegram_ready=False) == ("ntfy",)  # like MB356 2c
+    assert resolve_route(Config.from_env(), "approval", telegram_ready=True) == ("telegram",)
+    env.delenv("PA_NTFY_URL")
+    assert resolve_route(Config.from_env(), "approval", telegram_ready=False) == ("discord",)
+
+
+def test_ntfy_approval_notice_carries_link_and_click_but_never_the_input():
+    from personal_agent.remote import ApprovalInbox
+    ntfy = FakeNtfy()
+    inbox = ApprovalInbox(None, PUBLIC, pin=APIN, route=lambda: "ntfy", ntfy=ntfy, language="de")
+    secret_input = 'file_path="notes/geheim.md", content="Kontostand 1234"'
+    entry = inbox.register("Write", 2, secret_input, 300)
+    assert entry is not None and entry.via == "ntfy"
+    post = ntfy.posts[0]
+    link = f"{PUBLIC}/approve/{entry.id}"
+    assert post["click"] == link and link in post["text"] and post["priority"] == 4
+    assert "geheim" not in post["text"] and "Kontostand" not in post["text"]
+    assert "nötig" in post["text"] and "Write" in post["text"]
+
+
+def test_ntfy_failure_or_missing_page_denies():
+    from personal_agent.remote import ApprovalInbox
+    assert ApprovalInbox(None, PUBLIC, pin=APIN, route=lambda: "ntfy", ntfy=FakeNtfy(ok=False)).register(
+        "Write", 2, "x", 300) is None
+    assert ApprovalInbox(None, None, pin=APIN, route=lambda: "ntfy", ntfy=FakeNtfy()).register(
+        "Write", 2, "x", 300) is None
+    assert ApprovalInbox(None, PUBLIC, pin=APIN, route=lambda: "ntfy", ntfy=None).register(
+        "Write", 2, "x", 300) is None
+
+
+def test_send_code_page_goes_to_ntfy_when_the_route_is_no_page_path():
+    from personal_agent.remote import ApprovalInbox
+    ntfy, discord = FakeNtfy(), FakeNtfy()
+    inbox = ApprovalInbox(discord, PUBLIC, pin=APIN, route=lambda: "telegram", ntfy=ntfy, telegram=object())
+    assert inbox.page_route() == "ntfy"
+    entry = inbox.register("mail_send", 3, "x", 300, via=inbox.page_route(), send_pin=True)
+    assert entry is not None and entry.send_pin and len(ntfy.posts) == 1 and not discord.posts
+    assert ApprovalInbox(discord, PUBLIC, pin=APIN, route=lambda: "discord", ntfy=ntfy).page_route() == "discord"
+    assert ApprovalInbox(discord, PUBLIC, pin=APIN, route=None).page_route() == "discord"
+
+
+@pytest.mark.parametrize("click,sent", [(PUBLIC + "/approve/abc", True), ("javascript:alert(1)", False),
+                                        (PUBLIC + "/approve/ä", False), (PUBLIC + "/a b", False)])
+def test_client_sets_click_only_for_plain_http_links(click, sent):
+    seen = []
+
+    def opener(request, timeout):
+        seen.append(request)
+        return Response(b"{}")
+
+    assert NtfyClient(URL, opener=opener).post("x", click=click)
+    assert (seen[0].get_header("Click") == click) is sent

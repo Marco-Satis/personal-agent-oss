@@ -70,7 +70,7 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 | `domains.py` | Domain memory files (`wiki/domains/<domain>.md`): links (depth 1, at most five), skeleton creation, budgeted notes for helper prompts, tier-1 `domains`/`domain <name>` |
 | `console.py` | The chat terminal: one owner of stdin for `you>` and approval prompts, non-blocking notices |
 | `textsafe.py` | One definition of invisible and control characters for all untrusted text |
-| `remote.py` | Remote approvals: one inbox for two delivery paths (Discord notice plus one-time page, Telegram buttons), button presses and the Telegram PIN, PIN lockouts across both paths, the chat-side channel |
+| `remote.py` | Remote approvals: one inbox for three delivery paths (ntfy or Discord notice plus one-time page, Telegram buttons), button presses and the Telegram PIN, PIN lockouts across both paths, the chat-side channel |
 | `confidential.py` | Confidential notes: the note token file (`note-token`, 0600, never overwritten), input checks for `/internal/notes`, the in-memory store (50 notes, 30 per hour, read once behind the approval PIN, wrong PINs counted in the approval lockout), the escaped `/note/` pages |
 | `assistant.py` | Shared construction of the assistant for `chat` and serve's Telegram assistant: workdir guard, vault, plugins, broker, quota guard, latch, sessions and Router |
 | `telegram.py` | The Bot API client (HTTPS, long polling, no webhook), token redaction, the state files (owner, pairing code, offset, poll lock), pairing, the Telegram notice channel and approval prompts |
