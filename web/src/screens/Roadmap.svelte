@@ -4,7 +4,7 @@
 
   // Roadmap: read only. GET /api/roadmap delivers a cut-down copy of a file that somebody else maintains. Every text in
   // it is foreign data and is shown as plain text, never as markup; nothing on this page can change anything.
-  let view = $state(null); // { configured, available?, reason?, stand, note, projects, open }
+  let view = $state(null); // { configured, available?, reason?, stand, note, deadline_note, projects, open }
   let load = $state('loading'); // loading | ready | error | forbidden
   let stale = $state(false); // a refresh failed after the first load: what is shown may be old
   let heading;
@@ -37,10 +37,10 @@
   const projects = $derived(view?.available ? (view.projects ?? []) : []);
   const open = $derived(view?.available ? (view.open ?? []) : []);
 
-  // a deadline reads "bis 16.12.2026"; text that is no date (a condition such as "nach ...") is shown as it is;
-  // without anything the deadline is open
+  // a deadline reads "spätestens 16.12.2026" (earlier is welcome); text that is no date (a condition such as
+  // "nach ...") is shown as it is; without anything the deadline is open
   function frist(text) {
-    return text ? (/^\d/.test(text) ? `bis ${text}` : text) : 'Frist offen';
+    return text ? (/^\d/.test(text) ? `spätestens ${text}` : text) : 'Frist offen';
   }
 
   // the same date as the file says, in German; anything else is shown as it is
@@ -71,6 +71,7 @@
   {:else}
     <p class="lead">{view.stand ? `Stand ${stand(view.stand)}. ` : ''}Die Seite zeigt nur an und ändert nichts.</p>
     {#if view.note}<p class="small rm-note">{view.note}</p>{/if}
+    {#if view.deadline_note}<p class="small rm-note">{view.deadline_note}</p>{/if}
     {#if stale}
       <p class="error" role="alert">Die Anzeige konnte nicht aktualisiert werden und ist vielleicht nicht mehr aktuell.</p>
       <button class="linkish" type="button" onclick={refresh}>Noch einmal laden</button>

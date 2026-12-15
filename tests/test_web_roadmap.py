@@ -106,6 +106,17 @@ def test_a_valid_file_is_shown_normalized(app, monkeypatch):
                              "until": "", "condition": False}]
 
 
+def test_the_deadline_note_is_passed_on_as_text(app, monkeypatch):
+    base, session, _, tmp_path = app
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps({**GOOD, "hinweis_fristen": "Latest dates\x1b, <b>not</b> fixed ones"}))
+    point_to(monkeypatch, path)
+    body = get(base, session)[2]
+    assert body["deadline_note"] == "Latest dates , <b>not</b> fixed ones"  # control characters go, markup stays text
+    path.write_text(json.dumps(GOOD))
+    assert get(base, session)[2]["deadline_note"] == ""  # a file without the key: empty, never a failure
+
+
 def test_the_path_never_appears_in_an_answer(app, monkeypatch):
     base, session, _, tmp_path = app
     secret_dir = tmp_path / "very-private-folder-name"

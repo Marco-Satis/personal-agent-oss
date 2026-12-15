@@ -129,6 +129,7 @@ def normalize(data: object) -> dict | None:
                            "title": _text(item.get("titel")), "duration": _text(item.get("dauer"), 80),
                            "until": until, "condition": condition})
     return {"stand": _text(data.get("stand"), 80), "note": _text(data.get("hinweis")),
+            "deadline_note": _text(data.get("hinweis_fristen")),
             "projects": projects, "open": open_items}
 
 
