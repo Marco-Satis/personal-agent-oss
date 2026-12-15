@@ -26,6 +26,9 @@ from .status import clean_text, format_status_line, read_statuses, session_overv
 def _cmd_serve(config: Config, _args: argparse.Namespace) -> int:
     from .server import serve
 
+    if not os.environ.get("PA_STATE_DIR", "").strip():  # S2: no silent default folder for a long-running instance
+        raise ConfigError("serve needs PA_STATE_DIR set explicitly, one folder per instance "
+                          "(e.g. PA_STATE_DIR=/var/lib/personal-agent/anna)")
     serve(config)
     return 0
 
@@ -740,6 +743,19 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
     if path is None:
         print(f"no backups in {target}", file=sys.stderr)
         return 1
+    if args.backup_command == "restore":
+        from .backup import restore_backup
+
+        try:
+            count, extra = restore_backup(path, args.to)
+        except (BackupError, OSError) as exc:
+            print(f"restore failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"{path.name}: {count} files restored into {args.to}")
+        if extra:
+            print("note: the archive also holds a separate vault folder; it was not restored (use `backup extract`)")
+        print("to use it: set PA_STATE_DIR to this folder, run `claude setup-token`, start `serve`")
+        return 0
     if args.backup_command == "extract":
         try:
             count = extract_backup(path, args.target)
@@ -1023,6 +1039,10 @@ def build_parser() -> argparse.ArgumentParser:
     extract = backup_sub.add_parser("extract", help="unpack an archive into a NEW or empty folder (never over live data)")
     extract.add_argument("target", type=Path, help="new or empty folder")
     extract.add_argument("path", nargs="?", help="archive (default: the newest)")
+    restore = backup_sub.add_parser("restore", help="restore an archive as the state folder of an instance "
+                                                    "(--to must be new or empty and not in use)")
+    restore.add_argument("--to", type=Path, required=True, help="the future PA_STATE_DIR: missing or empty")
+    restore.add_argument("--archive", dest="path", default=None, help="archive (default: the newest)")
     probe = backup_sub.add_parser("probe", help="restore test: unpack beside the archive, check, remove again")
     probe.add_argument("--archive", dest="path", default=None, help="archive to probe (default: the newest)")
     probe.add_argument("--max-age-h", type=float, default=30.0, help="fail if the archive is older (default 30)")

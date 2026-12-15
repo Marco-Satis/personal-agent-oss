@@ -859,6 +859,17 @@ def serve(config: Config) -> None:
         log.info("phone escalation is off (PA_CALL_TO and PA_CALL_PIN not set); alerts still go to the notice channels")
     if not config.api_token:
         log.info("PA_API_TOKEN not set: /escalate and /internal/ refuse every request")
+    from .instance_lock import InstanceLock
+
+    instance_lock = InstanceLock(config.state_dir)
+    instance_lock.acquire()  # S1: one serve per state folder; held until this function ends
+    try:
+        _serve_locked(config)
+    finally:
+        instance_lock.release()
+
+
+def _serve_locked(config: Config) -> None:
     config.state_dir.mkdir(parents=True, exist_ok=True)
     Path(config.status_dir).mkdir(parents=True, exist_ok=True)
     if config.bind_host not in ("127.0.0.1", "::1", "localhost"):

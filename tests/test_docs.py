@@ -42,8 +42,8 @@ def test_cli_has_no_command_that_sends_to_a_session():
         "modules", "mail", "backup", "audit", "devices", "web", "watch"}
     assert set(_subcommands(commands["telegram"])) == {"pair", "status", "unpair"}
     assert set(_subcommands(commands["web"])) == {"init", "reset", "users"}  # accounts only, never sends anything
-    # extract: empty folder only; probe: a scratch folder beside the archive, removed again
-    assert set(_subcommands(commands["backup"])) == {"create", "list", "verify", "extract", "probe"}
+    # extract and restore: new or empty folder only; probe: a scratch folder beside the archive, removed again
+    assert set(_subcommands(commands["backup"])) == {"create", "list", "verify", "extract", "restore", "probe"}
     assert set(_subcommands(commands["watch"])) == {"check"}  # alerts to the owner's channel, never to a session
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}

@@ -22,7 +22,7 @@ so it stays 0600 in a 0700 folder. A copy on the same disk does not protect agai
 the disk: copy the archives off the machine yourself.
 
 `verify_backup` opens an archive and reads every member: only regular files and folders,
-only relative names under state/ or vault/, nothing outside. Restoring is not automated yet.
+only relative names under state/ or vault/, nothing outside. `restore_backup` turns an archive into the state folder of an instance.
 
 `probe_backup` is the regular restore test: it unpacks an archive into a fresh folder next to it,
 checks what came back (file count, 0600, every SQLite database, every JSON file of the state, no
@@ -52,6 +52,8 @@ NAME_RE = re.compile(r"pa-backup-\d{8}-\d{6}\.tar\.gz")
 SKIP_DIRS = frozenset({"run", BACKUP_DIR_NAME})
 SKIP_SUFFIXES = (".lock", ".tmp", ".db-journal", ".db-wal", ".db-shm")
 ROOTS = ("state", "vault")
+MAX_FILES = 200_000  # limits of an unpack: a damaged or hostile archive must not fill the disk
+MAX_BYTES = 16 << 30
 
 
 class BackupError(Exception):
@@ -309,9 +311,12 @@ def extract_backup(path: Path, dest: Path) -> int:
         raise BackupError("the target folder must be new or empty")
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     root = dest.resolve()
-    files = 0
+    files = total = 0
     with tarfile.open(path, mode="r:gz") as tar:
         for member in tar:
+            total += max(0, member.size)
+            if total > MAX_BYTES or files >= MAX_FILES:
+                raise BackupError("the archive is larger than the limits of an unpack")
             target = (root / member.name).resolve()
             if root not in target.parents and target != root:
                 raise BackupError("unexpected path in archive")  # verify_backup should have caught it
@@ -329,6 +334,46 @@ def extract_backup(path: Path, dest: Path) -> int:
             os.utime(target, (member.mtime, member.mtime))
             files += 1
     return files
+
+
+def restore_backup(path: Path, dest: Path) -> tuple[int, bool]:
+    """Restore an archive as the state folder `dest` (the future PA_STATE_DIR): (files, archive has a vault).
+
+    `dest` must be missing or empty and no running instance may hold it (S1 lock). The archive is unpacked
+    into a hidden folder next to `dest` first, checked (owner, 0700/0600), then renamed onto `dest` in one
+    step, so a failed restore leaves no half-filled state folder. Nothing is ever overwritten.
+    """
+    from .instance_lock import is_locked
+
+    dest = Path(dest).absolute()
+    if is_locked(dest):
+        raise BackupError("the target folder is in use by a running instance")
+    if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
+        raise BackupError("the target folder must be new or empty")
+    if dest.exists() and dest.stat().st_uid != os.getuid():
+        raise BackupError("the target folder belongs to another user")
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    work = Path(tempfile.mkdtemp(prefix=".restore-", dir=dest.parent))  # 0700, same disk: the rename is atomic
+    try:
+        files = extract_backup(path, work)
+        state = work / "state"
+        if not state.is_dir():
+            raise BackupError("the archive holds no state directory")
+        me = os.getuid()
+        for current, dirs, names in os.walk(state):
+            for name in dirs:
+                info = os.lstat(Path(current, name))
+                if info.st_uid != me or stat.S_IMODE(info.st_mode) != 0o700:
+                    raise BackupError("a restored folder is not private and owned by this user")
+            for name in names:
+                info = os.lstat(Path(current, name))
+                if info.st_uid != me or stat.S_IMODE(info.st_mode) != 0o600:
+                    raise BackupError("a restored file is not private and owned by this user")
+        os.chmod(state, 0o700)
+        os.replace(state, dest)  # onto a missing or empty folder; fails if an instance filled it meanwhile
+        return sum(1 for p in dest.rglob("*") if p.is_file()), (work / "vault").exists()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 PROBE_FILE = "probe.json"
@@ -474,5 +519,5 @@ def read_probe(target_dir: Path) -> dict | None:
 
 
 __all__ = ["BackupError", "BackupResult", "ProbeResult", "VerifyResult", "archive_time", "backup_dir",
-           "create_backup", "extract_backup", "list_backups", "probe_backup", "read_created", "read_probe",
+           "create_backup", "extract_backup", "restore_backup", "list_backups", "probe_backup", "read_created", "read_probe",
            "incomplete_names", "newest_complete", "record_created", "record_probe", "verify_backup"]

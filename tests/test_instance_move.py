@@ -126,3 +126,96 @@ def test_no_file_in_the_state_names_the_old_instance(moved):
 def test_what_lives_outside_the_state_is_listed():
     """The list above is the checklist of the move; it stays in the guide (`Umzug auf einen eigenen Server`)."""
     assert len(OUTSIDE_THE_STATE) == 6 and all(item for item in OUTSIDE_THE_STATE)
+
+
+# --- U8: `backup restore --to` ----------------------------------------------------------------------------------
+
+def _cli(*argv, env=None):
+    import subprocess
+
+    import personal_agent
+
+    base = {"PATH": os.environ.get("PATH", ""), "HOME": str(Path.home()),
+            "PYTHONPATH": str(Path(personal_agent.__file__).resolve().parent.parent)}
+    return subprocess.run([sys.executable, "-m", "personal_agent", *argv], env={**base, **(env or {})},
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_restore_fills_an_empty_target_privately_and_an_instance_starts_on_it(moved, tmp_path):
+    from personal_agent.backup import restore_backup
+
+    a, archive, _ = moved
+    target = tmp_path / "restored" / "state"  # where Instance("restored") looks for its state
+    target.mkdir(parents=True)  # empty is fine
+    count, has_vault = restore_backup(archive, target)
+    assert count >= 8 and not has_vault
+    assert target.stat().st_mode & 0o777 == 0o700
+    me = os.getuid()
+    for current, dirs, names in os.walk(target):
+        for name in dirs:
+            assert Path(current, name).stat().st_mode & 0o777 == 0o700
+        for name in names:
+            info = Path(current, name).stat()
+            assert info.st_mode & 0o777 == 0o600 and info.st_uid == me
+    assert not [p for p in target.parent.iterdir() if p.name.startswith(".restore-")]  # scratch folder is gone
+    c = Instance(tmp_path, "restored", "anna", PASSWORD_A)  # starts a listener on the restored state
+    try:
+        assert c.state == target and Accounts(c.state).get("anna") is not None
+        code, _, body = c.call("/api/login/password", "POST", {"user": "anna", "password": PASSWORD_A})
+        assert (code, body) == (200, {"next": "totp"})
+    finally:
+        c.stop()
+
+
+def test_restore_into_a_new_folder_and_the_cli_output_names_no_content(moved, tmp_path):
+    _, archive, _ = moved
+    target = tmp_path / "deep" / "new-state"
+    done = _cli("backup", "restore", "--to", str(target), "--archive", str(archive))
+    assert done.returncode == 0, done.stderr
+    assert "files restored into" in done.stdout and "PA_STATE_DIR" in done.stdout
+    assert "anna" not in done.stdout + done.stderr  # never a content line
+    assert (target / "accounts.json").exists() or any(target.iterdir())
+
+
+def test_restore_refuses_a_target_with_content_and_overwrites_nothing(moved, tmp_path):
+    from personal_agent.backup import BackupError, restore_backup
+
+    _, archive, _ = moved
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "keep.txt").write_text("mine")
+    with pytest.raises(BackupError, match="new or empty"):
+        restore_backup(archive, used)
+    assert (used / "keep.txt").read_text() == "mine" and [p.name for p in used.iterdir()] == ["keep.txt"]
+    afile = tmp_path / "afile"
+    afile.write_text("x")
+    with pytest.raises(BackupError, match="new or empty"):
+        restore_backup(archive, afile)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".restore-")]
+
+
+def test_restore_refuses_a_target_held_by_a_running_instance(moved, tmp_path):
+    from personal_agent.backup import BackupError, restore_backup
+    from personal_agent.instance_lock import InstanceLock
+
+    _, archive, _ = moved
+    live = tmp_path / "live-state"
+    lock = InstanceLock(live)
+    lock.acquire()
+    try:
+        with pytest.raises(BackupError, match="in use"):
+            restore_backup(archive, live)
+        assert _cli("backup", "restore", "--to", str(live), "--archive", str(archive)).returncode == 1
+    finally:
+        lock.release()
+    assert [p.name for p in live.iterdir()] == ["run"]  # untouched apart from the lock folder
+
+
+def test_restore_refuses_a_bad_archive_and_leaves_no_target(tmp_path):
+    from personal_agent.backup import BackupError, restore_backup
+
+    junk = tmp_path / "pa-backup-20260101-000000.tar.gz"
+    junk.write_bytes(b"not an archive")
+    with pytest.raises(BackupError):
+        restore_backup(junk, tmp_path / "t")
+    assert not (tmp_path / "t").exists()

@@ -350,23 +350,66 @@ def test_a_second_listener_on_a_taken_port_fails_loudly(pair, tmp_path):
 
 
 def test_two_instances_on_one_state_folder_are_detected(make, tmp_path):
-    """The code has no guard: B on A's state folder starts and shares accounts, sessions and settings.
+    """S1 (MB630): `serve` takes a flock on <state>/run/instance.lock; a second one on the same folder is refused."""
+    from personal_agent.instance_lock import InstanceLock, is_locked
 
-    Reported as a finding (MB630). When a guard exists (a lock file, a refused start) this test passes."""
     a = make("inst-a", "anna", PASSWORD_A).set_up()
-    shared = Config(state_dir=a.state, status_dir=tmp_path / "other-sessions", port=0, web_port=0, web_enabled=True,
-                    web_origin="https://other.agent.example.org")
+    first = InstanceLock(a.state)
+    first.acquire()  # what serve does
     try:
-        server = make_web_server(Agent(shared, provider=FakeProvider()))
-    except (OSError, ConfigError, RuntimeError):
-        return  # a guard refused the second start
-    try:
-        web = server.RequestHandlerClass.web
-        if web.accounts.get("anna") is not None and web.sessions.user(a.session_token) == "anna":
-            pytest.xfail("Befund: Zwei Instanzen auf demselben State-Ordner werden nicht erkannt "
-                         "(kein Lock, keine Pruefung in make_web_server/serve); sie teilen Konten, Sitzungen, Settings")
+        assert is_locked(a.state)
+        with pytest.raises(ConfigError) as refused:
+            InstanceLock(a.state).acquire()
+        assert "already used by another instance" in str(refused.value)
+        assert str(tmp_path) not in str(refused.value)  # names the folder, not its path
+        assert (a.state / "run").stat().st_mode & 0o777 == 0o700
+        assert (a.state / "run" / "instance.lock").stat().st_mode & 0o777 == 0o600
+        InstanceLock(tmp_path / "other-state").acquire()  # another folder is free
     finally:
-        server.server_close()
+        first.release()
+    assert not is_locked(a.state)
+    again = InstanceLock(a.state)
+    again.acquire()  # released: the next start works
+    again.release()
+
+
+def test_serve_refuses_a_state_folder_held_by_another_process(tmp_path):
+    import subprocess
+    import sys
+
+    import personal_agent
+    from personal_agent.instance_lock import InstanceLock
+
+    state = tmp_path / "st"
+    held = InstanceLock(state)
+    held.acquire()
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "PA_STATE_DIR": str(state), "PA_PORT": "0",
+           "PYTHONPATH": str(Path(personal_agent.__file__).resolve().parent.parent)}
+    try:
+        done = subprocess.run([sys.executable, "-m", "personal_agent", "serve"], env=env, capture_output=True,
+                              text=True, timeout=30)
+    finally:
+        held.release()
+    assert done.returncode != 0 and "already used by another instance" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_serve_needs_an_explicit_state_folder(tmp_path):
+    """S2 (MB630): no silent default folder for `serve`; other commands keep the default."""
+    import subprocess
+    import sys
+
+    import personal_agent
+
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path),
+           "PYTHONPATH": str(Path(personal_agent.__file__).resolve().parent.parent)}
+    done = subprocess.run([sys.executable, "-m", "personal_agent", "serve"], env=env, capture_output=True,
+                          text=True, timeout=30)
+    assert done.returncode == 2 and "PA_STATE_DIR" in done.stderr and "Traceback" not in done.stderr
+    assert not (tmp_path / ".local").exists()  # nothing was created in the default place
+    other = subprocess.run([sys.executable, "-m", "personal_agent", "status"], env=env, capture_output=True,
+                           text=True, timeout=30)
+    assert other.returncode == 0
 
 
 # --- (e) module globals --------------------------------------------------------------------------------------

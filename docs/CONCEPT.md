@@ -582,6 +582,9 @@ servers. Discord keeps counts by default.
 - Docker deployments must publish ports as `127.0.0.1:PORT:PORT`; a bare `PORT:PORT` bypasses host
   firewalls such as UFW.
 - Request bodies are capped at 8 KiB.
+- One state folder, one `serve`: the process holds an exclusive lock on `run/instance.lock` and requires
+  `PA_STATE_DIR` to be set explicitly, so two instances never share accounts and sessions by accident.
+  `backup restore --to <folder>` moves an instance by restoring an archive into a new or empty, unused folder.
 - Telegram needs no inbound port: `serve` polls `api.telegram.org` over outbound HTTPS (3g).
 
 ### 6. Secrets
