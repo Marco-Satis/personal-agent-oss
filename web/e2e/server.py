@@ -1,0 +1,79 @@
+"""Test host for the browser end-to-end run (L1-9): the REAL web listener in a throw-away state folder.
+
+Started by run.mjs as a child process (PYTHONPATH=src). It builds the same objects `serve` does (Config, Agent,
+ApprovalInbox, make_web_server), but with a fake telephony provider and a fake notifier: no call, no mail, no model,
+no network beyond loopback. It prints exactly one JSON line with the port and the one-time setup link token, then
+serves until it gets SIGTERM.
+
+  python3 web/e2e/server.py --state-dir DIR --port PORT [--locked]
+
+The test password comes from E2E_PASSWORD (set by run.mjs). `--locked` sets the account up in advance and fills the
+daily cap of wrong codes (W-M2), so the browser meets the HTTP-423 answer without fifty failed attempts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from personal_agent.config import Config
+from personal_agent.remote import ApprovalInbox
+from personal_agent.server import Agent
+from personal_agent.telephony import FakeProvider
+from personal_agent.web import auth
+from personal_agent.web.listener import make_web_server
+
+USER = "testnutzer"
+APPROVAL_SUMMARY = "file notes/a.md <script>window.__pwned = 1</script>"  # must be shown as plain text
+
+
+class FakeNotifier:
+    def post(self, text: str) -> bool:  # noqa: ARG002 - nothing leaves the process
+        return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--locked", action="store_true")
+    args = parser.parse_args()
+    password = os.environ.get("E2E_PASSWORD", "")
+    state_dir = Path(args.state_dir)
+    origin = f"http://localhost:{args.port}"  # a hostname: WebAuthn does not accept an IP address as rp id
+    config = Config(state_dir=state_dir, status_dir=state_dir / "sessions", port=0, web_port=args.port,
+                    web_enabled=True, web_origin=origin)
+    inbox = ApprovalInbox(FakeNotifier(), "https://agent.tailnet.example", pin="731946")
+    agent = Agent(config, provider=FakeProvider(), approvals=inbox)
+    accounts = auth.Accounts(state_dir)
+    token = ""
+    if args.locked:
+        setup = accounts.start_setup(USER)
+        secret = auth.new_totp_secret()
+        accounts.finish_setup(setup, password, secret, auth.totp_code(secret, auth.totp_step(time.time())))
+        for _ in range(auth.CODE_FAILS_PER_DAY):
+            accounts.note_wrong_code(USER)
+        assert accounts.code_locked(USER)
+    else:
+        token = accounts.start_setup(USER)
+        inbox.register("Write", 2, APPROVAL_SUMMARY, 600)
+    server = make_web_server(agent)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    print(json.dumps({"origin": origin, "token": token}), flush=True)
+    done.wait()
+    server.shutdown()
+    server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

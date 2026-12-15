@@ -1249,6 +1249,12 @@ python3 -m pip install -e '.[dev,web]'   # without web the passkey and push test
 python3 -m pytest
 ```
 
+An optional browser end-to-end run drives the real web listener (setup link, authenticator code, approval,
+settings, passkey with a virtual authenticator, code lock) in a throw-away state folder. It needs `playwright-core`
+and a Chromium that are not dependencies of this repository; point `PA_E2E_PLAYWRIGHT` (package folder) and
+`PA_E2E_CHROME` (browser binary) at them, then run `node web/e2e/run.mjs` or `PA_E2E=1 python3 -m pytest
+tests/test_web_e2e.py`. Without them it skips. `PA_E2E_SHOTS=<folder>` saves screenshots.
+
 GitHub Actions runs the same tests on Python 3.10, and checks that the committed web build matches its
 sources, on every push and pull request to `main`.
 
