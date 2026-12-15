@@ -671,7 +671,7 @@ session. A leading `!` forces the main session.
 | v2 | Conversational call (speech in/out via a realtime voice pipeline such as Pipecat or LiveKit Agents), optional LLM summary of status; sending to a waiting session only if Claude Code documents a stable mechanism (see SESSION-CONTROL.md) | Injection from session text into the voice model |
 | v3 | Mail reader: classify and summarise mail, write reply **drafts**; approval flow (chat or phone) before sending | Injection from mail content, separate process and credentials |
 | v4 | Voice dashboard (status, numbers, news) | Exposure of a web UI, auth |
-| later | More providers (Telnyx, SIP), more languages, packaging (Docker image with 127.0.0.1 bindings); the agent as a planning partner that walks through open items with you (batched in small groups, each with a deadline or a condition, reminders in the digest) and records the decisions, deciding on its own only for non-critical matters; it reads your availability (work plan) and adapts the deadlines it proposes per day | — |
+| later | More providers (Telnyx, SIP), more languages, packaging (Docker image with 127.0.0.1 bindings); the agent as a planning partner that walks through open items with you (batched in small groups, each with a deadline or a condition, reminders in the digest) and records the decisions, deciding on its own only for non-critical matters; it reads your availability (work plan) and adapts the deadlines it proposes per day; a phone stage with speech and a wake word of its own (say the name, then the request, like the hotword of a built-in assistant), after checking feasibility on Android (background detection, battery, microphone permission, assistant role) | — |
 
 ## Open questions
 
