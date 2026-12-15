@@ -2,7 +2,7 @@
 
 A service cannot report its own death, so there are two parts:
 
-- `beat` writes state/run/alive.json (time, pid, agent version; 0600, atomic). `serve` calls it from
+- `beat` writes state/run/alive.json (time, pid, agent version, build = git describe of the code; 0600, atomic). `serve` calls it from
   its session-watch loop once a minute, so a server that still answers /healthz but whose loop hangs
   stops beating.
 - `run_check` (`personal-agent watch check`, every 5 minutes from cron or a timer) looks at /healthz
@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -83,6 +85,31 @@ TEXTS = {
 }
 
 
+_BUILD_RE = re.compile(r"[A-Za-z0-9._/+-]{1,80}")
+_builds: dict[str, str | None] = {}
+
+
+def build_id(repo: Path | None = None) -> str | None:
+    """`git describe --tags --always` of the code checkout (e.g. v1.2.0), or None when this is no git checkout.
+
+    Asked once per process and folder: serve restarts after an update, so the answer is always the running code's.
+    """
+    repo = Path(__file__).resolve().parents[2] if repo is None else Path(repo)
+    key = str(repo)
+    if key not in _builds:
+        found = None
+        if (repo / ".git").exists():
+            try:
+                done = subprocess.run(["git", "-C", key, "describe", "--tags", "--always"], capture_output=True, text=True,
+                                      timeout=5, stdin=subprocess.DEVNULL, check=False)
+                text = done.stdout.strip()
+                found = text if done.returncode == 0 and _BUILD_RE.fullmatch(text) else None
+            except (OSError, subprocess.SubprocessError):
+                found = None
+        _builds[key] = found
+    return _builds[key]
+
+
 def beat(state_dir: Path, *, now: float | None = None) -> bool:
     """Write state/run/alive.json. Never raises; False when it could not be written."""
     run = Path(state_dir) / "run"
@@ -93,6 +120,9 @@ def beat(state_dir: Path, *, now: float | None = None) -> bool:
         return False
     payload = {"version": VERSION, "time": round(time.time() if now is None else now), "pid": os.getpid(),
                "agent": __version__}
+    build = build_id()
+    if build:
+        payload["build"] = build
     return write_private_json(run, ALIVE_FILE, payload, prefix=".alive-")
 
 
@@ -182,9 +212,11 @@ def status(config: "Config", *, now: float) -> dict:
 
     alive = read_alive(config.state_dir)
     if alive is None:
-        agent = {"state": "never", "time": None}
+        agent = {"state": "never", "time": None, "build": None}
     else:
-        agent = {"state": "ok" if now - alive["time"] <= ALIVE_MAX_S else "stale", "time": alive["time"]}
+        build = alive.get("build")
+        agent = {"state": "ok" if now - alive["time"] <= ALIVE_MAX_S else "stale", "time": alive["time"],
+                 "build": build if isinstance(build, str) and _BUILD_RE.fullmatch(build) else None}
     target = backup_dir(config.state_dir)
     archives = list_backups(target)
     created = read_created(target)

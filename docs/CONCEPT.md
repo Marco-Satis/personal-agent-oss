@@ -607,6 +607,12 @@ servers. Discord keeps counts by default.
   names and never touches the units of another instance; unit templates for `serve`, the watcher, the backup and
   the restore probe live in `deploy/systemd/` (placeholders only). The people of one instance share one
   operating-system user unless that user differs: a worker socket is protected by that user.
+- Updates are central and reversible (`personal-agent update`): version tags only (a branch head is never
+  deployed, nothing is forced), a verified full backup before anything changes, a restart of the instance's user
+  unit, and a health check that needs a sign of life younger than the restart that reports the new `build`
+  (`git describe`). A failure puts the old commit back. The state is never rolled back automatically, because that
+  would lose what was written since the backup; the exact restore commands are printed. The first instance of
+  the list is the trial; if it fails, no other instance is touched. Dry run is the default.
 - Connections are building blocks: the connections page is fed by a small registry (`connections.py`: kind,
   permission, a read-only state function). Mail is the first entry; a new kind (calendar, an accounting connector)
   is one `register(...)` call and appears on `/api/system` under `connections` without a change to the core.

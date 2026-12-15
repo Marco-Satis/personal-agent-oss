@@ -1061,6 +1061,15 @@ def build_parser() -> argparse.ArgumentParser:
     devices_revoke = devices_sub.add_parser("revoke", help="revoke a device token at once")
     devices_revoke.add_argument("name")
 
+    update = sub.add_parser("update", help="update instances to a version tag: backup first, health check, way back "
+                                           "(dry run unless --run)")
+    update.add_argument("--tag", required=True, help="version tag like v1.2.3 (a branch is refused)")
+    update.add_argument("--instances", type=Path, default=None, help="instance list file (default: $PA_UPDATE_INSTANCES)")
+    update.add_argument("--only", default=None, help="only this instance of the list")
+    update.add_argument("--run", action="store_true", help="really update (default: show the plan, change nothing)")
+    update.add_argument("--wait-s", type=float, default=150.0, help="how long to wait for a fresh sign of life (default 150)")
+    update.add_argument("--require-signed", action="store_true", help="refuse a tag without a valid git signature")
+
     web = sub.add_parser("web", help="accounts of the web app: setup link, reset, list")
     web_sub = web.add_subparsers(dest="web_command", required=True)
     for name, text in (("init", "create an account and print its one-time setup link (15 min)"),
@@ -1122,6 +1131,7 @@ COMMANDS = {
     "audit": _cmd_audit,
     "devices": _cmd_devices,
     "web": _cmd_web,
+    "update": None,  # runs in main() before the configuration is loaded: it must not depend on one instance's environment
 }
 
 
@@ -1134,6 +1144,11 @@ def main(argv: list[str] | None = None) -> int:
     from .telegram import install_redaction
 
     install_redaction()  # bot tokens never reach a log line, tracebacks included
+    if args.command == "update":
+        from .update import main as update_main
+
+        return update_main(args.tag, args.instances, run=args.run, only=args.only, wait_s=max(1.0, min(args.wait_s, 1800.0)),
+                           require_signed=args.require_signed)
     try:
         from .settings import load_config
 

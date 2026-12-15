@@ -1090,6 +1090,37 @@ prints the notice and exits 2; the next round sends it again to every channel of
 already took it may get it twice). A watcher on the same machine cannot notice that the machine itself is down:
 check from a second place for that.
 
+### Updating instances
+
+One command updates one or several instances on a host, with a backup first and a way back. The code folder of
+every instance is a git checkout; releases are version tags `vX.Y.Z` (a branch name is refused, nothing is
+forced). The instance list is a text file, one instance per line, the first one is the trial instance:
+
+```
+# name  state folder             code folder            optional: unit=…  env=…
+marco   state=/srv/pa/marco/state  repo=/srv/pa/marco/repo
+marina  state=/srv/pa/marina/state repo=/srv/pa/marina/repo env=/srv/pa/marina/env
+```
+
+```bash
+export PA_UPDATE_INSTANCES=/srv/pa/instances.txt        # or --instances FILE
+personal-agent update --tag v0.2.0                      # dry run: shows the plan, changes and fetches nothing
+personal-agent update --tag v0.2.0 --only marco --run   # really update one instance
+personal-agent update --tag v0.2.0 --run                # all, one after the other; stops at the first failure
+```
+
+Per instance `--run` does: checks (no local changes in the checkout, the user unit
+`personal-agent-serve-<name>.service` is known, no foreign process on the state folder), a full `backup create`
+(no backup, no update), `git fetch --tags origin`, checkout of the tag (detached), `systemctl --user restart`,
+then waits until `alive.json` is fresh and reports the new `build` (`git describe`, also shown on the System
+screen). If anything fails the old code is checked out again (back on its branch), the unit restarts and is
+checked. The **state is not rolled back automatically** (the new code may have written to it); the output prints
+the exact `stop`, `mv` and `backup restore --archive … --to …` commands for the case that the old code cannot read
+the state. `--require-signed` refuses a tag without a valid git signature. Not touched: the hardened mail worker
+(a system unit with its own root-owned copy; reinstall it with its install script after a release that changes
+it) and the watcher and backup timers (they start fresh code on every run). The checkout of an instance must not
+be shared with another instance, because the code of the other would change without a restart.
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status
