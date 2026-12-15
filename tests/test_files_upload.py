@@ -801,3 +801,56 @@ def test_the_upload_core_imports_nothing_from_the_web_or_the_network():
             modules.add(("." * node.level) + (node.module or ""))
     assert not modules & {"socket", "http", "urllib", "ssl", "subprocess", "requests", "sqlite3"}
     assert not any("web" in m or "bridge" in m for m in modules)
+
+
+# --- quota: leftovers in incoming/ and a stale catalog (F-13) ------------------------------------------------
+
+
+def _temp(svc, rec, name, size, age):
+    from personal_agent.fileorganize import Organizer
+    org_ = Organizer(svc)
+    org_.upload(rec, "", "seed.txt", 1, reader(b"s"), "marco", magic=magic_ok) if not os.path.isdir(
+        os.path.join(rec.root.path, files.APP_DIR)) else None      # lets the app create its own folders
+    inc = os.path.join(rec.root.path, files.APP_DIR, fileupload.INCOMING_DIR)
+    path = os.path.join(inc, name)
+    with open(path, "wb") as fh:
+        fh.write(b"x" * size)
+    stamp = time.time() - age
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def test_leftovers_older_than_one_upload_count_toward_the_quota_young_ones_do_not(svc, rec, org, monkeypatch):
+    monkeypatch.setattr(files, "ROOT_QUOTA_BYTES", 100)
+    _temp(svc, rec, "up-young", 60, 10)                       # could belong to a running upload
+    assert fileupload.leftover_bytes(rec.root) == 0
+    org.upload(rec, "", "a.txt", 50, reader(b"y" * 50), "marco", magic=magic_ok)
+    _temp(svc, rec, "up-old", 60, fileupload.MAX_SECONDS + 100)   # older than any upload may last, not yet swept
+    assert fileupload.leftover_bytes(rec.root) == 60
+    with pytest.raises(QuotaError):
+        org.upload(rec, "", "b.txt", 10, reader(b"z" * 10), "marco", magic=magic_ok)
+    assert not os.path.exists(os.path.join(rec.root.path, "b.txt"))
+
+
+def test_only_our_regular_temp_files_count_as_leftovers(svc, rec):
+    _temp(svc, rec, "fremd.txt", 70, 5000)
+    path = _temp(svc, rec, "up-real", 7, 5000)
+    os.symlink(path, os.path.join(os.path.dirname(path), "up-link"))
+    assert fileupload.leftover_bytes(rec.root) == 7
+
+
+def test_a_stale_catalog_is_refreshed_before_the_quota_decision_only_after_a_complete_scan(home, state, monkeypatch):
+    from personal_agent.filecatalog import FileService
+    from personal_agent.fileorganize import Organizer
+    now = [1000.0]
+    service = FileService(state, home, wall=lambda: now[0], rescan_after_s=30)
+    record = service.commit_root(service.validate_root(str(home / "Nightporch-Dateien")))
+    organizer = Organizer(service)
+    monkeypatch.setattr(files, "ROOT_QUOTA_BYTES", 100)
+    service.scan(record)
+    with open(os.path.join(record.root.path, "big.bin"), "wb") as fh:    # arrives behind the catalog's back
+        fh.write(b"b" * 90)
+    organizer.upload(record, "", "ok.txt", 5, reader(b"12345"), "marco", magic=magic_ok)   # not stale yet: judged on the old state
+    now[0] += 100
+    with pytest.raises(QuotaError):
+        organizer.upload(record, "", "no.txt", 10, reader(b"x" * 10), "marco", magic=magic_ok)

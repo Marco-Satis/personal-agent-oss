@@ -106,8 +106,24 @@ class Organizer:
         if journal is None:
             with self._exclusive(rec) as own:
                 return self._room(rec, own)
+        self._refresh_for_quota(rec)
         trash = filetrash.Store(rec.root, journal).used_bytes()
-        return files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec) - trash
+        # leftovers of broken uploads in incoming/ still fill the disk, so they count until the sweep removes them
+        return files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec) - trash - fileupload.leftover_bytes(rec.root)
+
+    def _refresh_for_quota(self, rec: RootRecord) -> None:
+        """Refresh a stale catalog before a quota decision, but only when the last full scan finished in budget.
+
+        A scan that already ran into its time or entry limit would run into it again on every upload, so
+        it is not repeated here; the quota is then judged on the last known state.
+        """
+        svc = self.service
+        try:
+            complete, at = svc.catalog.scan_state()
+            if complete and at and svc.wall() - at > svc.rescan_after_s:
+                svc._scan(rec)
+        except FilesError:
+            pass
 
     def _view(self, rec: RootRecord, fid: str, **extra: object) -> dict:
         found = self.catalog.row(rec, fid)

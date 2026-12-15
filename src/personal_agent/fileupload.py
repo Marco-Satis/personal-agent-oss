@@ -130,6 +130,44 @@ def sweep_incoming(inc_fd: int, now: float) -> int:
     return removed
 
 
+def leftover_bytes(root: Root, now: float | None = None) -> int:
+    """Bytes of unfinished temporary files in `incoming/` that no running upload can still own.
+
+    An upload is over after MAX_SECONDS at the latest (and every write moves the modification time), so a
+    temporary file of ours whose last change is older than that is a leftover (a crash, a killed
+    process). It still fills the disk, so the quota counts it until the sweep removes it. Files that
+    are younger count as zero: a running upload is judged against the quota by its announced length.
+    """
+    moment = time.time() if now is None else now
+    try:
+        root_fd = files.open_root(root)
+    except FilesError:
+        return 0
+    try:
+        inc_fd = _open_incoming(root, root_fd)
+    except FilesError:
+        return 0
+    finally:
+        os.close(root_fd)
+    try:
+        total = 0
+        try:
+            names = os.listdir(inc_fd)
+        except OSError:
+            return 0
+        for name in names[:SWEEP_LOOK_AT]:
+            if not name.startswith(TEMP_PREFIX):
+                continue
+            info = files._lstat_at(inc_fd, name)
+            if info is None or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() \
+                    or moment - info.st_mtime <= MAX_SECONDS:
+                continue
+            total += info.st_size
+        return total
+    finally:
+        os.close(inc_fd)
+
+
 class Incoming:
     """A received, still unnamed file. `close()` discards it unless it was committed (use it in `finally`)."""
 
