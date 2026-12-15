@@ -123,10 +123,17 @@ MIGRATIONS = (
         forwarded_at REAL
     );
     """,
+    # 5: a decision belongs to a person and is private when it is about a private point (steward V4).
+    """
+    ALTER TABLE decisions ADD COLUMN owner TEXT NOT NULL DEFAULT 'me';
+    ALTER TABLE decisions ADD COLUMN visibility TEXT NOT NULL DEFAULT 'team' CHECK (visibility IN ('team', 'private'));
+    """,
 )
 MAX_WAITING = 100
 DEFAULT_MINUTES = 5
 MAX_MINUTES = 480
+DECISION_LIMIT = 10  # "/entscheidungen" shows the newest ten
+PERSON_SOURCES = (None, "person")  # the channels of the person; the assistant, mail and the like are never among them
 POINT_SOURCES = ("person", "agent", "mail", "import")
 FOREIGN_SOURCES = ("mail", "import")  # text from outside: it may only park a suggestion, never change a point
 MAX_HIGHLIGHTS = 2
@@ -179,6 +186,19 @@ class Point:
     done_at: float | None
     source: str
     created_by: str
+
+
+@dataclass(frozen=True)
+class Decision:
+    """A decision the person stated in their own words (the verbatim text, a time, optionally the point it is about)."""
+    id: int
+    point_id: int | None
+    text: str
+    owner: str
+    visibility: str
+    decided_at: float
+    forwarded_to: str | None   # a place the person passed it on to (a note only: nothing is ever sent)
+    forwarded_at: float | None
 
 
 _UNTIL_ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
@@ -541,6 +561,99 @@ class FocusStore:
             conn.execute("UPDATE points SET status = 'open' WHERE id = ?", (point_id,))
         return self._change_point(person, point_id, source, apply)
 
+    def set_point_due(self, person: Person, point_id: int, due: str, source: str = "person") -> Point:
+        """Set the deadline of an open point (an ISO date, today or later): the person's own act, never a suggestion's."""
+        if source != "person":
+            raise FocusError("only the person's own input sets a deadline")
+        today = self.day_of()
+
+        def apply(conn: sqlite3.Connection, point: Point) -> None:
+            if point.status != "open":
+                raise FocusError(f"P{point_id} is {point.status}")
+            if point.condition:
+                raise FocusError(f"P{point_id} has a condition, not a deadline")
+            if due < today:
+                raise FocusError("that date is in the past")
+            conn.execute("UPDATE points SET due_iso = ? WHERE id = ?", (due, point_id))
+        return self._change_point(person, point_id, source, apply)
+
+    # --- decision log (steward V4) ---------------------------------------------------------
+
+    def add_decision(self, person: Person, text: str, *, point_id: int | None = None, private: bool = False,
+                     source: str = "person") -> Decision:
+        """Log a decision. Only the person's own input does that; a decision about a private point is private."""
+        if source != "person":
+            raise FocusError("only the person's own input records a decision")
+        text = clean(text)
+        conn = self._connect()
+        try:
+            if point_id is not None:
+                row = conn.execute("SELECT * FROM points WHERE id = ?", (point_id,)).fetchone()
+                point = _point(row) if row is not None else None
+                if point is None or (point.visibility == "private" and point.owner != person.id) \
+                        or not allowed(person.role, "dashboard.view"):
+                    raise FocusError(f"no point P{point_id}")
+                private = private or point.visibility == "private"
+            visibility = "private" if private else "team"
+            self._check_edit(person, "later", person.id, visibility)
+            cur = conn.execute(
+                "INSERT INTO decisions (point_id, topic, choice, decided_by, decided_at, owner, visibility)"
+                " VALUES (?, '', ?, 'person', ?, ?, ?)", (point_id, text, self.clock(), person.id, visibility))
+            return self._get_decision(conn, cur.lastrowid)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _get_decision(conn: sqlite3.Connection, decision_id: int) -> Decision:
+        row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        if row is None:
+            raise FocusError(f"no decision E{decision_id}")
+        return _decision(row)
+
+    def decisions(self, person: Person, limit: int = DECISION_LIMIT) -> list[Decision]:
+        """The newest visible decisions, newest first."""
+        if not allowed(person.role, "dashboard.view"):
+            return []
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM decisions WHERE visibility = 'team' OR owner = ? ORDER BY id DESC LIMIT ?",
+                (person.id, max(1, limit))).fetchall()
+        finally:
+            conn.close()
+        return [_decision(r) for r in rows]
+
+    def forward_decision(self, person: Person, decision_id: int, to: str, source: str = "person") -> Decision:
+        """Note that the person passed a decision on to a place. Nothing is sent; once only."""
+        if source != "person":
+            raise FocusError("only the person's own input marks a decision as passed on")
+        to = clean(to)
+        if len(to) > MAX_WAITING:
+            raise FocusError(f"place longer than {MAX_WAITING} characters")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+            decision = _decision(row) if row is not None else None
+            if decision is None or (decision.visibility == "private" and decision.owner != person.id) \
+                    or not allowed(person.role, "dashboard.view"):
+                raise FocusError(f"no decision E{decision_id}")
+            if decision.owner != person.id:
+                raise FocusError("decisions belong to their owner")
+            self._check_edit(person, "later", person.id, decision.visibility)
+            if decision.forwarded_to is not None:
+                raise FocusError(f"E{decision_id} is already marked as passed on")
+            conn.execute("UPDATE decisions SET forwarded_to = ?, forwarded_at = ? WHERE id = ?",
+                         (to, self.clock(), decision_id))
+            conn.execute("COMMIT")
+            return self._get_decision(conn, decision_id)
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def points(self, person: Person, *, status: str = "open", limit: int = SHOW_LIMIT) -> list[Point]:
         """Visible points of one status in the order to look at them: overdue first, then by deadline, then by age."""
         if not allowed(person.role, "dashboard.view"):
@@ -708,6 +821,11 @@ def _point(row: sqlite3.Row) -> Point:
                  row["created_by"])
 
 
+def _decision(row: sqlite3.Row) -> Decision:
+    return Decision(row["id"], row["point_id"], row["choice"], row["owner"], row["visibility"], row["decided_at"],
+                    row["forwarded_to"], row["forwarded_at"])
+
+
 def _json_list(raw: object) -> list[str]:
     try:
         value = json.loads(raw) if isinstance(raw, str) else []
@@ -726,16 +844,18 @@ def _item(row: sqlite3.Row) -> Item:
 
 @dataclass(frozen=True)
 class FocusCommand:
-    kind: str           # show, add, done, drop, move, wait, wait_clear, carry, usage, point_add/show/done/drop/usage
+    kind: str           # show, add, done, drop, move, wait, wait_clear, carry, usage, point_add/show/done/drop/due/usage,
+                        # decision_add/show/forward/usage
     list: str = ""
     arg: str = ""
     shared: bool = False
     private: bool = False
-    item_id: int = 0
-    until: str = ""     # "wait", "point_add": the raw date text, checked by the service (it knows today)
+    item_id: int = 0    # an item, a point (P<n>) or a decision (E<n>); "decision_add": the point it is about, 0 = none
+    until: str = ""     # "wait", "point_add", "point_due": the raw date text, checked by the service (it knows today)
     condition: str = ""  # "point_add": the condition text ("wenn ...")
     minutes: int = 0     # "point_add": 0 = the default
     end: str = ""       # "zeit_set"/"zeit_clear": the raw end date of a range ("until" holds the start)
+    confirm: bool = False  # "decision_forward": the person said "ja"
 
 
 LIST_WORDS = {
@@ -772,6 +892,14 @@ POINT_WORDS = ("punkt", "point")
 _POINT_MINUTES = re.compile(r"\s+(\d{1,3})\s*min$", re.I)
 _POINT_WHEN = re.compile(r"(.+?)\s+(bis|until|wenn|when|if)\s+(.+)", re.I | re.S)
 _POINT_ID = re.compile(r"[pP]?#?(\d{1,9})")
+DUE_WORDS = ("frist", "due", "deadline")
+_POINT_DUE = re.compile(r"[pP]?#?(\d{1,9})(?:\s+(\S.*))?", re.S)
+DECIDE_WORDS = ("entscheiden", "decide")
+DECISIONS_WORDS = ("entscheidungen", "decisions")
+FORWARD_WORDS = ("weitergeben", "forward")
+_DECIDE_POINT = re.compile(r"[pP]#?(\d{1,9})(?:\s+(\S.*))?", re.S)
+_DECISION_FORWARD = re.compile(r"[eE]#?(\d{1,9})\s+(?:an|to)\s+(\S.*)", re.S)
+YES_WORDS = ("ja", "yes")
 DONE_WORDS = ("erledigt", "done")
 DROP_WORDS = ("verwerfen", "drop")
 SHARED_WORDS = ("gemeinsam", "shared")
@@ -788,6 +916,14 @@ def _parse_point(rest: str) -> FocusCommand:
         if not match:
             return FocusCommand("point_usage")
         return FocusCommand("point_done" if head.lower() in DONE_WORDS else "point_drop", item_id=int(match.group(1)))
+    if head.lower() in DUE_WORDS:  # "/punkt frist P<n> <date>"; other text starting with the word is a point text
+        found = _POINT_DUE.fullmatch(tail.strip())
+        if not tail.strip():
+            return FocusCommand("point_usage")
+        if found:
+            if not found.group(2):
+                return FocusCommand("point_usage")
+            return FocusCommand("point_due", item_id=int(found.group(1)), until=found.group(2).strip())
     private = head.lower() in PRIVATE_WORDS and bool(tail.strip())
     if private:
         rest = tail.strip()
@@ -806,6 +942,36 @@ def _parse_point(rest: str) -> FocusCommand:
     if not rest:
         return FocusCommand("point_usage")
     return FocusCommand("point_add", arg=rest, private=private, until=until, condition=condition, minutes=minutes)
+
+
+def _parse_decide(rest: str) -> FocusCommand:
+    """"/entscheiden [privat] [P<n>] <text>"."""
+    head, _, tail = rest.partition(" ")
+    private = head.lower() in PRIVATE_WORDS and bool(tail.strip())
+    if private:
+        rest = tail.strip()
+    point_id = 0
+    found = _DECIDE_POINT.fullmatch(rest)
+    if found:
+        if not found.group(2):
+            return FocusCommand("decision_usage")
+        point_id, rest = int(found.group(1)), found.group(2).strip()
+    return FocusCommand("decision_add", arg=rest, private=private, item_id=point_id)
+
+
+def _parse_decisions(rest: str) -> FocusCommand:
+    """"/entscheidungen" or "/entscheidungen weitergeben E<n> an <place> [ja]"."""
+    if not rest:
+        return FocusCommand("decision_show")
+    head, _, tail = rest.partition(" ")
+    found = _DECISION_FORWARD.fullmatch(tail.strip()) if head.lower() in FORWARD_WORDS else None
+    if not found:
+        return FocusCommand("decision_usage")
+    place, confirm = found.group(2).strip(), False
+    words = place.rsplit(None, 1)
+    if len(words) == 2 and words[1].lower() in YES_WORDS:
+        place, confirm = words[0].strip(), True
+    return FocusCommand("decision_forward", arg=place, item_id=int(found.group(1)), confirm=confirm)
 
 
 def _zeit_span(text: str) -> tuple[str, str] | None:
@@ -869,6 +1035,10 @@ def parse_focus_command(text: str) -> FocusCommand | None:
         return FocusCommand("point_show") if not rest else FocusCommand("point_usage")
     if word in POINT_WORDS:
         return _parse_point(rest) if rest else FocusCommand("point_usage")
+    if word in DECIDE_WORDS:
+        return _parse_decide(rest) if rest else FocusCommand("decision_usage")
+    if word in DECISIONS_WORDS:
+        return _parse_decisions(rest)
     if word in CARRY_WORDS:
         return FocusCommand("carry") if not rest else FocusCommand("carry_usage")
     if word in WAIT_WORDS:
@@ -1012,7 +1182,8 @@ TEXTS = {
         "note_title": "Day note {day}", "note_done": "Done", "note_highlights": "Highlights",
         "note_carried": "Carried to tomorrow", "note_private": "(+{n} private, not listed)",
         "point_usage": "usage: /punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min] · "
-                       "/punkt erledigt|verwerfen <n> · /punkte · /zeit",
+                       "/punkt erledigt|verwerfen <n> · /punkt frist P<n> <date> · /punkte · /zeit · "
+                       "/entscheiden · /entscheidungen",
         "points_title": "Open points", "points_empty": "(no open points)",
         "point_added": "P{id} added", "point_done": "P{id} done: {text}", "point_dropped": "P{id} dropped: {text}",
         "point_until": "until {date}", "point_when": "when {condition}", "point_min": "{n} min",
@@ -1039,6 +1210,16 @@ TEXTS = {
         "plan_tomorrow": "Tomorrow ({min} min): {items}", "plan_tomorrow_little": "Tomorrow little time, nothing new planned",
         "plan_overdue": "overdue: {n}",
         "plan_evening_off": "The evening summary is off (PA_RHYTHM_EVENING)",
+        "point_due_set": "P{id}: deadline {date}", "proposal_apply": "take it: /punkt frist P{id} {day}",
+        "person_only": "only your own input does this",
+        "decision_usage": "usage: /entscheiden [privat] [P<n>] <text> · /entscheidungen · "
+                          "/entscheidungen weitergeben E<n> an <place> [ja]",
+        "decision_recorded": "E{id} recorded", "decision_recorded_point": "E{id} recorded (about P{point})",
+        "decisions_title": "Decisions (newest first)", "decisions_empty": "(no decisions yet)",
+        "decisions_more": "older ones exist (the newest {n} are shown)", "decision_passed": "passed on to {to} on {when}",
+        "decision_forward_ask": "Note E{id} as passed on to {to}? Nothing is sent. Confirm with: "
+                                "/entscheidungen weitergeben E{id} an {to} ja",
+        "decision_forwarded": "E{id}: noted as passed on to {to} (nothing was sent)",
     },
     "de": {
         "focus": "Fokus", "inbox": "Inbox", "later": "Später", "shopping": "Einkaufsliste", "joy": "Freudeinsel",
@@ -1071,7 +1252,8 @@ TEXTS = {
         "note_title": "Tagesnotiz {day}", "note_done": "Erledigt", "note_highlights": "Highlights",
         "note_carried": "Auf morgen übertragen", "note_private": "(+{n} privat, nicht aufgeführt)",
         "point_usage": "So geht es: /punkt [privat] <Text> [bis <Datum>|wenn <Bedingung>] [<n> min] · "
-                       "/punkt erledigt|verwerfen <n> · /punkte · /zeit",
+                       "/punkt erledigt|verwerfen <n> · /punkt frist P<n> <Datum> · /punkte · /zeit · "
+                       "/entscheiden · /entscheidungen",
         "points_title": "Offene Punkte", "points_empty": "(keine offenen Punkte)",
         "point_added": "P{id} eingetragen", "point_done": "P{id} erledigt: {text}",
         "point_dropped": "P{id} verworfen: {text}",
@@ -1099,6 +1281,16 @@ TEXTS = {
         "plan_tomorrow": "Morgen ({min} min): {items}", "plan_tomorrow_little": "Morgen wenig Zeit, nichts Neues geplant",
         "plan_overdue": "überfällig: {n}",
         "plan_evening_off": "Die Abend-Zusammenfassung ist aus (PA_RHYTHM_EVENING)",
+        "point_due_set": "P{id}: Frist {date}", "proposal_apply": "übernehmen: /punkt frist P{id} {day}",
+        "person_only": "Das trägt nur deine eigene Eingabe ein",
+        "decision_usage": "So geht es: /entscheiden [privat] [P<n>] <Text> · /entscheidungen · "
+                          "/entscheidungen weitergeben E<n> an <Stelle> [ja]",
+        "decision_recorded": "E{id} festgehalten", "decision_recorded_point": "E{id} festgehalten (zu P{point})",
+        "decisions_title": "Entscheidungen (neueste zuerst)", "decisions_empty": "(noch keine Entscheidungen)",
+        "decisions_more": "ältere vorhanden (angezeigt: die neuesten {n})", "decision_passed": "weitergegeben an {to} am {when}",
+        "decision_forward_ask": "E{id} als weitergegeben an {to} vormerken? Es wird nichts gesendet. "
+                                "Bestätigen mit: /entscheidungen weitergeben E{id} an {to} ja",
+        "decision_forwarded": "E{id}: als weitergegeben an {to} vorgemerkt (es wurde nichts gesendet)",
     },
 }
 
@@ -1127,7 +1319,7 @@ class FocusService:
         as not own, so the asking path gives the usual "no item" answer.
         """
         if cmd.kind in ("show", "usage", "wait_usage", "carry_usage", "point_show", "point_usage",
-                        "zeit_show", "zeit_usage", "zeit_set", "zeit_clear"):
+                        "zeit_show", "zeit_usage", "zeit_set", "zeit_clear", "decision_show", "decision_usage"):
             return True
         if cmd.kind in ("add", "review", "good_day", "carry"):
             return True  # never names another owner; reviews are the person's own; carry-over takes own and shared
@@ -1154,8 +1346,10 @@ class FocusService:
             audit.record_change(self.store.path.parent, person=self.person.id,
                                 actor="assistant" if source == AGENT_SOURCE else "person",
                                 area="availability" if target == "availability"
-                                else "point" if (target or "").startswith("point:") else "focus",
-                                op=op.removeprefix("point_").removeprefix("zeit_"),
+                                else "point" if (target or "").startswith("point:")
+                                else "decision" if (target or "").startswith("decision:") else "focus",
+                                op={"decision_add": "log", "decision_forward": "forward"}.get(
+                                    op, op.removeprefix("point_").removeprefix("zeit_")),
                                 target=None if target == "availability" else (target or None),
                                 now=self.store.clock())
         except OSError as exc:
@@ -1176,6 +1370,8 @@ class FocusService:
             return self._run_point(cmd, source)
         if cmd.kind.startswith("zeit_"):
             return self._run_zeit(cmd)
+        if cmd.kind.startswith("decision_"):
+            return self._run_decision(cmd, source)
         if cmd.kind == "wait":
             until = parse_until(cmd.until, self._today()) if cmd.until else None
             item = store.set_waiting(person, cmd.item_id, cmd.arg, until)
@@ -1235,11 +1431,63 @@ class FocusService:
             point = store.add_point(person, cmd.arg, due=due, condition=cmd.condition or None,
                                     minutes=cmd.minutes or DEFAULT_MINUTES, private=cmd.private, source=src)
             return t["point_added"].format(id=point.id) + ": " + self._point_text(point), f"point:{point.id}"
+        if cmd.kind == "point_due":
+            self._person_only(source)  # a proposal never applies itself: this is the person's own act
+            point = store.set_point_due(person, cmd.item_id, parse_until(cmd.until, self._today()), "person")
+            return t["point_due_set"].format(id=point.id, date=self._date_text(point.due or "")), f"point:{point.id}"
         if cmd.kind == "point_done":
             point = store.complete_point(person, cmd.item_id, src)
             return t["point_done"].format(id=point.id, text=point.text), f"point:{point.id}"
         point = store.drop_point(person, cmd.item_id, src)
         return t["point_dropped"].format(id=point.id, text=point.text), f"point:{point.id}"
+
+    def _person_only(self, source: str | None) -> None:
+        """Decisions and deadlines come from the person's own channels, never from the assistant, mail or a helper."""
+        if source not in PERSON_SOURCES:
+            raise FocusError(self.t["person_only"])
+
+    def _run_decision(self, cmd: FocusCommand, source: str | None) -> tuple[str, str | None]:
+        """The decision log: record, list, note a passing-on. Nothing here sends anything anywhere."""
+        t, store, person = self.t, self.store, self.person
+        if cmd.kind == "decision_usage":
+            return t["decision_usage"], None
+        if cmd.kind == "decision_show":
+            return self._decisions_text(), None
+        self._person_only(source)
+        if cmd.kind == "decision_add":
+            d = store.add_decision(person, cmd.arg, point_id=cmd.item_id or None, private=cmd.private, source="person")
+            key = "decision_recorded_point" if d.point_id else "decision_recorded"
+            return t[key].format(id=d.id, point=d.point_id), f"decision:{d.id}"
+        if not cmd.confirm:  # without the person's "ja" only a question comes back and nothing is written
+            visible = [d for d in store.decisions(person, 500) if d.id == cmd.item_id]
+            if not visible:
+                raise FocusError(f"no decision E{cmd.item_id}")
+            if visible[0].forwarded_to is not None:
+                raise FocusError(f"E{cmd.item_id} is already marked as passed on")
+            return t["decision_forward_ask"].format(id=cmd.item_id, to=clean(cmd.arg)), None
+        d = store.forward_decision(person, cmd.item_id, cmd.arg, "person")
+        return t["decision_forwarded"].format(id=d.id, to=d.forwarded_to), f"decision:{d.id}"
+
+    def _decisions_text(self) -> str:
+        t = self.t
+        found = self.store.decisions(self.person, DECISION_LIMIT + 1)
+        lines = [t["decisions_title"]]
+        for d in found[:DECISION_LIMIT]:
+            when = self._when_text(d.decided_at)
+            head = f"  · E{d.id} {when}" + (f" · P{d.point_id}" if d.point_id else "")
+            line = f"{head} · {d.text}" + (" 🔒" if d.visibility == "private" else "")
+            if d.forwarded_to is not None and d.forwarded_at is not None:
+                line += " → " + t["decision_passed"].format(to=d.forwarded_to, when=self._when_text(d.forwarded_at))
+            lines.append(line)
+        if len(lines) == 1:
+            lines.append(f"  {t['decisions_empty']}")
+        if len(found) > DECISION_LIMIT:
+            lines.append("  " + t["decisions_more"].format(n=DECISION_LIMIT))
+        return "\n".join(lines)
+
+    def _when_text(self, ts: float) -> str:
+        moment = datetime.fromtimestamp(ts)
+        return f"{self._date_text(moment.date().isoformat())} {moment:%H:%M}"
 
     def _run_zeit(self, cmd: FocusCommand) -> tuple[str, str | None]:
         """"/zeit": the plan of the next 7 days; set or delete an exception of the availability (the person's input only)."""
@@ -1355,6 +1603,12 @@ class FocusService:
         key = "proposal_overdue" if proposal.reason == "overdue" else "proposal_capacity"
         return t[key].format(id=p.id, due=due, day=self._date_text(proposal.suggested))
 
+    def _apply_hint(self, proposal: steward.Proposal) -> str:
+        """How the person takes a suggested day over: the proposal itself changes nothing."""
+        if proposal.suggested is None or proposal.reason == "too_big":
+            return ""
+        return " → " + self.t["proposal_apply"].format(id=proposal.point.id, day=self._date_text(proposal.suggested))
+
     def _zeit_text(self) -> str:
         t, today = self.t, self._today()
         plan, av, hint = self._plan()
@@ -1371,7 +1625,7 @@ class FocusService:
             for number, block in enumerate(plan.days.get(day.isoformat(), []), 1):
                 text = " · ".join(f"P{p.id} {p.text} ({p.minutes} min)" for p in block.points)
                 lines.append(f"    {t['zeit_block'].format(n=number)}: {text}")
-        lines += [f"  ? {t['proposal_title']}: {self._proposal_line(p)}" for p in plan.proposals]
+        lines += [f"  ? {t['proposal_title']}: {self._proposal_line(p)}{self._apply_hint(p)}" for p in plan.proposals]
         lines += [f"  ? {t['question'].format(id=p.id, condition=p.condition, text=p.text)}" for p in plan.questions]
         return "\n".join(lines)
 
@@ -1392,7 +1646,8 @@ class FocusService:
         lines += [f"  · {self._point_text(p)}" + (" 🔒" if p.visibility == "private" else "") for p in points] \
             or [f"  {self.t['points_empty']}"]
         try:  # the deadline proposals are only shown; a failing plan never breaks the list
-            lines += [f"  ? {self.t['proposal_title']}: {self._proposal_line(p)}" for p in self._plan()[0].proposals]
+            lines += [f"  ? {self.t['proposal_title']}: {self._proposal_line(p)}{self._apply_hint(p)}"
+                      for p in self._plan()[0].proposals]
         except (OSError, sqlite3.Error, ValueError, KeyError):
             pass
         return "\n".join(lines)
@@ -1561,6 +1816,6 @@ class FocusService:
 
 
 __all__ = [
-    "DB_FILE", "GOOD_DAY", "MAX_FOCUS", "MAX_HIGHLIGHTS", "OWNER_ID", "SHARED", "FocusCommand", "FocusError", "FocusService", "FocusStore", "Item",
+    "DECISION_LIMIT", "Decision", "DB_FILE", "GOOD_DAY", "MAX_FOCUS", "MAX_HIGHLIGHTS", "OWNER_ID", "SHARED", "FocusCommand", "FocusError", "FocusService", "FocusStore", "Item",
     "Person", "Point", "order_points", "parse_focus_command", "parse_until", "tool_command",
 ]
