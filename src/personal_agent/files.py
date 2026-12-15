@@ -1,8 +1,10 @@
 """File management core: one root folder, descriptor-relative access, no network, no UI.
 
-Package D0/D1a of the file management (design MB622). The module `files` is off by default
-and nothing here runs at import: the root folder is only created by `setup_root_dir`, on
-explicit request.
+Package D0/D1a of the file management (design MB622), plus the ordering primitives of D3 at the
+end (`make_dir`, `rename_entry`, `copy_file`). The module `files` is off by default and nothing
+here runs at import: the root folder is only created by `setup_root_dir`, on explicit request.
+No function here ever deletes or overwrites a file of the user: renaming, moving and copying only
+create a name that was free (renameat2 with RENAME_NOREPLACE, link or O_EXCL).
 
 Rules the code enforces (not a prompt):
 
@@ -19,6 +21,7 @@ Rules the code enforces (not a prompt):
 from __future__ import annotations
 
 import base64
+import ctypes
 import errno
 import fnmatch
 import hashlib
@@ -94,6 +97,40 @@ class RootError(FilesError):
 
 class StaleError(FilesError):
     code = "stale"
+
+
+class Conflict(FilesError):
+    """The target name is taken (also by a look-alike); `suggestion` is a free variant or None."""
+
+    code = "conflict"
+
+    def __init__(self, message: str = "name taken", suggestion: str | None = None) -> None:
+        super().__init__(message)
+        self.suggestion = suggestion
+
+
+class Precondition(FilesError):
+    """The caller's ETag no longer fits; `current` is the ETag that does (or None)."""
+
+    code = "precondition"
+
+    def __init__(self, message: str = "changed", current: str | None = None) -> None:
+        super().__init__(message)
+        self.current = current
+
+
+class QuotaError(FilesError):
+    code = "quota"
+
+
+class NotUndoable(FilesError):
+    code = "not_undoable"
+
+
+class OpError(FilesError):
+    """The file system refused the change for a reason the caller cannot fix."""
+
+    code = "failed"
 
 
 # --- names -----------------------------------------------------------------------------
@@ -527,3 +564,283 @@ def read_file(root: Root, rel: str | Sequence[str], key: bytes, cap: int, *,
         return b"".join(chunks), entry
     finally:
         os.close(fd)
+
+
+# --- ordering primitives (D3): create, rename/move, copy; never delete, never overwrite ------
+
+MAX_COPY_BYTES = 50 * 1024 * 1024       # largest file the app copies (same ceiling as an upload)
+ROOT_QUOTA_BYTES = 5 * 1024 ** 3        # design 3.5: quota per root
+RESERVE_FREE_BYTES = 1024 ** 3          # free space on the disk never drops under this by a copy
+RENAME_NOREPLACE = 1
+_COPY_CHUNK = 256 * 1024
+
+# Test switch: True makes `_rename_noreplace` skip renameat2 and use the portable fallback.
+_force_fallback = False
+_renameat2_cache: list = []
+
+
+def _renameat2():
+    """libc renameat2 (glibc 2.28+), or None. Python 3.10 has no os.renameat2."""
+    if not _renameat2_cache:
+        fn = None
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = libc.renameat2
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            fn = None
+        _renameat2_cache.append(fn)
+    return _renameat2_cache[0]
+
+
+def _names(dir_fd: int) -> list[str]:
+    """Every name in a directory (hidden ones too), for look-alike checks; LimitError when too big."""
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        raise NotFound() from None
+    if len(names) >= MAX_DIR_ENTRIES:
+        raise LimitError("folder has too many entries to check the name")
+    return names
+
+
+def suggest_name(name: str, existing: Iterable[str], *, is_dir: bool = False) -> str | None:
+    """"name (2).ext" style variant that is valid and free, or None."""
+    taken = list(existing)
+    stem, ext = (name, "") if is_dir else os.path.splitext(name)
+    for number in range(2, 100):
+        candidate = f"{stem} ({number}){ext}"
+        try:
+            candidate = check_name(candidate)
+        except InvalidName:
+            return None
+        if not name_collides(candidate, taken):
+            return candidate
+    return None
+
+
+def _guard_free(dir_fd: int, name: str, names: list[str], *, is_dir: bool,
+                same: str | None = None) -> None:
+    """Raise Conflict when `name` equals an existing name up to case or Unicode variant."""
+    others = [n for n in names if n != same]
+    if name_collides(name, others):
+        raise Conflict("name taken", suggest_name(name, names, is_dir=is_dir))
+
+
+def _rename_noreplace(src_fd: int, src_name: str, dst_fd: int, dst_name: str, *, is_dir: bool,
+                      expect: tuple[int, int]) -> None:
+    """Rename that fails with FileExistsError when the target exists, whatever the file system."""
+    fn = None if _force_fallback else _renameat2()
+    if fn is not None:
+        if fn(src_fd, os.fsencode(src_name), dst_fd, os.fsencode(dst_name), RENAME_NOREPLACE) == 0:
+            return
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err))
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err))
+    if is_dir:
+        try:
+            os.stat(dst_name, dir_fd=dst_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(errno.EEXIST, "exists")
+        os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        return
+    os.link(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd, follow_symlinks=False)
+    linked = os.stat(dst_name, dir_fd=dst_fd, follow_symlinks=False)
+    if (linked.st_dev, linked.st_ino) != expect:
+        os.unlink(dst_name, dir_fd=dst_fd)            # only the new name this call just made
+        raise StaleError("the file changed while it was moved")
+    try:
+        old = os.stat(src_name, dir_fd=src_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if (old.st_dev, old.st_ino) == expect:
+        os.unlink(src_name, dir_fd=src_fd)            # the old name of the same inode
+
+
+def _lstat_at(dir_fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def rename_entry(root: Root, src_parts: tuple[str, ...], dst_parent_parts: tuple[str, ...], new_name: str,
+                 expect: tuple[int, int], *, subtree_depth: int = 0, restore: bool = False) -> tuple[os.stat_result, str]:
+    """Rename and/or move one file or folder to a free name; returns (stat at the new place, the name used).
+
+    `expect` is the (device, inode) the caller believes lives at src_parts; anything else is
+    StaleError. The target is never replaced: a taken name (also a look-alike) is Conflict with a
+    suggestion. A folder cannot go into itself or below itself. `subtree_depth` is the height of
+    the folder's own subtree, so the move cannot push anything below MAX_DEPTH. A name that stays
+    as it is (a plain move) or that comes back from the journal (`restore`) needs only to be visible,
+    not to pass the rules for new names (an old file may carry a name those rules would refuse).
+    """
+    src_parts = safe_parts(src_parts)
+    if (restore or (src_parts and new_name == src_parts[-1])) and isinstance(new_name, str):
+        if not is_visible_name(new_name) or len(new_name.encode("utf-8")) > MAX_NAME_BYTES or "/" in new_name:
+            raise InvalidName("name not allowed")
+    else:
+        new_name = check_name(new_name)
+    dst_parent_parts = safe_parts(dst_parent_parts)
+    if not src_parts:
+        raise NotFound()
+    if len(dst_parent_parts) + 1 + subtree_depth > MAX_DEPTH:
+        raise LimitError("folders are nested too deep")
+    root_fd = open_root(root)
+    src_fd = dst_fd = -1
+    try:
+        src_fd = _open_dir_parts(root_fd, root, src_parts[:-1])
+        seen: list[tuple[int, int]] = []
+
+        def note(_part: str, fd: int) -> None:
+            info = os.fstat(fd)
+            if info.st_dev != root.dev:
+                raise NotFound()
+            seen.append((info.st_dev, info.st_ino))
+
+        try:
+            dst_fd = fdtree.open_chain(root_fd, dst_parent_parts, note)
+        except OSError:
+            raise NotFound() from None
+        name = src_parts[-1]
+        before = _lstat_at(src_fd, name)
+        if before is None or not _usable(before, root) or (before.st_dev, before.st_ino) != tuple(expect):
+            raise StaleError("the entry changed or is gone")
+        is_dir = stat.S_ISDIR(before.st_mode)
+        if is_dir and (tuple(expect) in seen or dst_parent_parts[:len(src_parts)] == src_parts):
+            raise InvalidName("a folder cannot move into itself")
+        same_dir = os.fstat(src_fd).st_ino == os.fstat(dst_fd).st_ino
+        if same_dir and new_name == name:
+            raise InvalidName("the name is unchanged")
+        _hook("rename", new_name)
+        names = _names(dst_fd)
+        _guard_free(dst_fd, new_name, names, is_dir=is_dir, same=name if same_dir else None)
+        try:
+            _rename_noreplace(src_fd, name, dst_fd, new_name, is_dir=is_dir, expect=tuple(expect))
+        except FileExistsError:
+            raise Conflict("name taken", suggest_name(new_name, names, is_dir=is_dir)) from None
+        except OSError as exc:
+            if exc.errno == errno.EINVAL:
+                raise InvalidName("this move is not possible") from None
+            raise OpError("the file system refused the change") from None
+        after = _lstat_at(dst_fd, new_name)
+        if after is None or (after.st_dev, after.st_ino) != tuple(expect):
+            # something else sat at the old name in the instant of the rename: put it back, once
+            try:
+                _rename_noreplace(dst_fd, new_name, src_fd, name, is_dir=stat.S_ISDIR((after or before).st_mode),
+                                  expect=(after.st_dev, after.st_ino) if after else tuple(expect))
+            except OSError:
+                log.warning("rename check failed and the entry could not be put back")
+            raise StaleError("the entry changed while it was moved")
+        return after, new_name
+    finally:
+        for fd in (src_fd, dst_fd, root_fd):
+            if fd >= 0:
+                os.close(fd)
+
+
+def make_dir(root: Root, parent_parts: tuple[str, ...], name: str) -> tuple[os.stat_result, str]:
+    """Create a folder (0750) with a free name below an existing folder; returns (its stat, the name used)."""
+    name = check_name(name)
+    parent_parts = safe_parts(parent_parts)
+    if len(parent_parts) + 1 > MAX_DEPTH:
+        raise LimitError("folders are nested too deep")
+    root_fd = open_root(root)
+    try:
+        parent = _open_dir_parts(root_fd, root, parent_parts)
+    finally:
+        os.close(root_fd)
+    try:
+        names = _names(parent)
+        _guard_free(parent, name, names, is_dir=True)
+        try:
+            os.mkdir(name, 0o750, dir_fd=parent)
+        except FileExistsError:
+            raise Conflict("name taken", suggest_name(name, names, is_dir=True)) from None
+        except OSError:
+            raise OpError("the file system refused the change") from None
+        made = _lstat_at(parent, name)
+        if made is None or not stat.S_ISDIR(made.st_mode):
+            raise OpError("the new folder is not there")
+        return made, name
+    finally:
+        os.close(parent)
+
+
+def copy_file(root: Root, src_parts: tuple[str, ...], dst_parent_parts: tuple[str, ...], name: str,
+              expect: tuple[int, int], *, room: int | None = None) -> tuple[os.stat_result, str]:
+    """Copy a regular file into a folder of the same root under a free name; returns (the copy's stat, the name used).
+
+    The copy is created with O_EXCL (never over an existing name), written in chunks and synced.
+    If the source changes while it is read, or anything fails after the copy was created, only
+    that own half-written copy is removed again (checked by inode); nothing else is ever unlinked.
+    `room` is the free quota in bytes (None = unchecked).
+    """
+    name = check_name(name)
+    src_parts = safe_parts(src_parts)
+    dst_parent_parts = safe_parts(dst_parent_parts)
+    if not src_parts:
+        raise NotFound()
+    if len(dst_parent_parts) + 1 > MAX_DEPTH:
+        raise LimitError("folders are nested too deep")
+    src, st = _open_checked(root, src_parts, MAX_COPY_BYTES)
+    dst_dir = out = -1
+    created = False
+    mine = None
+    try:
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidName("only files can be copied")
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            raise StaleError("the file changed or is gone")
+        if room is not None and st.st_size > room:
+            raise QuotaError("the file area is full")
+        root_fd = open_root(root)
+        try:
+            dst_dir = _open_dir_parts(root_fd, root, dst_parent_parts)
+        finally:
+            os.close(root_fd)
+        vfs = os.fstatvfs(dst_dir)
+        if vfs.f_bavail * vfs.f_frsize - st.st_size < RESERVE_FREE_BYTES:
+            raise QuotaError("not enough free space on the disk")
+        names = _names(dst_dir)
+        _guard_free(dst_dir, name, names, is_dir=False)
+        try:
+            out = os.open(name, fdtree.CREATE_FLAGS, 0o640, dir_fd=dst_dir)
+        except FileExistsError:
+            raise Conflict("name taken", suggest_name(name, names)) from None
+        except OSError:
+            raise OpError("the file system refused the change") from None
+        mine = os.fstat(out)
+        created = True
+        copied = 0
+        while copied < st.st_size:            # never more than the size seen at the start: a growing file ends here
+            chunk = os.read(src, min(_COPY_CHUNK, st.st_size - copied))
+            if not chunk:
+                break
+            copied += len(chunk)
+            fdtree.write_all(out, chunk)
+        os.fsync(out)
+        again = os.fstat(src)
+        if (again.st_size, again.st_mtime_ns) != (st.st_size, st.st_mtime_ns) or copied != st.st_size:
+            raise StaleError("the file changed while it was copied")
+        result = os.fstat(out)
+        created = False
+        return result, name
+    except BaseException:
+        if created and dst_dir >= 0:
+            seen = _lstat_at(dst_dir, name)
+            if seen is not None and mine is not None and (seen.st_dev, seen.st_ino) == (mine.st_dev, mine.st_ino):
+                try:
+                    os.unlink(name, dir_fd=dst_dir)      # our own unfinished copy, nothing else
+                except OSError:
+                    log.warning("could not remove an unfinished copy")
+        raise
+    finally:
+        for fd in (src, out, dst_dir):
+            if fd >= 0:
+                os.close(fd)

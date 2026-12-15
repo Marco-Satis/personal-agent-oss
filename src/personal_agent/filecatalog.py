@@ -364,6 +364,65 @@ class Catalog:
         with self._db() as conn:
             conn.execute("UPDATE files SET mime=? WHERE id=? AND root=?", (mime, fid, rec.root_id))
 
+    # --- changes made by the app itself (D3): rows are updated in place so the ids stay ---
+
+    def relocate(self, rec: RootRecord, fid: str, parent: str, name: str) -> None:
+        """The entry now lives at (parent, name): same id, same inode. Stale rows at that place go."""
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._drop(conn, rec.root_id, "parent=? AND name=? AND id!=?", (parent, name, fid))
+                conn.execute("UPDATE files SET parent=?, name=?, fold=? WHERE id=? AND root=?",
+                             (parent, name, files.fold(name), fid, rec.root_id))
+                conn.execute("COMMIT")
+            except BaseException:
+                self._rollback(conn)
+                raise
+
+    def add_entry(self, rec: RootRecord, parent: str, name: str, info: os.stat_result) -> str:
+        """Register a file or folder the app just created; returns its catalog id."""
+        parts = self._parts_or_empty(rec, parent) + (name,)
+        entry = files._entry_from_stat(rec.key, name, parts, info)
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                gen = int(self._meta(conn, "gen", "0") or 0)
+                fid = self._upsert(conn, rec.root_id, parent, entry, gen)
+                conn.execute("COMMIT")
+                return fid
+            except BaseException:
+                self._rollback(conn)
+                raise
+
+    def _parts_or_empty(self, rec: RootRecord, parent: str) -> tuple[str, ...]:
+        if not parent:
+            return ()
+        found = self.row(rec, parent)
+        if found is None:
+            raise NotFound()
+        return found[1]
+
+    def id_by_inode(self, rec: RootRecord, dev: int, ino: int) -> str | None:
+        with self._db() as conn:
+            row = conn.execute("SELECT id FROM files WHERE root=? AND dev=? AND ino=?",
+                               (rec.root_id, dev, ino)).fetchone()
+        return row["id"] if row else None
+
+    def subtree_height(self, rec: RootRecord, fid: str) -> int:
+        """Levels below an entry as far as the catalog knows them (0 for a file or an empty folder)."""
+        with self._db() as conn:
+            row = conn.execute(
+                "WITH RECURSIVE sub(id, d) AS (SELECT id, 0 FROM files WHERE id=? AND root=? "
+                "UNION ALL SELECT f.id, sub.d + 1 FROM files f JOIN sub ON f.parent = sub.id WHERE sub.d < 40) "
+                "SELECT MAX(d) AS h FROM sub", (fid, rec.root_id)).fetchone()
+        return int(row["h"] or 0)
+
+    def used_bytes(self, rec: RootRecord) -> int:
+        with self._db() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(size), 0) AS n FROM files WHERE root=? AND kind='file'",
+                               (rec.root_id,)).fetchone()
+        return int(row["n"])
+
     def update_from(self, rec: RootRecord, fid: str, entry: files.Entry) -> None:
         with self._db() as conn:
             conn.execute("UPDATE files SET size=?, mtime=? WHERE id=? AND root=?",

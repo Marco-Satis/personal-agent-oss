@@ -343,7 +343,10 @@ def test_a_range_request_is_refused_and_the_route_table_knows_the_two_routes(app
     assert code == 416 and PNG not in body
     rows = {(r.method, r.path): r.access for r in ROUTES}
     assert rows[("GET", "/api/files/<id>/raw")] == "session" and rows[("GET", "/api/files/<id>/download")] == "session"
-    assert not [r for r in ROUTES if r.path.startswith("/api/files") and r.method != "GET"]  # D2 changes nothing
+    # D2 added no write route; D3 (ordering) adds exactly these, all session routes with CSRF and the write rate limit
+    writes = {r.path for r in ROUTES if r.path.startswith("/api/files") and r.method != "GET"}
+    assert writes == {"/api/files/<id>/labels", "/api/files/<id>/rename", "/api/files/<id>/move",
+                      "/api/files/<id>/copy", "/api/files/folders", "/api/files/journal/<id>/undo"}
 
 
 # --- caching ----------------------------------------------------------------------------------------------

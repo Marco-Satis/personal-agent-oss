@@ -15,6 +15,7 @@ Pure helpers, no I/O and no listener state beyond three small counters:
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -131,6 +132,21 @@ def etag_matches(header: str | None, etag: str) -> bool:
         if part == etag_header(etag):
             return True
     return False
+
+
+_STRICT_ETAG = re.compile(r'"([0-9a-f]{16})"')
+
+
+def strict_if_match(header: str | None) -> str | None:
+    """The ETag named by an `If-Match` header: exactly one quoted 16-hex value, else None.
+
+    Unlike `etag_matches` this takes no `*`, no weak validator and no list: a write must name
+    the exact version it saw.
+    """
+    if header is None:
+        return None
+    found = _STRICT_ETAG.fullmatch(header.strip())
+    return found.group(1) if found else None
 
 
 class TransferGate:

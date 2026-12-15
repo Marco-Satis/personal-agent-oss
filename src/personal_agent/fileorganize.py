@@ -1,0 +1,307 @@
+"""Ordering the file root (package D3 of the file management, design MB622).
+
+Labels, rename, move, new folder, copy, a journal of these changes and "undo" for the reversible
+ones. Everything here works on catalog ids; paths never come from a request, they are rebuilt from
+the catalog row and then handed, as components, to the descriptor layer of `files.py`.
+
+Rules:
+
+* Nothing is deleted and nothing is overwritten. A taken name (also a look-alike) is a refusal
+  with a free suggestion ("name (2).txt"). The only unlink in the whole flow removes a copy that
+  this very call created and could not finish (files.copy_file).
+* Every change on an existing entry carries the caller's ETag (`If-Match`). The entry is first
+  judged on the disk (catalog.resolve); a different ETag, or a disk state that no longer matches
+  the row, is a Precondition (HTTP 412) with the current ETag.
+* All writers take one lock (thread lock plus the journal's flock), so two changes never run
+  half-inside each other; of two renames to the same name exactly one wins, the other is refused.
+* The journal line is written after the change succeeded. If writing it fails the change stays
+  (never a silent revert of user data) and the answer says `journaled: false`.
+* Undo is offered for rename, move and labels, for the newest UNDO_WINDOW changes, once each. It
+  runs only when the object is still exactly what the journal recorded (place, inode, size, mtime)
+  and the old name is free; otherwise it is refused and nothing is touched. Copy and new folder are
+  journaled but not undoable in D3: taking them back means deleting, which comes with the trash (D5).
+* Rows of the catalog are updated in place after a change, so ids survive a rename or move.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from contextlib import contextmanager
+from typing import Iterator
+
+from . import files
+from .filecatalog import FileService, RootRecord, _public, clean_labels
+from .filejournal import UNDO_WINDOW, UNDOABLE, JournalFile, open_journal
+from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, Precondition,
+                    QuotaError, StaleError)
+
+log = logging.getLogger(__name__)
+
+LOCK_WAIT_S = 10.0
+
+
+def _etag(row) -> str:  # noqa: ANN001
+    return files.make_etag(row["id"], row["ino"], row["mtime"], row["size"])
+
+
+def _labels(row) -> list[str]:  # noqa: ANN001
+    return [x for x in row["labels"].split("\n") if x]
+
+
+class Organizer:
+    """The write side of the file area; one instance per FileService."""
+
+    def __init__(self, service: FileService) -> None:
+        self.service = service
+        self.catalog = service.catalog
+        self._lock = threading.Lock()
+
+    # --- plumbing ---
+
+    @contextmanager
+    def _exclusive(self, rec: RootRecord) -> Iterator[JournalFile]:
+        if not self._lock.acquire(timeout=LOCK_WAIT_S):
+            raise LimitError("the file area is busy")
+        try:
+            with open_journal(rec.root) as journal:
+                yield journal
+        finally:
+            self._lock.release()
+
+    def _object(self, rec: RootRecord, fid: str, if_match: str | None):  # noqa: ANN202
+        """(row, parts) of an entry whose disk state and ETag match; Precondition otherwise."""
+        try:
+            self.service.resolve(rec, fid)
+        except StaleError:
+            found = self.catalog.row(rec, fid)
+            raise Precondition("the entry changed", _etag(found[0]) if found else None) from None
+        found = self.catalog.row(rec, fid)
+        if found is None:
+            raise NotFound()
+        row, parts = found
+        if if_match is not None and if_match != _etag(row):
+            raise Precondition("the entry changed", _etag(row))
+        return row, parts
+
+    def _folder(self, rec: RootRecord, fid: object) -> tuple[str, tuple[str, ...]]:
+        """(catalog id, parts) of a destination folder; "" or None is the root."""
+        if fid in ("", None):
+            return "", ()
+        if not isinstance(fid, str):
+            raise InvalidName("the target folder is not valid")
+        row, parts = self._object(rec, fid, None)
+        if row["kind"] != "dir":
+            raise InvalidName("the target is not a folder")
+        return fid, parts
+
+    def _view(self, rec: RootRecord, fid: str, **extra: object) -> dict:
+        found = self.catalog.row(rec, fid)
+        if found is None:
+            raise NotFound()
+        return _public(found[0]) | {"parent": found[0]["parent"]} | extra
+
+    def _record(self, journal: JournalFile, entry: dict) -> int | None:
+        try:
+            return journal.append(entry)
+        except (OSError, FilesError):
+            log.warning("a change was made but the journal line could not be written")
+            return None
+
+    def _sync(self, rec: RootRecord, *parents: str) -> None:
+        for parent in parents:
+            self.service._refresh_parent(rec, parent)
+
+    @staticmethod
+    def _base(op: str, person: str, row, st, name: str, **extra: object) -> dict:  # noqa: ANN001
+        return {"op": op, "actor": "person", "person": person, "id": row["id"], "kind": row["kind"],
+                "dev": st.st_dev, "ino": st.st_ino, "size": 0 if row["kind"] == "dir" else st.st_size,
+                "mtime_ns": st.st_mtime_ns, "name": name, **extra}
+
+    # --- labels ---
+
+    def label(self, rec: RootRecord, fid: str, labels: object, if_match: str, person: str) -> dict:
+        clean = clean_labels(labels)
+        with self._exclusive(rec) as journal:
+            row, parts = self._object(rec, fid, if_match)
+            old = _labels(row)
+            self.catalog.set_labels(rec, fid, clean)
+            entry = files.info(rec.root, parts, rec.key)
+            seq = self._record(journal, self._base("label", person, row, _St(entry), row["name"],
+                                                   labels_old=old, labels_new=clean))
+        return self._view(rec, fid, seq=seq, journaled=seq is not None)
+
+    # --- rename and move ---
+
+    def rename(self, rec: RootRecord, fid: str, name: object, if_match: str, person: str) -> dict:
+        if not isinstance(name, str):
+            raise InvalidName("the name must be text")
+        with self._exclusive(rec) as journal:
+            row, parts = self._object(rec, fid, if_match)
+            return self._relocate(rec, journal, "rename", row, parts, row["parent"], parts[:-1], name, person)
+
+    def move(self, rec: RootRecord, fid: str, parent: object, if_match: str, person: str) -> dict:
+        with self._exclusive(rec) as journal:
+            row, parts = self._object(rec, fid, if_match)
+            parent_id, parent_parts = self._folder(rec, parent)
+            if parent_id == row["parent"]:
+                raise InvalidName("the entry is already in this folder")
+            return self._relocate(rec, journal, "move", row, parts, parent_id, parent_parts, row["name"], person)
+
+    def _relocate(self, rec: RootRecord, journal: JournalFile, op: str, row, parts: tuple[str, ...],  # noqa: ANN001
+                  new_parent: str, new_parent_parts: tuple[str, ...], new_name: str, person: str) -> dict:
+        fid = row["id"]
+        old_parent = files.info(rec.root, parts[:-1], rec.key)
+        height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
+        st, final = files.rename_entry(rec.root, parts, new_parent_parts, new_name, (row["dev"], row["ino"]),
+                                       subtree_depth=height)
+        try:
+            self.catalog.relocate(rec, fid, new_parent, final)
+        except FilesError:
+            log.warning("the catalog could not follow a change; the next scan repairs it")
+            self._sync(rec, row["parent"], new_parent)
+        seq = self._record(journal, self._base(
+            op, person, row, st, final, old=list(parts), new=list(new_parent_parts) + [final],
+            old_parent=[old_parent.dev, old_parent.ino], frm=parts[-1]))
+        return self._view(rec, fid, seq=seq, journaled=seq is not None)
+
+    # --- new folder and copy ---
+
+    def mkdir(self, rec: RootRecord, parent: object, name: object, person: str) -> dict:
+        if not isinstance(name, str):
+            raise InvalidName("the name must be text")
+        with self._exclusive(rec) as journal:
+            parent_id, parent_parts = self._folder(rec, parent)
+            st, shown = files.make_dir(rec.root, parent_parts, name)
+            fid = self._register(rec, parent_id, shown, st)
+            found = self.catalog.row(rec, fid)
+            seq = self._record(journal, self._base("mkdir", person, found[0], st, shown, created=True,
+                                                   new=list(parent_parts) + [shown]))
+        return self._view(rec, fid, seq=seq, journaled=seq is not None)
+
+    def copy(self, rec: RootRecord, fid: str, parent: object, name: object, if_match: str, person: str) -> dict:
+        with self._exclusive(rec) as journal:
+            row, parts = self._object(rec, fid, if_match)
+            if row["kind"] != "file":
+                raise InvalidName("only files can be copied")
+            parent_id, parent_parts = self._folder(rec, parent)
+            target = row["name"] if name in (None, "") else name
+            if not isinstance(target, str):
+                raise InvalidName("the name must be text")
+            room = files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec)
+            st, shown = files.copy_file(rec.root, parts, parent_parts, target, (row["dev"], row["ino"]), room=room)
+            new_id = self._register(rec, parent_id, shown, st)
+            found = self.catalog.row(rec, new_id)
+            seq = self._record(journal, self._base("copy", person, found[0], st, shown, created=True,
+                                                   source=fid, new=list(parent_parts) + [shown]))
+        return self._view(rec, new_id, seq=seq, journaled=seq is not None)
+
+    def _register(self, rec: RootRecord, parent_id: str, name: str, st) -> str:  # noqa: ANN001
+        try:
+            return self.catalog.add_entry(rec, parent_id, name, st)
+        except FilesError:
+            log.warning("the catalog could not follow a change; the next scan repairs it")
+            self._sync(rec, parent_id)
+            found = self.catalog.id_by_inode(rec, st.st_dev, st.st_ino)
+            if found is None:
+                raise
+            return found
+
+    # --- journal and undo ---
+
+    def journal(self, rec: RootRecord) -> list[dict]:
+        """The newest changes (newest first) with `undone` and `undoable`; names, no paths."""
+        with self._exclusive(rec) as journal:
+            items = journal.entries()
+        done = {e.get("of") for e in items if e["op"] == "undo"}
+        window = [e for e in items if e["op"] != "undo"][-UNDO_WINDOW:]
+        out = []
+        for e in reversed(window):
+            out.append({"seq": e["seq"], "ts": e.get("ts", 0), "op": e["op"], "kind": e.get("kind", ""),
+                        "id": e.get("id", ""), "name": e.get("name", ""), "from": e.get("frm"),
+                        "undone": e["seq"] in done,
+                        "undoable": e["op"] in UNDOABLE and e["seq"] not in done})
+        return out
+
+    def undo(self, rec: RootRecord, seq: object, person: str) -> dict:
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise NotFound()
+        with self._exclusive(rec) as journal:
+            items = journal.entries()
+            window = [e for e in items if e["op"] != "undo"][-UNDO_WINDOW:]
+            target = next((e for e in window if e["seq"] == seq), None)
+            if target is None:
+                raise NotFound()
+            if any(e["op"] == "undo" and e.get("of") == seq for e in items):
+                raise NotUndoable("already undone")
+            if target["op"] not in UNDOABLE:
+                raise NotUndoable("this change cannot be undone")
+            try:
+                if target["op"] == "label":
+                    view = self._undo_label(rec, target)
+                else:
+                    view = self._undo_move(rec, target)
+            except (KeyError, TypeError, ValueError):
+                raise NotUndoable("the journal entry is damaged") from None
+            line = {"op": "undo", "actor": "person", "person": person, "of": seq, "id": target.get("id", ""),
+                    "kind": target.get("kind", ""), "name": view.get("name", ""), "undid": target["op"]}
+            new_seq = self._record(journal, line)
+        return view | {"seq": new_seq, "journaled": new_seq is not None, "undone_seq": seq}
+
+    def _undo_label(self, rec: RootRecord, target: dict) -> dict:
+        fid = str(target["id"])
+        try:
+            row, _ = self._object(rec, fid, None)
+        except (NotFound, Precondition):
+            raise NotUndoable("the entry changed since") from None
+        if _labels(row) != list(target["labels_new"]):
+            raise NotUndoable("the labels changed since")
+        self.catalog.set_labels(rec, fid, clean_labels(list(target["labels_old"])))
+        return self._view(rec, fid)
+
+    def _undo_move(self, rec: RootRecord, target: dict) -> dict:
+        fid = str(target["id"])
+        dev, ino = int(target["dev"]), int(target["ino"])
+        old, new = [str(x) for x in target["old"]], [str(x) for x in target["new"]]
+        try:
+            row, parts = self._object(rec, fid, None)
+        except (NotFound, Precondition):
+            raise NotUndoable("the entry changed since") from None
+        if list(parts) != new or (row["dev"], row["ino"]) != (dev, ino):
+            raise NotUndoable("the entry was changed or moved since")
+        now = files.info(rec.root, parts, rec.key)
+        if (now.dev, now.ino) != (dev, ino) or (
+                row["kind"] == "file" and (now.size, now.mtime_ns) != (int(target["size"]), int(target["mtime_ns"]))):
+            raise NotUndoable("the entry was changed since")
+        old_parent_parts = tuple(old[:-1])
+        try:
+            parent = files.info(rec.root, old_parent_parts, rec.key)
+        except NotFound:
+            raise NotUndoable("the old folder is gone") from None
+        if parent.kind != "dir" or [parent.dev, parent.ino] != [int(x) for x in target["old_parent"]]:
+            raise NotUndoable("the old folder is not the same any more")
+        height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
+        try:
+            files.rename_entry(rec.root, parts, old_parent_parts, old[-1], (dev, ino),
+                               subtree_depth=height, restore=True)
+        except InvalidName as exc:
+            raise NotUndoable(str(exc)) from None
+        parent_id = "" if not old_parent_parts else self.catalog.id_by_inode(rec, parent.dev, parent.ino)
+        if parent_id is None:
+            self._sync(rec, row["parent"])
+            raise StaleError("the old folder is not in the catalog")
+        try:
+            self.catalog.relocate(rec, fid, parent_id, old[-1])
+        except FilesError:
+            self._sync(rec, row["parent"], parent_id)
+        return self._view(rec, fid)
+
+
+class _St:
+    """The few stat fields `_base` reads, taken from an Entry."""
+
+    def __init__(self, entry: files.Entry) -> None:
+        self.st_dev, self.st_ino, self.st_size, self.st_mtime_ns = entry.dev, entry.ino, entry.size, entry.mtime_ns
+
+
+__all__ = ["Organizer", "Conflict", "QuotaError"]

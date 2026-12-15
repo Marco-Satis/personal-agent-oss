@@ -94,6 +94,13 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/files/search", "session", "files_search"),
     Route("GET", "/api/files/<id>/raw", "session", "files_raw"),          # D2: content, inline only for safe raster images
     Route("GET", "/api/files/<id>/download", "session", "files_download"),  # D2: content, always an attachment
+    Route("POST", "/api/files/<id>/labels", "session", "files_labels"),     # D3: ordering; If-Match, journal, audit
+    Route("POST", "/api/files/<id>/rename", "session", "files_rename"),
+    Route("POST", "/api/files/<id>/move", "session", "files_move"),
+    Route("POST", "/api/files/<id>/copy", "session", "files_copy"),
+    Route("POST", "/api/files/folders", "session", "files_folders"),
+    Route("GET", "/api/files/journal", "session", "files_journal"),
+    Route("POST", "/api/files/journal/<id>/undo", "session", "files_undo"),  # <id> is the journal number
     Route("GET", "/api/events", "session", "events"),
     Route("GET", "/app/*", "static", "app"),
     Route("GET", "/approve/<id>", "own", "approve_page"),

@@ -44,7 +44,9 @@ from .auth import (
 from ..audit import record_approval, record_change
 from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
-from ..files import InvalidName, LimitError, NotFound as FileNotFound, RootError, StaleError
+from ..fileorganize import Organizer
+from ..files import (Conflict, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable, OpError, Precondition,
+                     QuotaError, RootError, StaleError)
 from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
@@ -56,7 +58,7 @@ from ..roles import allowed, may_see_approval
 from . import events as live
 from .filesend import (
     BULK_FILES, BULK_WINDOW_S, CACHE_CONTROL, FILE_CSP, FILE_READS_PER_MINUTE, BulkWatch, TransferGate,
-    classify, content_disposition, etag_header, etag_matches,
+    classify, content_disposition, etag_header, etag_matches, strict_if_match,
 )
 from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
 from .routes import resolve
@@ -173,6 +175,7 @@ class WebState:
         self.file_bulk = BulkWatch()      # a session that reads far too many files (D2)
         self.files_home = Path.home()  # the home folder the file root must lie in (tests set their own)
         self._files: FileService | None = None
+        self._organizer: Organizer | None = None
         self._files_lock = threading.Lock()
         self._mail: object | None = None
         self._mail_lock = threading.Lock()
@@ -193,6 +196,14 @@ class WebState:
                 protected = [p for p in (config.state_dir, config.vault_dir, config.claude_config_dir) if p]
                 self._files = FileService(config.state_dir, self.files_home, protected=protected)
             return self._files
+
+    def file_organizer(self, config) -> Organizer:  # noqa: ANN001 - Config
+        """The one write side of the file area (D3); its lock serializes every ordering change."""
+        service = self.file_service(config)
+        with self._files_lock:
+            if self._organizer is None:
+                self._organizer = Organizer(service)
+            return self._organizer
 
 
 def static_file(dist: Path, rest: str) -> Path | None:
@@ -985,6 +996,145 @@ class WebHandler(Handler):
         self._files_answer(service, rec, lambda: service.search(
             rec, args.get("q", [""])[0], args.get("label", [""])[0], args.get("offset", ["0"])[0],
             args.get("limit", ["200"])[0]))
+
+    # --- ordering (D3): labels, rename, move, folders, copy, journal and undo; no deletion anywhere ---
+
+    def _files_write(self, body: bytes, need_match: bool) -> tuple[FileService, object, dict, str | None] | None:
+        """(service, root record, JSON body, If-Match) or None after an answer was sent.
+
+        Order of the refusals: module off 404, role 403, bad body 400, missing If-Match 428, malformed
+        If-Match 400, no root 404. Session, CSRF, same origin and the write rate limit were applied
+        by `_dispatch` for every POST before this runs.
+        """
+        config = self.agent.config
+        if "files" not in config.modules:
+            self._json(404, {"error": "not found"})
+            return None
+        role = self._role()
+        if not (allowed(role, "files.view", own=False) and allowed(role, "files.organize", own=False)):
+            self._json(403, {"error": "forbidden"})  # D3: no per-person root yet, so owners only
+            return None
+        payload = self._payload(body)
+        if payload is None:
+            self._json(400, {"error": "invalid request"})
+            return None
+        wanted = None
+        if need_match:
+            header = self.headers.get("If-Match")
+            if header is None:
+                self._json(428, {"error": "If-Match is required"})
+                return None
+            wanted = strict_if_match(header)
+            if wanted is None:
+                self._json(400, {"error": "invalid If-Match"})
+                return None
+        service = self.web.file_service(config)
+        rec = service.active(layers.merged_environ(config.state_dir).get("PA_FILES_ROOT"))
+        if rec is None:
+            self._json(404, {"error": "not found"})
+            return None
+        return service, rec, payload, wanted
+
+    def _organize(self, params: dict, body: bytes, op: str, call, *, need_match: bool = True,  # noqa: ANN001
+                  need_id: bool = True, gate: bool = False) -> None:
+        """Run one ordering change and answer; audit line (op, actor, id) only after it succeeded."""
+        context = self._files_write(body, need_match)
+        if context is None:
+            return
+        service, rec, payload, wanted = context
+        fid = params.get("id", "")
+        if need_id and not FILE_ID_RE.fullmatch(fid):
+            self._json(404, {"error": "not found"})
+            return
+        organizer = self.web.file_organizer(self.agent.config)
+        if gate and not self.web.transfers.try_enter():  # a copy reads and writes a whole file
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+            return
+        try:
+            result = call(organizer, rec, fid, payload, wanted)
+        except FileNotFound:
+            self._json(404, {"error": "not found"})
+        except Precondition as exc:
+            extra = {"ETag": etag_header(exc.current)} if exc.current else None
+            self._reply(412, {"error": "changed, reload", "etag": exc.current}, extra=extra)
+        except StaleError:
+            self._json(409, {"error": "changed, reload the folder"})
+        except Conflict as exc:
+            self._json(409, {"error": "name taken", "suggestion": exc.suggestion})
+        except NotUndoable as exc:
+            self._json(409, {"error": "cannot be undone", "reason": str(exc)})
+        except QuotaError:
+            self._json(507, {"error": "the file area is full"})
+        except RootError:
+            self._json(409, {"error": "the file root is not available"})
+        except InvalidName as exc:
+            self._json(400, {"error": "invalid request", "reason": str(exc)})
+        except LimitError as exc:
+            if "busy" in str(exc):
+                self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+            else:
+                self._json(400, {"error": "invalid request", "reason": str(exc)})
+        except OpError:
+            self._json(500, {"error": "the change failed"})
+        else:
+            try:  # ids and fixed words only, never a name (MB621)
+                record_change(self.agent.config.state_dir, person=self.user or "?", actor="person", area="files",
+                              op=op, target=f"file:{result['id']}")
+            except OSError:
+                log.warning("audit line for a file change could not be written")
+            self._json(200, {"root": service.public_root(rec), "entry": result})
+        finally:
+            if gate:
+                self.web.transfers.leave()
+
+    def _web_files_labels(self, params: dict, query: str, body: bytes) -> None:
+        self._organize(params, body, "label", lambda o, rec, fid, data, tag: o.label(
+            rec, fid, data.get("labels"), tag, self.user or "?"))
+
+    def _web_files_rename(self, params: dict, query: str, body: bytes) -> None:
+        self._organize(params, body, "rename", lambda o, rec, fid, data, tag: o.rename(
+            rec, fid, data.get("name"), tag, self.user or "?"))
+
+    def _web_files_move(self, params: dict, query: str, body: bytes) -> None:
+        self._organize(params, body, "move", lambda o, rec, fid, data, tag: o.move(
+            rec, fid, data.get("parent"), tag, self.user or "?"))
+
+    def _web_files_copy(self, params: dict, query: str, body: bytes) -> None:
+        self._organize(params, body, "copy", lambda o, rec, fid, data, tag: o.copy(
+            rec, fid, data.get("parent"), data.get("name"), tag, self.user or "?"), gate=True)
+
+    def _web_files_folders(self, params: dict, query: str, body: bytes) -> None:
+        self._organize(params, body, "mkdir", lambda o, rec, fid, data, tag: o.mkdir(
+            rec, data.get("parent"), data.get("name"), self.user or "?"), need_match=False, need_id=False)
+
+    def _web_files_undo(self, params: dict, query: str, body: bytes) -> None:
+        number = params.get("id", "")
+        self._organize({}, body, "undo", lambda o, rec, fid, data, tag: o.undo(
+            rec, int(number) if number.isdigit() and len(number) < 10 else None, self.user or "?"),
+            need_match=False, need_id=False)
+
+    def _web_files_journal(self, params: dict, query: str, body: bytes) -> None:
+        config = self.agent.config
+        if "files" not in config.modules:
+            self._json(404, {"error": "not found"})
+            return
+        role = self._role()
+        if not (allowed(role, "files.view", own=False) and allowed(role, "files.organize", own=False)):
+            self._json(403, {"error": "forbidden"})
+            return
+        service = self.web.file_service(config)
+        rec = service.active(layers.merged_environ(config.state_dir).get("PA_FILES_ROOT"))
+        if rec is None:
+            self._json(200, {"root": None, "entries": []})
+            return
+        try:
+            entries = self.web.file_organizer(config).journal(rec)
+        except RootError:
+            self._json(409, {"error": "the file root is not available"})
+        except LimitError:
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+        else:
+            self._json(200, {"root": service.public_root(rec), "entries": entries})
 
     # --- file content (D2): raw (inline only for safe raster images) and download (always an attachment) ---
 
