@@ -35,7 +35,8 @@ def input_hash() -> str:
     paths = []
     for name in INPUT_DIRS:
         base = WEB / name
-        paths += [p for p in base.rglob("*") if p.is_file()]
+        # backups (*.bak*, gitignored) are not sources; keep in step with isBackup in manifest.mjs
+        paths += [p for p in base.rglob("*") if p.is_file() and ".bak" not in p.name]
     paths += [WEB / name for name in INPUT_FILES]
     h = hashlib.sha256()
     for rel, path in sorted((p.relative_to(WEB).as_posix(), p) for p in paths):

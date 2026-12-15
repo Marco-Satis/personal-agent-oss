@@ -24,10 +24,13 @@ function walk(dir, skip = () => false) {
 }
 
 // Keep this list in step with INPUTS in tests/test_web_dist.py.
+// Editor and tool backups (*.bak*, gitignored) never belong to the sources: a clean checkout must hash the same.
+const isBackup = (path, name) => name.includes('.bak');
+
 export function inputHash() {
   const files = [
-    ...walk(join(root, 'src')),
-    ...walk(join(root, 'public')),
+    ...walk(join(root, 'src'), isBackup),
+    ...walk(join(root, 'public'), isBackup),
     ...['index.html', 'package.json', 'package-lock.json', 'vite.config.js', 'svelte.config.js'].map((f) => join(root, f)),
   ].map((p) => relative(root, p).split(sep).join('/')).sort();
   const h = createHash('sha256');
