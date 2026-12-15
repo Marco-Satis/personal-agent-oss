@@ -377,7 +377,7 @@ def test_review_highlights_and_good_day(store):
     assert "✓ #1 Angebot" in shown and "★ Kunde war begeistert" in shown and "Guter Tag: Zeit als Paar, Sport" in shown
     # reviews are per person: the other owner has their own
     assert store.review(B) == ([], [])
-    assert store.schema_version() == 2
+    assert store.schema_version() == len(MIGRATIONS)
 
 
 def test_device_cannot_write_a_review(store):

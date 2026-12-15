@@ -243,7 +243,17 @@ before Friday" goes to the assistant as usual:
 /matrix 12 sofort|planen|abgeben|streichen   # Eisenhower: do, plan, hand over, drop
 /rückblick [<highlight>] · /guter tag sport paar …   # evening review: 1-2 highlights, what made a good day
 /inbox|/später|/einkauf|/freude [privat] [<text>]    # show a list, or add to it
+/wartet 12 auf <who> [bis 20.12.]   # item 12 waits for someone or something, optionally until a date
+/wartet 12 aus                      # clear the waiting note
+/übertrag                           # carry your open focus items over to the next day
 ```
+
+A waiting item stays on the list and still counts toward the limit of three. The focus view, the morning
+brief and the evening update show it with its date; once the date has passed it is marked as overdue.
+In the evening update the open focus items of today (or earlier) move to the next day, nothing is deleted,
+and, if a vault exists, a short day note (done items, highlights, carried-over items) is written to
+`outputs/tag-<day>.md`. Private items are only counted there, never listed. The web app shows the waiting
+note and the overdue mark, it does not edit them.
 
 English words work too (`/focus`, `/done`, `/drop`, `/later`, `/shopping`, `/joy`, `shared`, `private`).
 The assistant works on the same lists through its own tool (`mcp__pa__focus`): it can show, add, move,

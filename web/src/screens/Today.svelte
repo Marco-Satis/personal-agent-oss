@@ -27,6 +27,12 @@
   const own = $derived(lists.find((l) => l.kind === 'own'));
   const others = $derived(lists.filter((l) => l.kind !== 'own'));
   const doneCount = (l) => l.items.filter((i) => i.done).length;
+  // "2026-12-20" -> "20.12." (with the year when it is not this year)
+  function dateText(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+    if (!m) return iso || '';
+    return `${m[3]}.${m[2]}.` + (Number(m[1]) === new Date().getFullYear() ? '' : m[1]);
+  }
   const inbox = $derived(today?.focus?.inbox ?? []);
   const joy = $derived(today?.focus?.joy ?? []);
   const pending = $derived(approvals && !approvalsError ? approvals.length : (today?.approvals_pending ?? 0));
@@ -383,7 +389,15 @@
     {:else}
       <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
     {/if}
-    <span class="t">{#if item.done}<span class="sr">Erledigt: </span>{/if}{item.text}</span>
+    <span class="tbox">
+      <span class="t">{#if item.done}<span class="sr">Erledigt: </span>{/if}{item.text}</span>
+      {#if item.waiting && !item.done}
+        <span class="wait" class:late={item.waiting.overdue}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span>Wartet auf {item.waiting.for}{#if item.waiting.until}{' '}<span class="nw">· bis {dateText(item.waiting.until)}</span>{/if}{#if item.waiting.overdue}{' '}<span class="nw">· <strong>überfällig</strong></span>{/if}</span>
+        </span>
+      {/if}
+    </span>
   </li>
 {/snippet}
 

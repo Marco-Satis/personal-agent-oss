@@ -296,3 +296,26 @@ def test_a_second_person_acts_under_their_own_id(app):
     anna = {"Cookie": jar(h2), "X-CSRF-Token": body["csrf"]}
     assert call(base + "/api/focus/%d/done" % item.id, "POST", {}, anna)[0] == 403
     assert store.items(ME, "focus")[0].status == "open"
+
+
+def test_the_today_view_carries_waiting_and_overdue_only_for_waiting_open_items(app):
+    from datetime import date, timedelta
+
+    _, base, config, session = app
+    store = FocusStore(config.state_dir)
+    gone, _ = store.add(ME, "fertig", "focus")
+    store.set_waiting(ME, gone.id, "X", None)
+    store.complete(ME, gone.id)
+    plain, _ = store.add(ME, "ohne Warten", "focus")
+    late, _ = store.add(ME, "Angebot", "focus")
+    soon, _ = store.add(ME, "Rückruf", "focus")
+    today = date.today()
+    store.set_waiting(ME, late.id, "Müller", (today - timedelta(days=2)).isoformat())
+    store.set_waiting(ME, soon.id, "Amt", (today + timedelta(days=3)).isoformat())
+    code, _, body = call(base + "/api/today", "GET", None, session)
+    assert code == 200
+    items = {i["id"]: i for entry in body["focus"]["lists"] if entry["kind"] == "own" for i in entry["items"]}
+    assert "waiting" not in items[plain.id] and "waiting" not in items[gone.id]  # old shape stays for the rest
+    assert items[late.id]["waiting"] == {"for": "Müller", "until": (today - timedelta(days=2)).isoformat(),
+                                         "overdue": True}
+    assert items[soon.id]["waiting"]["overdue"] is False and items[soon.id]["waiting"]["for"] == "Amt"

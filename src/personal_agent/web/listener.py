@@ -676,8 +676,17 @@ class WebHandler(Handler):
         store = FocusStore(config.state_dir)
         midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
+        today_iso = datetime.now().date().isoformat()
+
+        def row(i) -> dict:
+            out = {"id": i.id, "text": i.text[:300], "done": i.status == "done"}
+            if i.waiting_for and i.status == "open":  # J3: absent when the item is not waiting (backwards compatible)
+                out["waiting"] = {"for": i.waiting_for[:100], "until": i.waiting_until,
+                                  "overdue": bool(i.waiting_until and i.waiting_until < today_iso)}
+            return out
+
         def rows(items: list) -> list[dict]:
-            return [{"id": i.id, "text": i.text[:300], "done": i.status == "done"} for i in items]
+            return [row(i) for i in items]
 
         try:
             lists = []

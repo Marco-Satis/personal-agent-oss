@@ -7,7 +7,10 @@ shopping list and a joy island. The rules live here, in code, not in a prompt:
 1. At most MAX_FOCUS open focus items per list (person or "shared"); a fourth goes to "later".
 2. A private item is visible and editable for its owner only, whatever their role.
 3. Done items stay (status "done" with a time), so the evening review can show them;
-   "drop" marks an item as dropped, nothing is ever deleted here.
+   "drop" marks an item as dropped, nothing is ever deleted here. A focus item can carry
+   "waiting for <who or what> [until <date>]": it stays on the list and still counts to the three.
+   The evening carry-over moves open focus items that stand for today or earlier to the next day
+   (field "day"); nothing is deleted or dropped by it.
 4. The assistant changes lists only through the focus tool of the approval broker (add, move,
    done, drop, matrix, highlight, good day): on the person's own and the shared lists without a
    prompt (a turn with vault notes, a skill or helper output always asks), on any other list only after
@@ -30,7 +33,7 @@ import sqlite3
 import stat
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -85,7 +88,13 @@ MIGRATIONS = (
         PRIMARY KEY (owner, day)
     );
     """,
+    # 3: "waiting for <who or what> [until <ISO date>]" on an item (J3, MB356 1b).
+    """
+    ALTER TABLE items ADD COLUMN waiting_for TEXT;
+    ALTER TABLE items ADD COLUMN waiting_until TEXT;
+    """,
 )
+MAX_WAITING = 100
 MAX_HIGHLIGHTS = 2
 # What makes a good day (the agency's answer, 16.11.2026): basics, time as a couple, time alone,
 # sport, balance, progress at work.
@@ -117,6 +126,38 @@ class Item:
     created_by: str
     created_at: float
     done_at: float | None
+    waiting_for: str | None = None
+    waiting_until: str | None = None  # ISO date or None
+
+
+_UNTIL_ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+_UNTIL_DE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(?:(\d{4}))?")
+_PAST_WINDOW_DAYS = 60  # a yearless date this far back or less is meant as overdue, further back as next year
+
+
+def parse_until(raw: str, today: date) -> str:
+    """A date as ISO "YYYY-MM-DD", "TT.MM." or "TT.MM.JJJJ"; returns the ISO form, anything else is refused.
+
+    Without a year the date is this year's; one more than 60 days in the past means next year
+    (typed on 28 December, "05.01." is January). A date a few days back stays and shows as overdue.
+    """
+    text = (raw or "").strip()
+    try:
+        match = _UNTIL_ISO.fullmatch(text)
+        if match:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3))).isoformat()
+        match = _UNTIL_DE.fullmatch(text)
+        if match:
+            day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
+            if year:
+                return date(int(year), month, day).isoformat()
+            found = date(today.year, month, day)
+            if (today - found).days > _PAST_WINDOW_DAYS:
+                found = date(today.year + 1, month, day)
+            return found.isoformat()
+    except ValueError:
+        pass
+    raise FocusError("date as YYYY-MM-DD or DD.MM.")
 
 
 def clean(text: str) -> str:
@@ -316,6 +357,52 @@ class FocusStore:
             conn.execute("UPDATE items SET list = ?, owner = ? WHERE id = ?", (list_name, new_owner, item_id))
         return self._change(person, item_id, apply)
 
+    def set_waiting(self, person: Person, item_id: int, who: str | None, until: str | None) -> Item:
+        """Mark an open focus item as waiting for someone or something (until an ISO date), or clear it (None).
+
+        The item keeps its list, its place and its count towards the three open focus items.
+        """
+        if who is not None:
+            who = clean(who)
+            if len(who) > MAX_WAITING:
+                raise FocusError(f"waiting-for longer than {MAX_WAITING} characters")
+        else:
+            until = None
+
+        def apply(conn: sqlite3.Connection, item: Item) -> None:
+            if item.status != "open":
+                raise FocusError(f"#{item_id} is already {item.status}")
+            if who is not None and item.list != "focus":
+                raise FocusError("only focus items can wait")
+            conn.execute("UPDATE items SET waiting_for = ?, waiting_until = ? WHERE id = ?", (who, until, item_id))
+        return self._change(person, item_id, apply)
+
+    def carry_over(self, person: Person) -> list[Item]:
+        """Move the person's open focus items (own list and the shared one) that stand for today or earlier to
+        tomorrow. Only the field "day" changes: nothing is deleted, dropped or moved to another list, done items
+        stay. Running it twice on one day carries nothing the second time."""
+        if not allowed(person.role, "focus.edit_own"):
+            raise FocusError("your role may not change this list")
+        today = self.day_of()
+        tomorrow = (datetime.fromtimestamp(self.clock()).date() + timedelta(days=1)).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM items WHERE list = 'focus' AND status = 'open' AND owner IN (?, ?)"
+                " AND (day IS NULL OR day <= ?) AND (visibility = 'team' OR owner = ?) ORDER BY id",
+                (person.id, SHARED, today, person.id))]
+            for item_id in ids:
+                conn.execute("UPDATE items SET day = ? WHERE id = ?", (tomorrow, item_id))
+            conn.execute("COMMIT")
+            return [self._get(conn, i) for i in ids]
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     # --- reads --------------------------------------------------------------------
 
     def items(self, person: Person, list_name: str, *, owner: str | None = None,
@@ -469,19 +556,21 @@ def _json_list(raw: object) -> list[str]:
 
 def _item(row: sqlite3.Row) -> Item:
     return Item(row["id"], row["text"], row["list"], row["owner"], row["visibility"], row["status"],
-                row["day"], row["created_by"], row["created_at"], row["done_at"])
+                row["day"], row["created_by"], row["created_at"], row["done_at"],
+                row["waiting_for"], row["waiting_until"])
 
 
 # --- tier-1 commands ---------------------------------------------------------------
 
 @dataclass(frozen=True)
 class FocusCommand:
-    kind: str           # show, add, done, drop, move, usage
+    kind: str           # show, add, done, drop, move, wait, wait_clear, carry, usage
     list: str = ""
     arg: str = ""
     shared: bool = False
     private: bool = False
     item_id: int = 0
+    until: str = ""     # "wait": the raw date text, checked by the service (it knows today)
 
 
 LIST_WORDS = {
@@ -505,6 +594,10 @@ QUADRANTS = {
     "streichen": (False, False), "delete": (False, False),
 }
 QUADRANT_KEYS = {(True, True): "q_do", (False, True): "q_plan", (True, False): "q_delegate", (False, False): "q_drop"}
+WAIT_WORDS = ("wartet", "waiting")
+CARRY_WORDS = ("übertrag", "uebertrag", "carry")
+_WAIT_ON = re.compile(r"#?(\d{1,9})\s+(.+)", re.S)
+_WAIT_UNTIL = re.compile(r"(?:^|\s+)(?:bis|until)(?:\s+|$)", re.I)
 DONE_WORDS = ("erledigt", "done")
 DROP_WORDS = ("verwerfen", "drop")
 SHARED_WORDS = ("gemeinsam", "shared")
@@ -544,6 +637,23 @@ def parse_focus_command(text: str) -> FocusCommand | None:
         if not match or match.group(2).lower() not in QUADRANTS:
             return FocusCommand("matrix_usage")
         return FocusCommand("matrix", arg=match.group(2).lower(), item_id=int(match.group(1)))
+    if word in CARRY_WORDS:
+        return FocusCommand("carry") if not rest else FocusCommand("carry_usage")
+    if word in WAIT_WORDS:
+        match = _WAIT_ON.fullmatch(rest)
+        if not match:
+            return FocusCommand("wait_usage")
+        item_id, tail = int(match.group(1)), match.group(2).strip()
+        if tail.lower() in ("aus", "off", "clear"):
+            return FocusCommand("wait_clear", item_id=item_id)
+        on = re.fullmatch(r"(?:auf|for)\s+(.+)", tail, re.I | re.S)
+        if not on:
+            return FocusCommand("wait_usage")
+        parts = _WAIT_UNTIL.split(on.group(1).strip())
+        if len(parts) > 2 or not parts[0].strip() or (len(parts) == 2 and not parts[1].strip()):
+            return FocusCommand("wait_usage")
+        return FocusCommand("wait", arg=parts[0].strip(), item_id=item_id,
+                            until=parts[1].strip() if len(parts) == 2 else "")
     if word in DONE_WORDS or word in DROP_WORDS:
         match = _ID.fullmatch(rest)
         if not match:
@@ -642,6 +752,13 @@ TEXTS = {
         "matrix_usage": "usage: /matrix <n> sofort|planen|abgeben|streichen (Eisenhower)",
         "matrix_set": "#{id}: {quadrant}",
         "q_do": "do now", "q_plan": "plan", "q_delegate": "hand over", "q_drop": "drop",
+        "wait_usage": "usage: /wartet <n> auf <who or what> [bis <date>] · /wartet <n> aus (date: YYYY-MM-DD or DD.MM.)",
+        "carry_usage": "usage: /übertrag (no further words)",
+        "waiting": "waiting for {who}", "waiting_until": "waiting for {who} until {date}",
+        "overdue": "overdue", "wait_set": "#{id}: {waiting}", "wait_cleared": "#{id}: no longer waiting",
+        "carried": "Carried to tomorrow: {items}", "carried_none": "Nothing to carry over",
+        "note_title": "Day note {day}", "note_done": "Done", "note_highlights": "Highlights",
+        "note_carried": "Carried to tomorrow", "note_private": "(+{n} private, not listed)",
     },
     "de": {
         "focus": "Fokus", "inbox": "Inbox", "later": "Später", "shopping": "Einkaufsliste", "joy": "Freudeinsel",
@@ -665,6 +782,14 @@ TEXTS = {
         "matrix_usage": "So geht es: /matrix <n> sofort|planen|abgeben|streichen (Eisenhower)",
         "matrix_set": "#{id}: {quadrant}",
         "q_do": "sofort", "q_plan": "planen", "q_delegate": "abgeben", "q_drop": "streichen",
+        "wait_usage": "So geht es: /wartet <n> auf <wen oder was> [bis <Datum>] · /wartet <n> aus "
+                      "(Datum: JJJJ-MM-TT oder TT.MM.)",
+        "carry_usage": "So geht es: /übertrag (ohne weitere Wörter)",
+        "waiting": "wartet auf {who}", "waiting_until": "wartet auf {who} bis {date}",
+        "overdue": "überfällig", "wait_set": "#{id}: {waiting}", "wait_cleared": "#{id}: wartet nicht mehr",
+        "carried": "Auf morgen übertragen: {items}", "carried_none": "Nichts zu übertragen",
+        "note_title": "Tagesnotiz {day}", "note_done": "Erledigt", "note_highlights": "Highlights",
+        "note_carried": "Auf morgen übertragen", "note_private": "(+{n} privat, nicht aufgeführt)",
     },
 }
 
@@ -689,10 +814,10 @@ class FocusService:
         another person's list needs the person's approval. Unknown or invisible items count
         as not own, so the asking path gives the usual "no item" answer.
         """
-        if cmd.kind in ("show", "usage"):
+        if cmd.kind in ("show", "usage", "wait_usage", "carry_usage"):
             return True
-        if cmd.kind in ("add", "review", "good_day"):
-            return True  # never names another owner; reviews are the person's own
+        if cmd.kind in ("add", "review", "good_day", "carry"):
+            return True  # never names another owner; reviews are the person's own; carry-over takes own and shared
         owner = self.store.owner_of(self.person, cmd.item_id)
         return owner in (self.person.id, SHARED)
 
@@ -728,6 +853,18 @@ class FocusService:
             return t["good_usage"], None
         if cmd.kind == "matrix_usage":
             return t["matrix_usage"], None
+        if cmd.kind in ("wait_usage", "carry_usage"):
+            return t[cmd.kind], None
+        if cmd.kind == "wait":
+            until = parse_until(cmd.until, self._today()) if cmd.until else None
+            item = store.set_waiting(person, cmd.item_id, cmd.arg, until)
+            return t["wait_set"].format(id=item.id, waiting=self._waiting(item)), f"item:{item.id}"
+        if cmd.kind == "wait_clear":
+            item = store.set_waiting(person, cmd.item_id, None, None)
+            return t["wait_cleared"].format(id=item.id), f"item:{item.id}"
+        if cmd.kind == "carry":
+            carried = self.carry_over(source)
+            return (t["carried"].format(items=self._items_text(carried)) if carried else t["carried_none"]), None
         if cmd.kind == "matrix":
             urgent, important = QUADRANTS[cmd.arg]
             item = store.set_matrix(person, cmd.item_id, urgent, important)
@@ -760,6 +897,65 @@ class FocusService:
             return self._board(), None
         return self._render(t[cmd.list], store.items(person, cmd.list)), None
 
+    def _today(self) -> date:
+        return datetime.fromtimestamp(self.store.clock()).date()
+
+    def _date_text(self, iso: str) -> str:
+        """The date as the person reads it: DD.MM. (with the year when it is not this year) in German, ISO in English."""
+        if self.t is not TEXTS["de"]:
+            return iso
+        try:
+            d = date.fromisoformat(iso)
+        except ValueError:
+            return iso
+        return f"{d.day:02d}.{d.month:02d}." + ("" if d.year == self._today().year else str(d.year))
+
+    def _waiting(self, item: Item) -> str:
+        """"waiting for X until D" with the word "overdue" when D is before today; "" when the item is not waiting."""
+        if not item.waiting_for:
+            return ""
+        t = self.t
+        if not item.waiting_until:
+            return t["waiting"].format(who=item.waiting_for)
+        text = t["waiting_until"].format(who=item.waiting_for, date=self._date_text(item.waiting_until))
+        return f"{text} ⚠ {t['overdue']}" if item.waiting_until < self._today().isoformat() else text
+
+    def _suffix(self, item: Item) -> str:
+        waiting = self._waiting(item)
+        return f" ⏳ {waiting}" if waiting else ""
+
+    def _items_text(self, items: list[Item]) -> str:
+        return "; ".join(f"#{i.id} {i.text}{self._suffix(i)}" for i in items)
+
+    def carry_over(self, source: str | None = None) -> list[Item]:
+        """Carry the open focus items of today or earlier to tomorrow (own and shared list); one audit line each."""
+        carried = self.store.carry_over(self.person)
+        for item in carried:
+            self._audit("carry", f"item:{item.id}", source)
+        return carried
+
+    def day_note(self, carried: list[Item]) -> tuple[str, str]:
+        """(file name, markdown) of the day note: done today, highlights and the carry-over. No model.
+
+        Private items are counted, never listed: the vault is shared by everybody of an installation.
+        """
+        t, person = self.t, self.person
+        day = self.store.day_of()
+        done = self.store.done_since(person, self._midnight())
+        highlights, _good = self.store.review(person)
+        lines = [f"# {t['note_title'].format(day=day)}", "", f"## {t['note_done']}"]
+
+        def listed(items: list[Item], show_waiting: bool) -> list[str]:
+            public = [i for i in items if i.visibility != "private"]
+            out = [f"- #{i.id} {i.text}" + (self._suffix(i) if show_waiting else "") for i in public] or [f"- {t['empty']}"]
+            hidden = len(items) - len(public)
+            return out + ([f"- {t['note_private'].format(n=hidden)}"] if hidden else [])
+
+        lines += listed(done, False)
+        lines += ["", f"## {t['note_highlights']}"] + ([f"- {h}" for h in highlights] or [f"- {t['empty']}"])
+        lines += ["", f"## {t['note_carried']}"] + listed(carried, True)
+        return f"tag-{day}.md", "\n".join(lines) + "\n"
+
     def _midnight(self) -> float:
         now = datetime.fromtimestamp(self.store.clock())
         return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -789,7 +985,7 @@ class FocusService:
                                           shopping=len(shopping))
         lines = []
         for title, items in ((f"{t['focus']} · {t['you']}", own), (f"{t['focus']} · {t['shared']}", shared)):
-            lines.append(f"{title}: " + ("; ".join(f"#{i.id} {i.text}" for i in items) or t["empty"]))
+            lines.append(f"{title}: " + (self._items_text(items) or t["empty"]))
         if joy:
             lines.append(t["joy_today"].format(text=joy[0].text))
         return counts, lines
@@ -804,7 +1000,8 @@ class FocusService:
             order = ["q_do", "q_plan", "q_delegate", "q_drop"]
             placed = [(store.matrix_of(i.id), i) for i in still]
             placed.sort(key=lambda pair: order.index(QUADRANT_KEYS[pair[0]]) if pair[0] else len(order))
-            shown = [f"#{i.id} {i.text}" + (f" ({t[QUADRANT_KEYS[m]]})" if m else "") for m, i in placed]
+            shown = [f"#{i.id} {i.text}" + (f" ({t[QUADRANT_KEYS[m]]})" if m else "") + self._suffix(i)
+                     for m, i in placed]
             lines.append(t["evening_open"].format(items="; ".join(shown)))
         lines.append(t["evening_hint"])
         return lines
@@ -831,11 +1028,11 @@ class FocusService:
         for item in items:
             mark = "✓" if item.status == "done" else "·"
             lock = " 🔒" if item.visibility == "private" else ""
-            lines.append(f"  {mark} #{item.id} {item.text}{lock}")
+            lines.append(f"  {mark} #{item.id} {item.text}{lock}{self._suffix(item) if item.status == 'open' else ''}")
         return "\n".join(lines)
 
 
 __all__ = [
     "DB_FILE", "GOOD_DAY", "MAX_FOCUS", "MAX_HIGHLIGHTS", "OWNER_ID", "SHARED", "FocusCommand", "FocusError", "FocusService", "FocusStore", "Item",
-    "Person", "parse_focus_command", "tool_command",
+    "Person", "parse_focus_command", "parse_until", "tool_command",
 ]

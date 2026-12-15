@@ -145,7 +145,11 @@ def weekly_lines(snap: Snapshot, week_start: float, language: str = "en") -> lis
 
 
 def focus_evening_lines(config: "Config", now: float) -> list[str]:
-    """The evening part of the focus lists (done today, still open, how to review); never creates the db."""
+    """The evening part of the focus lists (done today, still open, carry-over, how to review).
+
+    Never creates the db. The evening is also when open focus items of today or earlier move to the next day
+    (only the field "day", nothing is deleted) and when the day note lands in the vault (outputs/tag-<day>.md).
+    """
     if "focus" not in getattr(config, "modules", ()):
         return []
     try:
@@ -153,11 +157,30 @@ def focus_evening_lines(config: "Config", now: float) -> list[str]:
 
         if not (Path(config.state_dir) / DB_FILE).is_file():
             return []
-        return FocusService(FocusStore(config.state_dir, clock=lambda: now), Person(OWNER_ID),
-                            config.language).evening_lines()
+        service = FocusService(FocusStore(config.state_dir, clock=lambda: now), Person(OWNER_ID), config.language)
+        lines = service.evening_lines()
+        carried = service.carry_over()
+        if carried:
+            lines.insert(len(lines) - 1, service.t["carried"].format(items=service._items_text(carried)))
+        _write_day_note(config, service, carried)
+        return lines
     except Exception as exc:  # noqa: BLE001 - an update never fails because of the lists
         log.warning("rhythm: focus lists unreadable (%s)", type(exc).__name__)
         return []
+
+
+def _write_day_note(config: "Config", service, carried: list) -> None:
+    """The day note into the vault when one exists; never creates the vault, never fails the update."""
+    try:
+        from .vault import Vault
+
+        vault = Vault(config.vault_path, config.language)
+        if not vault.root.is_dir():
+            return
+        name, text = service.day_note(carried)
+        vault.write_output(name, text)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("rhythm: day note not written (%s)", type(exc).__name__)
 
 
 class RhythmScheduler:

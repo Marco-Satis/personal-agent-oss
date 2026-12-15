@@ -117,6 +117,12 @@ button { cursor: pointer; }
 .task.done .mark svg { opacity: 1; }
 .task.done .t { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--border-strong); }
 .t { overflow-wrap: anywhere; }
+.tbox { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.wait { display: flex; align-items: flex-start; gap: 6px; font-size: 14px; font-weight: 400; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+.wait svg { flex: none; width: 15px; height: 15px; margin-top: 2px; }
+.wait .nw { white-space: nowrap; }
+.wait.late { color: var(--signal); font-weight: 500; }
+.wait.late strong { font-weight: 700; }
 
 .empty { color: var(--muted); font-size: 15px; padding: 8px 0; }
 

@@ -336,6 +336,19 @@ outside service, and it runs unattended. Hence:
   Downtime past the grace window means no post that day and no catch-up. The state folder must be a real
   directory owned by the user and not writable by others.
 
+### 3c-2. Waiting items and evening carry-over (focus lists)
+
+- A focus item can carry a note "waiting for <who or what> [until <date>]". It stays on the list and
+  counts toward the limit of three open items. The text is clipped, normalised like any item text and shown
+  as data; it never triggers an action. Dates are ISO or `DD.MM.`; a date in the past marks the item as
+  overdue in the focus view, the brief and the evening update.
+- The shortcuts `/wartet` and `/übertrag` need the leading slash, are answered without a model and run
+  with the rights of the caller. The audit log gets operation, kind and item ids, never the item text.
+- The evening update moves the caller's open focus items of today or earlier to the next day (field
+  `day`). Nothing is deleted. If a vault exists, a day note `outputs/tag-<day>.md` lists done items,
+  highlights and carried-over items; it is never created without a vault, and private items are only
+  counted. The web app displays the waiting state and has no write path for it.
+
 ### 3d. Tasks and helpers
 
 The person hands work to the assistant in the chat (`task [@domain] <text>`); a helper does it in the

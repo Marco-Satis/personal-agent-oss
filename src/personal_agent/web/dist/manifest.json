@@ -1,7 +1,7 @@
 {
   "version": 1,
   "entry": "index.html",
-  "input_hash": "6ed91ef176e72cc1de4541431d62b51f3f42ca516731c626699bddef9c0f411d",
+  "input_hash": "e9584cd18fdb96537f002087ab4daa4c2a2dbc59efccba2c0462e8afa465be54",
   "files": {
     "OFL-HankenGrotesk.txt": {
       "sha256": "f45f60ca871850c58d8dc9c973bd6fcad40c137e9d037172b961e8ca68c87ef7",
@@ -15,16 +15,16 @@
       "sha256": "e9201eddf1d41d0b62253295d869ce3cf65768f7102b797f02c7f8c876b4a9d5",
       "size": 34704
     },
-    "assets/index-DynX2RsE.js": {
-      "sha256": "4361dcecfc4558880b868f6e4bd61c0be16709ede72ee77e4fb6298717f843f0",
-      "size": 136832
+    "assets/index-ClUcC6eH.js": {
+      "sha256": "8b314f13756e0af515a0cc92223acce83e40007d015bb9c9091850412cfc9d8a",
+      "size": 137887
     },
-    "assets/style-BguaJqGH.css": {
-      "sha256": "f6009d7fe280ebd5b78ab63ff15945a3b657e7e506f892ca9051ca97d1f5ff00",
-      "size": 26538
+    "assets/style-SL5WWuad.css": {
+      "sha256": "c34638a9d32db5e976c3276e1c577177b1da203da5e829330ccdaa814433a2b9",
+      "size": 26906
     },
     "index.html": {
-      "sha256": "e216337940cddfc40b1838390e15c344e218acd2f228a2f3999a149e390339aa",
+      "sha256": "db8c894468c374910de5e534e502b5031c1b04d48bec7cd6c7fb99645bc1a920",
       "size": 1288
     },
     "sw.js": {
