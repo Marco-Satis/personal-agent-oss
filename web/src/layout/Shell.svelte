@@ -5,6 +5,7 @@
   import { theme, setTheme } from '../lib/theme.svelte.js';
   import { BRAND } from '../lib/brand.js';
   import OrbStage from './OrbStage.svelte';
+  import FeedbackDialog from '../components/FeedbackDialog.svelte';
 
   let { signedIn = false, children } = $props();
 
@@ -15,6 +16,7 @@
   ];
   const initial = $derived((session.user || '?').slice(0, 1).toUpperCase());
   const nav = ROUTES.filter((r) => r.enabled);
+  let feedbackOpen = $state(false);
 </script>
 
 <div class="page">
@@ -53,8 +55,12 @@
         {#each nav as r (r.id)}
           <a href={`#/${r.id}`} aria-current={router.id === r.id ? 'page' : undefined}>{r.label}</a>
         {/each}
+        <button type="button" onclick={() => (feedbackOpen = true)}>Feedback</button>
         <button type="button" onclick={logout}>Abmelden</button>
       </nav>
     </footer>
+    {#if feedbackOpen}
+      <FeedbackDialog onclose={() => (feedbackOpen = false)} />
+    {/if}
   {/if}
 </div>

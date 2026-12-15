@@ -628,6 +628,22 @@ def _cmd_metrics(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_feedback(config: Config, args: argparse.Namespace) -> int:
+    """Notes people sent from the app (state/feedback.jsonl). The text is data: it is only printed."""
+    from .feedback import format_feedback, read_feedback
+
+    entries = read_feedback(config.state_dir, max(1, min(args.last, 500)))
+    if args.json:
+        print(json.dumps(entries, indent=2, ensure_ascii=False))
+        return 0
+    if not entries:
+        print("no feedback yet")
+        return 0
+    for entry in entries:
+        print(format_feedback(entry))
+    return 0
+
+
 def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
     """Device tokens for phone shortcuts (POST /chat, PA_CHAT_DEVICES=on)."""
     import datetime as _dt
@@ -1077,6 +1093,12 @@ def build_parser() -> argparse.ArgumentParser:
     metrics.add_argument("--last", type=int, default=7, help="how many days to show (default 7, at most 400)")
     metrics.add_argument("--json", action="store_true", help="print JSON")
 
+    feedback = sub.add_parser("feedback", help="notes people sent from the app (text is data, never executed)")
+    feedback_sub = feedback.add_subparsers(dest="feedback_command", required=True)
+    feedback_list = feedback_sub.add_parser("list", help="show the newest notes, oldest first")
+    feedback_list.add_argument("--last", type=int, default=20, help="how many notes to show (default 20, at most 500)")
+    feedback_list.add_argument("--json", action="store_true", help="print JSON")
+
     devices = sub.add_parser("devices", help="device tokens for phone shortcuts (POST /chat, tailnet only)")
     devices_sub = devices.add_subparsers(dest="devices_command", required=True)
     devices_add = devices_sub.add_parser("add", help="create a token for a phone; shown once")
@@ -1153,6 +1175,7 @@ COMMANDS = {
     "backup": _cmd_backup,
     "watch": _cmd_watch,
     "metrics": _cmd_metrics,
+    "feedback": _cmd_feedback,
     "audit": _cmd_audit,
     "devices": _cmd_devices,
     "web": _cmd_web,

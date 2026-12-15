@@ -64,6 +64,7 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/approvals", "session", "approvals"),
     Route("POST", "/api/approvals/<id>", "session", "approval_decide"),  # level 3 asks for "confirm" itself
     Route("POST", "/api/focus", "session", "focus_add"),
+    Route("POST", "/api/feedback", "session", "feedback"),
     Route("POST", "/api/focus/<id>/done", "session", "focus_done"),
     Route("POST", "/api/focus/<id>/move", "session", "focus_move"),
     Route("POST", "/api/focus/<id>/drop", "confirm", "focus_drop"),  # dropping is deleting: a fresh factor (B2)

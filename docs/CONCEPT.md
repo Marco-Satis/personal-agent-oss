@@ -622,6 +622,11 @@ servers. Discord keeps counts by default.
   `state/metrics.jsonl` (serve's RSS and CPU time from `/proc/<pid>/status` and `stat` only, size of the state
   folder, free disk space, spend ledger, mail account counts), written from the existing session-watch beat, newest
   400 lines kept. No contents, no environment, no network; `personal-agent metrics` reads it.
+- Feedback from the app is a note to the operator, not input for the agent (`feedback.py`): `POST /api/feedback`
+  (signed-in session, CSRF, narrow rate-limit bucket, action `feedback.send` for every role) stores a cleaned text
+  of at most 2000 characters and one of three categories in `state/feedback.jsonl` (0600, newest 500). The audit
+  line and the operator push carry no text; nothing is sent to a model; `personal-agent feedback list` prints the
+  notes as plain data.
 - Telegram needs no inbound port: `serve` polls `api.telegram.org` over outbound HTTPS (3g).
 
 ### 6. Secrets

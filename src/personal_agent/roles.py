@@ -52,6 +52,8 @@ PERMISSIONS: dict[str, dict[Role, object]] = {
     "files.roots_edit":      {Role.OWNER: True},
     # the roadmap shows the operator's own project overview: never to another role or a tenant (R1)
     "roadmap.view":          {Role.OWNER: True},
+    # every signed-in person may tell the operator what works and what does not (F1); the text goes to a file only
+    "feedback.send":         {Role.OWNER: True, Role.OFFICE: True, Role.EMPLOYEE: True, Role.DEVICE: True},
 }
 
 PASSKEY_ACTIONS = frozenset({"approve.level3", "payee.trust", "settings.edit", "people.manage", "files.purge",

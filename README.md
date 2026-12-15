@@ -1136,6 +1136,20 @@ personal-agent metrics            # latest line and the last 7 days
 personal-agent metrics --last 30 --json
 ```
 
+### Feedback from the app
+
+Every signed-in person has a small "Feedback" button in the app: a category (error, wish, praise) and a text of up
+to 2000 characters. `POST /api/feedback` needs the signed-in session and its CSRF token, shares the narrow rate-limit
+bucket of the sensitive writes and removes control and invisible characters. The note lands in
+`state/feedback.jsonl` (0600, newest 500 notes); the audit line names the person and a note id but not the text, and
+the operator gets one push, "New feedback (category)", without the text. The text is never sent to a model or to any
+third party and is shown only as plain text.
+
+```bash
+personal-agent feedback list            # newest 20 notes, oldest first
+personal-agent feedback list --last 100 --json
+```
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status

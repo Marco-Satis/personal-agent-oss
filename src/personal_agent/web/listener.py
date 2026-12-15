@@ -41,6 +41,7 @@ from .auth import (
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
+from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
 from ..files import InvalidName, LimitError, NotFound as FileNotFound, RootError, StaleError
 from ..focus import (
@@ -144,7 +145,7 @@ def cookie(name: str, value: str, max_age: int) -> str:
 
 # Writing routes with the narrower bucket: dropping an entry, settings and everything that holds secrets (MB621).
 SENSITIVE_WRITES = frozenset({"focus_drop", "settings_put", "secret_put", "secret_delete", "mail_accounts_put",
-                              "mail_accounts_delete"})
+                              "mail_accounts_delete", "feedback"})
 
 
 class WebState:
@@ -376,12 +377,12 @@ class WebHandler(Handler):
     def _rate_limited(self, wait_s: int) -> None:
         self._reply(429, {"error": "rate limited", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
 
-    def _notice(self, text: str) -> None:
+    def _notice(self, text: str, key: str | None = None) -> None:
         notifier = self.agent.notifier
         if notifier is None:
             return
         try:
-            notifier.send("security", lambda _target: text)  # own kind, ntfy by default (MB412)
+            notifier.send("security", lambda _target: text, key=key)  # own kind, ntfy by default (MB412)
         except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in
             log.warning("sign-in notice failed: %s", type(exc).__name__)
 
@@ -527,6 +528,36 @@ class WebHandler(Handler):
         if report_landed and service.landed is not None:  # what the write transaction decided, not a count before it
             answer["landed"] = service.landed
         self._json(200, answer)
+
+    def _web_feedback(self, params: dict, query: str, body: bytes) -> None:
+        """POST: one feedback note to the operator (F1). The text goes into a 0600 file and nowhere else:
+        not into the audit line, not into the notice, never to a model."""
+        if not allowed(self._role(), "feedback.send"):
+            self._json(403, {"error": "forbidden"})
+            return
+        data = self._payload(body)
+        if data is None or set(data) != {"category", "text"} or data["category"] not in CATEGORIES \
+                or not isinstance(data["text"], str):
+            self._json(400, {"error": "invalid request"})
+            return
+        state_dir = self.agent.config.state_dir
+        try:
+            note_id = add_feedback(state_dir, user=self.user or "?", role=self._role(),
+                                 category=data["category"], text=data["text"])
+        except FeedbackError:
+            self._json(400, {"error": "invalid request"})
+            return
+        except OSError as exc:
+            log.warning("feedback not stored: %s", type(exc).__name__)
+            self._json(500, {"error": "not stored"})
+            return
+        try:
+            record_change(state_dir, person=self.user or "?", actor="person", area="feedback", op="send",
+                          target=note_id)
+        except Exception as exc:  # noqa: BLE001 - the note is stored; a missing audit line must not fail it
+            log.warning("feedback audit failed: %s", type(exc).__name__)
+        self._notice(f"New feedback ({data['category']})", key="feedback")
+        self._json(200, {"ok": True})
 
     def _web_focus_add(self, params: dict, query: str, body: bytes) -> None:
         data = self._payload(body)

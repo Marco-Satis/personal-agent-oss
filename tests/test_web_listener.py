@@ -61,7 +61,7 @@ def test_route_table_is_exactly_design_gate_g6():
         ("POST", "/api/setup/begin"), ("POST", "/api/setup/finish"),
         ("POST", "/api/confirm"), ("POST", "/api/logout"), ("POST", "/api/logout-all"),
         ("GET", "/api/today"), ("GET", "/api/approvals"), ("POST", "/api/approvals/<id>"), ("GET", "/api/system"),
-        ("POST", "/api/focus"), ("POST", "/api/focus/<id>/done"), ("POST", "/api/focus/<id>/move"),
+        ("POST", "/api/focus"), ("POST", "/api/feedback"), ("POST", "/api/focus/<id>/done"), ("POST", "/api/focus/<id>/move"),
         ("POST", "/api/focus/<id>/drop"),
         ("GET", "/api/roadmap"),
         ("GET", "/api/settings"), ("PUT", "/api/settings"),

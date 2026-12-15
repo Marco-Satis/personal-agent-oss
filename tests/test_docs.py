@@ -39,7 +39,7 @@ def test_cli_has_no_command_that_sends_to_a_session():
     commands = _subcommands(build_parser())
     assert set(commands) == set(COMMANDS) == {
         "serve", "escalate", "status", "simulate", "chat", "vault", "plugins", "brief", "hooks", "telegram", "safety",
-        "modules", "mail", "backup", "audit", "devices", "web", "watch", "update", "metrics"}
+        "modules", "mail", "backup", "audit", "devices", "web", "watch", "update", "metrics", "feedback"}
     assert set(_subcommands(commands["telegram"])) == {"pair", "status", "unpair"}
     assert set(_subcommands(commands["web"])) == {"init", "reset", "users"}  # accounts only, never sends anything
     # extract and restore: new or empty folder only; probe: a scratch folder beside the archive, removed again
@@ -47,6 +47,7 @@ def test_cli_has_no_command_that_sends_to_a_session():
     assert set(_subcommands(commands["watch"])) == {"check"}  # alerts to the owner's channel, never to a session
     assert set(_subcommands(commands["hooks"])) == {"snippet"}
     assert set(_subcommands(commands["devices"])) == {"add", "list", "revoke"}
+    assert set(_subcommands(commands["feedback"])) == {"list"}  # reads the notes, writes nothing
     # nothing deletes mail; sort/undo only move between INBOX and one sort folder, off unless switched on;
     # send sends one own draft after a level-3 approval (tap plus PIN), off unless PA_MAIL_SEND and allow_send
     assert set(_subcommands(commands["mail"])) == {"check", "list", "search", "show", "sort", "undo", "send"}
