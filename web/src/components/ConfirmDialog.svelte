@@ -11,7 +11,8 @@
   let code = $state('');
   let busy = $state(false);
   let problem = $state('');
-  let finished = false;
+  let finished = false; // the dialog is done (confirmed or signed out): closing it is not a cancel
+  let cancelled = false; // oncancel already ran: the confirmation must never start the action afterwards
 
   $effect(() => {
     dialog.showModal(); // the browser traps focus, closes on Escape and gives focus back to the opener
@@ -19,11 +20,19 @@
   });
 
   function closed() {
-    if (!finished) oncancel();
+    if (finished || cancelled) return;
+    cancelled = true;
+    oncancel();
+  }
+
+  // Escape would close the dialog while the code is being checked; the answer would then still start the action.
+  function cancelling(event) {
+    if (busy) event.preventDefault();
   }
 
   async function submit(event) {
     event.preventDefault();
+    if (busy || finished || cancelled) return; // a second submit before Svelte disabled the form: one request only
     const sent = code.trim();
     if (!/^\d{6,8}$/.test(sent)) {
       problem = 'Der Code besteht aus sechs Ziffern.';
@@ -34,12 +43,14 @@
     problem = '';
     try {
       await api('/api/confirm', { method: 'POST', body: { code: sent } });
+      if (cancelled) return; // closed meanwhile (oncancel ran): do not start the action
       finished = true;
       code = '';
       dialog.close();
       onconfirmed();
     } catch (e) {
       code = '';
+      if (cancelled) return;
       if (e instanceof ApiError && e.status === 401 && e.body.error === 'unauthorized') {
         finished = true;
         signedOut();
@@ -55,7 +66,7 @@
   }
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="cd-title" aria-describedby="cd-reason" onclose={closed}>
+<dialog bind:this={dialog} aria-labelledby="cd-title" aria-describedby="cd-reason" oncancel={cancelling} onclose={closed}>
   <form onsubmit={submit} autocomplete="off">
     <h2 id="cd-title">Sende-Code eingeben</h2>
     <p id="cd-reason" class="small">{reason} Der Code kommt aus deiner Authenticator-App, wird nur zur Prüfung gesendet und nicht gespeichert.</p>

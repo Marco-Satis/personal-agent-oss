@@ -317,6 +317,43 @@ async function mainFlow(browser, viewport, label, password) {
       await page.getByRole('button', { name: 'Abmelden' }).waitFor(T);
     });
 
+    await step(page, 'confirm dialog: double submit sends one request, Escape is blocked while it checks', async () => {
+      // The server is fresh after a password sign-in, so the question is provoked in the browser: the first
+      // /api/passkeys/begin answers "confirm required" and /api/confirm is held back for 1.5 s (browser side only,
+      // the real server still checks the real code). That makes the busy window wide enough to test it.
+      await page.getByRole('navigation', { name: 'Bereiche' }).getByRole('link', { name: 'Einstellungen' }).click();
+      await heading(page, 'Einstellungen').waitFor(T);
+      const card = page.locator('section', { has: page.locator('#pk-h') });
+      await card.getByText('Noch kein Passkey angelegt.').waitFor(T);
+      let confirms = 0;
+      let begins = 0;
+      await page.route('**/api/confirm', async (route) => { confirms += 1; await sleep(1500); await route.continue(); });
+      await page.route('**/api/passkeys/begin', async (route) => {
+        begins += 1;
+        if (begins === 1) await route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: 'confirm required' }) });
+        else await route.continue();
+      });
+      try {
+        await card.getByRole('button', { name: 'Passkey hinzufügen' }).click();
+        await page.locator('#cd-code').waitFor(T);
+        await page.locator('#cd-code').fill(await authenticator.next());
+        // two submits in the same task, before the DOM could show the form as disabled
+        await page.evaluate(() => { const f = document.querySelector('dialog form'); f.requestSubmit(); f.requestSubmit(); });
+        await page.getByRole('button', { name: 'Wird geprüft' }).waitFor(T);
+        await page.keyboard.press('Escape');
+        await sleep(300);
+        ok(await page.evaluate(() => !!document.querySelector('dialog[open]')), 'Escape does not close the dialog while the code is checked');
+        await card.getByText('Der Passkey ist gespeichert.').waitFor(T); // confirmed once, the action ran once
+        ok(confirms === 1, `exactly one /api/confirm request (got ${confirms})`);
+        const list = await page.evaluate(() => fetch('/api/passkeys').then((r) => r.json()));
+        ok(list.passkeys.length === 1, `one passkey registered (got ${list.passkeys.length})`);
+        ok(begins === 2, `the registration started once after the confirmation (got ${begins - 1})`);
+      } finally {
+        await page.unroute('**/api/confirm');
+        await page.unroute('**/api/passkeys/begin');
+      }
+    });
+
     await step(page, 'setting survived the sign-out, then sign out again', async () => {
       const settings = await page.evaluate(() => fetch('/api/settings').then((r) => r.json()));
       const language = settings.groups.flatMap((g) => g.keys).find((k) => k.key === 'PA_LANGUAGE');

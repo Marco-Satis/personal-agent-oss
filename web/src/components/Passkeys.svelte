@@ -44,6 +44,7 @@
   }
 
   async function run(task, kind) {
+    if (busy) return; // fast repeated clicks start before the buttons are rendered disabled
     busy = true;
     message = null;
     try {
