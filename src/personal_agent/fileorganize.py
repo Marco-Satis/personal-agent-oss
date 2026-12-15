@@ -304,7 +304,9 @@ class Organizer:
         """What the trash holds (newest first) and how many bytes it counts toward the quota."""
         now = time.time()
         with self._exclusive(rec) as journal:
-            items = filetrash.Store(rec.root, journal).items()
+            store = filetrash.Store(rec.root, journal)
+            store.reconcile()                    # drop ghost entries and adopt unlisted objects after a crash
+            items = store.items()
         shown = [filetrash.public_item(i, now) for i in sorted(items, key=lambda i: (i["ts"], i["n"]), reverse=True)]
         return {"entries": shown, "total": len(shown), "bytes": sum(i["size"] for i in items),
                 "keep_days": filetrash.TRASH_DAYS}

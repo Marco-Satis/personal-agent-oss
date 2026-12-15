@@ -1058,3 +1058,54 @@ def test_an_upload_and_a_copy_are_undone_into_the_trash_over_the_web(app):
     top = call(base + "/api/files/journal", headers=session)[2]["entries"][0]
     code, _, body = call(base + f"/api/files/journal/{top['seq']}/undo", "POST", {}, session)
     assert code == 409 and body["error"] == "cannot be undone" and (folder / "y.txt").read_text() == "changed"
+
+
+# --- crash reconciliation (F-11) ---------------------------------------------------------------------------
+
+
+def test_a_crash_between_index_save_and_move_leaves_no_ghost(svc, rec, org, tree):
+    """put saves the index first: a crash before the rename leaves an entry whose object never moved."""
+    item = find(svc, rec, "a.txt")
+    with open_journal(rec.root) as journal:
+        store = filetrash.Store(rec.root, journal)
+        data = store.data()
+        stat_ = os.stat(os.path.join(rec.root.path, "a.txt"))
+        ghost = {"n": data["next"], "id": item["id"], "day": filetrash.day_of(time.time()), "ts": int(time.time()),
+                 "kind": "file", "name": "a.txt", "parent": "", "pdev": 0, "pino": 0, "size": 5, "files": 1,
+                 "height": 0, "by": "person", "person": "marco", "dev": stat_.st_dev, "ino": stat_.st_ino,
+                 "mtime_ns": stat_.st_mtime_ns}
+        store._save({"next": data["next"] + 1, "items": [ghost]})
+    assert len(index_items(rec)) == 1
+    shown = org.trash_list(rec)
+    assert shown["total"] == 0 and shown["bytes"] == 0
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha" and index_items(rec) == []
+
+
+def test_a_crash_between_move_out_and_index_save_leaves_no_ghost_for_restore(svc, rec, org, tree):
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+    entry = index_items(rec)[0]
+    # simulate: the object was moved back, the process died before the index was rewritten
+    os.rename(os.path.join(trash_root(rec), entry["day"], entry["id"]), os.path.join(rec.root.path, "a.txt"))
+    assert len(index_items(rec)) == 1
+    assert org.trash_list(rec)["total"] == 0
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha"
+    with pytest.raises(NotFound):
+        org.restore(rec, view["nr"], "marco")
+
+
+def test_an_unlisted_object_in_the_trash_is_adopted_and_never_deleted(svc, rec, org, tree):
+    item = find(svc, rec, "a.txt")
+    org.trash(rec, item["id"], item["etag"], "marco")
+    day = trash_days(rec)[0]
+    lost = Path(trash_root(rec), day, "lostfile")
+    lost.write_bytes(b"orphan")
+    odd = Path(trash_root(rec), day, "odd name!")
+    odd.write_bytes(b"x")
+    shown = org.trash_list(rec)
+    assert shown["total"] == 2                                   # the entry and the adopted object
+    assert lost.read_bytes() == b"orphan" and odd.read_bytes() == b"x"  # nothing was removed
+    adopted = [e for e in shown["entries"] if e["id"] == "lostfile"][0]
+    assert adopted["size"] == 6 and adopted["name"] == "lostfile"
+    back = org.restore(rec, adopted["nr"], "marco")
+    assert back["name"] == "lostfile" and Path(rec.root.path, "lostfile").read_bytes() == b"orphan"

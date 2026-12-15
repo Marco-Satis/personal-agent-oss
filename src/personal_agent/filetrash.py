@@ -90,6 +90,10 @@ def _lstat(dir_fd: int, name: str) -> os.stat_result | None:
     return files._lstat_at(dir_fd, name)
 
 
+def _names_at(fd: int) -> list[str]:
+    return os.listdir(fd)
+
+
 def _open_sub(parent_fd: int, name: str, root: Root, *, create: bool) -> int:
     """A checked descriptor for a folder of the trash tree (-1 when it is missing and `create` is off)."""
     if not (name == TRASH_DIR or _DAY_RE.fullmatch(name)):
@@ -355,6 +359,75 @@ class Store:
     def _trash_fd(self, *, create: bool) -> int:
         return _open_sub(self._app, TRASH_DIR, self.root, create=create)
 
+    def reconcile(self, now: float | None = None) -> dict:
+        """Bring the index and the trash folder in line after a crash; never deletes a file.
+
+        An index entry whose object is not in its day folder is a ghost (the index is saved before the
+        move into the trash and after the move out of it, so a crash between the two leaves one): it is
+        dropped. An object in a day folder that the index does not list is adopted as an entry (deleted
+        "now", by the person, origin the root) so that it shows up in the list and can be restored; one
+        that cannot be adopted (odd name, special file, over a limit) is only counted. Returns
+        {"ghosts": n, "adopted": n, "unlisted": n}.
+        """
+        result = {"ghosts": 0, "adopted": 0, "unlisted": 0}
+        data = self.data()
+        trash_fd = self._trash_fd(create=False)
+        if trash_fd < 0:
+            if data["items"]:
+                result["ghosts"] = len(data["items"])
+                self._save({"next": data["next"], "items": []})
+            return result
+        moment = int(time.time() if now is None else now)
+        keep: list[dict] = []
+        adopted: list[dict] = []
+        present: dict[str, int] = {}
+        try:
+            for day in sorted(d for d in _names_at(trash_fd) if _DAY_RE.fullmatch(d)):
+                present[day] = _open_sub(trash_fd, day, self.root, create=False)
+            for item in data["items"]:
+                fd = present.get(item["day"], -1)
+                if fd >= 0 and _lstat(fd, item["id"]) is not None:
+                    keep.append(item)
+                else:
+                    result["ghosts"] += 1
+            known = {(i["day"], i["id"]) for i in keep}
+            number = data["next"]
+            for day, fd in present.items():
+                if fd < 0:
+                    continue
+                for name in sorted(_names_at(fd)):
+                    if (day, name) in known:
+                        continue
+                    info = _lstat(fd, name)
+                    if info is None:
+                        continue
+                    try:
+                        if not _NAME_RE.fullmatch(name) or not files._usable(info, self.root) \
+                                or len(keep) + len(adopted) >= MAX_ITEMS:
+                            raise LimitError("not adoptable")
+                        size, count, height = measure(fd, name, info, self.root.dev)
+                    except (FilesError, OSError):
+                        result["unlisted"] += 1
+                        continue
+                    adopted.append({"n": number, "id": name, "day": day, "ts": moment,
+                                    "kind": "dir" if stat.S_ISDIR(info.st_mode) else "file", "name": name,
+                                    "parent": "", "pdev": 0, "pino": 0, "size": size, "files": count,
+                                    "height": height, "by": "person", "person": "", "dev": info.st_dev,
+                                    "ino": info.st_ino, "mtime_ns": info.st_mtime_ns})
+                    number += 1
+            result["adopted"] = len(adopted)
+            if result["ghosts"] or adopted:
+                self._save({"next": number, "items": [*keep, *adopted]})
+        finally:
+            for fd in present.values():
+                if fd >= 0:
+                    os.close(fd)
+            os.close(trash_fd)
+        if result["ghosts"] or result["adopted"] or result["unlisted"]:
+            log.warning("the trash was reconciled: %d ghost entries dropped, %d unlisted objects adopted, %d left alone",
+                        result["ghosts"], result["adopted"], result["unlisted"])
+        return result
+
     # into the trash
     def put(self, parts: tuple[str, ...], expect: tuple[int, int], meta: dict, now: float) -> dict:
         """Move the entry at `parts` into today's trash folder and index it; returns the new index item.
@@ -369,6 +442,7 @@ class Store:
         fid = str(meta.get("id", ""))
         if by not in _ACTORS or not _NAME_RE.fullmatch(fid):
             raise InvalidName("the trash entry is not valid")
+        self.reconcile()
         data = self.data()
         if len(data["items"]) >= MAX_ITEMS:
             raise LimitError("the trash is full")
