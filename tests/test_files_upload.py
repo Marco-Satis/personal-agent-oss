@@ -268,11 +268,11 @@ def test_too_large_is_decided_from_the_announced_length_before_any_byte_is_read(
     assert raw_put(base, session, root_id, "ok.txt", b"x" * 100)[0] == 200  # exactly the limit passes
 
 
-def test_the_default_limit_is_50_mb_and_the_ceiling_500_mb(site):
+def test_the_default_limit_is_25_mb_and_the_ceiling_500_mb(site):
     web, base, config, folder, session, root_id = site
-    assert fileupload.MAX_UPLOAD_BYTES == 50 * 1024 * 1024 == files.MAX_COPY_BYTES
+    assert fileupload.MAX_UPLOAD_BYTES == 25 * 1024 * 1024 == files.MAX_COPY_BYTES == files.MAX_READ_BYTES
     assert fileupload.UPLOAD_CEILING_BYTES == 500 * 1024 * 1024
-    code, _, body = finish(start_put(base, session, root_id, "name=a.bin", declared=50 * 1024 * 1024 + 1))
+    code, _, body = finish(start_put(base, session, root_id, "name=a.bin", declared=25 * 1024 * 1024 + 1))
     assert code == 413 and visible(folder) == []
 
 

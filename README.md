@@ -1250,7 +1250,7 @@ session (429), and more than 300 files in 10 minutes give one audit line and one
 
 Signed-in owner sessions can order the file area (module `files`; other roles get 403): `POST /api/files/<id>/labels`
 (`{"labels": [...]}`), `/rename` (`{"name": ...}`), `/move` (`{"parent": "<folder id>"}`, empty or missing means the
-root), `/copy` (`{"parent": ..., "name": optional}`; plain files up to 50 MB, within a 5 GB quota and with 1 GB of free
+root), `/copy` (`{"parent": ..., "name": optional}`; plain files up to 25 MB, within a 5 GB quota and with 1 GB of free
 disk kept back), `POST /api/files/folders` (`{"parent": ..., "name": ...}`), `GET /api/files/journal` and
 `POST /api/files/journal/<number>/undo`. Nothing is ever deleted or overwritten: a name that is taken, also as a
 look-alike in case or Unicode form, is answered with 409 and a free suggestion such as `report (2).txt`. Changes to an
@@ -1269,7 +1269,7 @@ still exactly what the journal recorded. The routes use the normal CSRF check an
 (the folder id may also be the root id; no multipart, nothing in the body is interpreted). Signed-in owner sessions
 only, with the normal CSRF check and the shared write rate limit. The refusals come in a fixed order: module off 404,
 other role 403, unusable name 400 (same name rules as everywhere, exactly one `name` parameter, no `+` decoding),
-`Content-Length` missing or chunked 411 (malformed 400), larger than 50 MB 413 (decided from the announced length
+`Content-Length` missing or chunked 411 (malformed 400), larger than 25 MB 413 (decided from the announced length
 before a byte is read; the limit can never be raised above 500 MB), unknown folder or root 404, name taken 409 with a
 free suggestion (also as a look-alike), quota (5 GB per root) or less than 1 GB free on the disk 507, content that does
 not fit a known extension 415 (a `.png` that is a web page), more than 4 transfers at once 503. The body is read in

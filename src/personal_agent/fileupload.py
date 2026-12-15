@@ -36,7 +36,7 @@ from .files import Conflict, FilesError, LimitError, OpError, QuotaError, Root, 
 
 log = logging.getLogger(__name__)
 
-MAX_UPLOAD_BYTES = files.MAX_COPY_BYTES      # 50 MB per file; a copy of the file must always be possible
+MAX_UPLOAD_BYTES = files.MAX_COPY_BYTES      # 25 MB per file (= delivery cap); a copy of the file must always be possible
 UPLOAD_CEILING_BYTES = 500 * 1024 * 1024     # design 3.5: the largest value the limit could ever be raised to
 INCOMING_DIR = "incoming"
 TEMP_PREFIX = "up-"

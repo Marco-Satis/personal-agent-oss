@@ -568,7 +568,7 @@ def read_file(root: Root, rel: str | Sequence[str], key: bytes, cap: int, *,
 
 # --- ordering primitives (D3): create, rename/move, copy; never delete, never overwrite ------
 
-MAX_COPY_BYTES = 50 * 1024 * 1024       # largest file the app copies (same ceiling as an upload)
+MAX_COPY_BYTES = MAX_READ_BYTES         # largest file the app copies (same ceiling as an upload and as delivery, 25 MB)
 ROOT_QUOTA_BYTES = 5 * 1024 ** 3        # design 3.5: quota per root
 RESERVE_FREE_BYTES = 1024 ** 3          # free space on the disk never drops under this by a copy
 RENAME_NOREPLACE = 1
