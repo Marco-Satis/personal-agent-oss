@@ -99,6 +99,7 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/files/<id>/move", "session", "files_move"),
     Route("POST", "/api/files/<id>/copy", "session", "files_copy"),
     Route("POST", "/api/files/folders", "session", "files_folders"),
+    Route("PUT", "/api/files/folders/<id>/upload", "session", "files_upload"),  # D4: raw stream, name in the query
     Route("GET", "/api/files/journal", "session", "files_journal"),
     Route("POST", "/api/files/journal/<id>/undo", "session", "files_undo"),  # <id> is the journal number
     Route("GET", "/api/events", "session", "events"),

@@ -14,6 +14,7 @@ Pure helpers, no I/O and no listener state beyond three small counters:
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import threading
@@ -92,6 +93,29 @@ def classify(name: str, data: bytes) -> tuple[str, bool]:
     if entry is None or not data or not entry[1](data):
         return OCTET_STREAM, False
     return entry[0], entry[2]
+
+
+def magic_ok(name: str, head: bytes, complete: bool) -> bool:
+    """Whether the first bytes of an upload fit the extension of its name (package D4).
+
+    `head` is the start of the file, `complete` says it is the whole file. A known type must fit its
+    extension (a `.png` that is HTML is refused); an unknown extension is allowed, because such a file
+    is never shown inline (`classify` makes it an anonymous download). Text is judged on the head only,
+    so a character cut by the end of the head does not count as a fault unless the file is complete.
+    """
+    entry = _TABLE.get(os.path.splitext(name)[1].lower())
+    if entry is None:
+        return True
+    if entry[1] is _text:
+        if b"\x00" in head:
+            return False
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        try:
+            decoder.decode(head, final=complete)
+        except UnicodeDecodeError:
+            return False
+        return True
+    return bool(head) and entry[1](head)
 
 
 def _fallback_name(name: str) -> str:

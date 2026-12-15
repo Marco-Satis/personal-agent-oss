@@ -44,9 +44,10 @@ from .auth import (
 from ..audit import record_approval, record_change
 from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
+from .. import fileupload
 from ..fileorganize import Organizer
-from ..files import (Conflict, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable, OpError, Precondition,
-                     QuotaError, RootError, StaleError)
+from ..files import (Conflict, FilesError, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable, OpError,
+                     Precondition, QuotaError, RootError, StaleError, check_name)
 from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
@@ -58,7 +59,7 @@ from ..roles import allowed, may_see_approval
 from . import events as live
 from .filesend import (
     BULK_FILES, BULK_WINDOW_S, CACHE_CONTROL, FILE_CSP, FILE_READS_PER_MINUTE, BulkWatch, TransferGate,
-    classify, content_disposition, etag_header, etag_matches, strict_if_match,
+    classify, content_disposition, etag_header, etag_matches, magic_ok, strict_if_match,
 )
 from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
 from .routes import resolve
@@ -67,6 +68,10 @@ from .webauthn import ALGORITHMS, WebAuthnError, b64url, unb64url, verify_assert
 log = logging.getLogger(__name__)
 
 MAX_API_BODY = 64 * 1024
+STREAMING_ROUTES = frozenset({"files_upload"})  # these read their own body, as a stream with its own limit (D4)
+MAX_UPLOAD_QUERY = 2048
+DRAIN_MAX_BYTES = 1024 * 1024    # a refused upload up to this size is read out so the answer arrives
+DRAIN_TIMEOUT_S = 2.0
 MAX_THREADS = 32
 MAX_STATIC_BYTES = 5 * 1024 * 1024
 DIST_DIR = Path(__file__).parent / "dist"
@@ -324,7 +329,7 @@ class WebHandler(Handler):
             self._json(403, {"error": "forbidden"})  # sign-in forms only from the app itself (login CSRF)
             return
         body = b""
-        if method != "GET":
+        if method != "GET" and route.name not in STREAMING_ROUTES:
             body = self._read_body(MAX_API_BODY if parts.path.startswith("/api/") else MAX_BODY)
             if body is None:
                 self._json(413, {"error": "body too large or invalid"})
@@ -1135,6 +1140,160 @@ class WebHandler(Handler):
             self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
         else:
             self._json(200, {"root": service.public_root(rec), "entries": entries})
+
+    # --- upload (D4): one raw PUT stream into a folder; the body is read here, never by `_dispatch` ---
+
+    def _discard_body(self, length: int) -> None:
+        """Read an unwanted small body so the answer to an early refusal is not lost in a connection reset."""
+        if not 0 < length <= DRAIN_MAX_BYTES:
+            return
+        try:
+            self.connection.settimeout(DRAIN_TIMEOUT_S)
+            self.rfile.read(length)
+        except (OSError, ValueError):
+            pass
+
+    def _upload_name(self, query: str) -> str | None:
+        """The percent-decoded `name` of the query (exactly one parameter, no `+` decoding), None if unusable."""
+        if len(query) > MAX_UPLOAD_QUERY or not query.startswith("name="):
+            return None
+        raw = query[len("name="):]
+        if "&" in raw or "=" in raw or "#" in raw:
+            return None
+        try:
+            return urllib.parse.unquote(raw, errors="strict")
+        except UnicodeDecodeError:
+            return None
+
+    def _upload_length(self) -> tuple[int | None, int, str]:
+        """(length, status, message): the announced length of the body or the refusal for it (411/400)."""
+        if self.headers.get("Transfer-Encoding") is not None:
+            return None, 411, "Content-Length is required"
+        values = self.headers.get_all("Content-Length") or []
+        if not values:
+            return None, 411, "Content-Length is required"
+        text = values[0].strip()
+        if len(values) != 1 or not text.isascii() or not text.isdigit() or len(text) > 12:
+            return None, 400, "invalid Content-Length"
+        return int(text), 200, ""
+
+    def _extra_waiting(self) -> bool:
+        """Whether bytes are already waiting behind the announced length (a heuristic: only bytes that arrived)."""
+        sock = self.connection
+        before = sock.gettimeout()
+        try:
+            sock.settimeout(0)
+            try:
+                return bool(self.rfile.peek(1))
+            except (OSError, ValueError):
+                return False
+        finally:
+            try:
+                sock.settimeout(before)
+            except OSError:
+                pass
+
+    def _web_files_upload(self, params: dict, query: str, body: bytes) -> None:
+        """PUT /api/files/folders/<id>/upload?name=<percent-encoded>: the raw bytes become a new file.
+
+        Order of the refusals: module off 404, role 403, name 400, Content-Length missing 411 (or
+        malformed 400), too large 413 (before any byte is read), folder or root unknown 404, name taken
+        409, quota or disk 507, content against extension 415, too many transfers at once 503.
+        Session, CSRF, same origin and the write rate limit were applied by `_dispatch`.
+        """
+        self.close_connection = True  # a stream is never reused: whatever is left on the socket is dropped
+        config = self.agent.config
+        if "files" not in config.modules:
+            self._json(404, {"error": "not found"})
+            return
+        role = self._role()
+        if not (allowed(role, "files.view", own=False) and allowed(role, "files.upload", own=False)):
+            self._json(403, {"error": "forbidden"})  # D4: no per-person root yet, so owners only
+            return
+        name = self._upload_name(query)
+        if name is not None:
+            try:
+                name = check_name(name)
+            except InvalidName:
+                name = None
+        if name is None:
+            self._json(400, {"error": "invalid name"})
+            return
+        length, status, message = self._upload_length()
+        if length is None:
+            self._json(status, {"error": message})
+            return
+        if length > min(fileupload.MAX_UPLOAD_BYTES, fileupload.UPLOAD_CEILING_BYTES):
+            self._json(413, {"error": "the file is too large", "max_bytes": fileupload.MAX_UPLOAD_BYTES})
+            self._discard_body(length)
+            return
+        service = self.web.file_service(config)
+        rec = service.active(layers.merged_environ(config.state_dir).get("PA_FILES_ROOT"))
+        folder = params.get("id", "")
+        if rec is not None and folder == rec.root_id:
+            folder = ""
+        if rec is None or (folder and not FILE_ID_RE.fullmatch(folder)):
+            self._json(404, {"error": "not found"})
+            self._discard_body(length)
+            return
+        organizer = self.web.file_organizer(config)
+        try:
+            organizer.upload_check(rec, folder, name, length)
+        except FilesError as exc:
+            self._upload_refused(exc)
+            self._discard_body(length)
+            return
+        if not self.web.transfers.try_enter():  # an upload holds a thread for as long as it lasts
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+            self._discard_body(length)
+            return
+        try:
+            result = organizer.upload(rec, folder, name, length, self.rfile.read, self.user or "?",
+                                      magic=magic_ok, extra_waiting=self._extra_waiting)
+        except FilesError as exc:
+            self._upload_refused(exc)
+        else:
+            try:  # ids and fixed words only, never a name or content (MB621)
+                record_change(config.state_dir, person=self.user or "?", actor="person", area="files",
+                              op="upload", target=f"file:{result['id']}")
+            except OSError:
+                log.warning("audit line for a file change could not be written")
+            self._json(200, {"root": service.public_root(rec), "entry": result})
+        finally:
+            self.web.transfers.leave()
+
+    def _upload_refused(self, exc: Exception) -> None:
+        """Answer a refused upload; fixed words only (never a name, a path or content)."""
+        try:
+            if isinstance(exc, Conflict):
+                self._json(409, {"error": "name taken", "suggestion": exc.suggestion})
+            elif isinstance(exc, fileupload.TooLarge):
+                self._json(413, {"error": "the file is too large", "max_bytes": fileupload.MAX_UPLOAD_BYTES})
+            elif isinstance(exc, fileupload.TypeMismatch):
+                self._json(415, {"error": "the content does not fit the file type"})
+            elif isinstance(exc, fileupload.BadLength):
+                self._json(400, {"error": "the body does not match Content-Length"})
+            elif isinstance(exc, fileupload.Aborted):
+                self._json(400, {"error": "the upload was interrupted"})
+            elif isinstance(exc, QuotaError):
+                self._json(507, {"error": "the file area is full", "reason": str(exc)})
+            elif isinstance(exc, RootError):
+                self._json(409, {"error": "the file root is not available"})
+            elif isinstance(exc, FileNotFound):
+                self._json(404, {"error": "not found"})
+            elif isinstance(exc, StaleError):
+                self._json(409, {"error": "changed, try again"})
+            elif isinstance(exc, InvalidName):
+                self._json(400, {"error": "invalid request", "reason": str(exc)})
+            elif isinstance(exc, LimitError):
+                if "busy" in str(exc):
+                    self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+                else:
+                    self._json(400, {"error": "invalid request", "reason": str(exc)})
+            else:
+                self._json(500, {"error": "the upload failed"})
+        except OSError:
+            pass  # the sender is gone; the answer has no reader
 
     # --- file content (D2): raw (inline only for safe raster images) and download (always an attachment) ---
 

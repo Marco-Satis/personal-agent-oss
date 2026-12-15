@@ -30,7 +30,7 @@ import threading
 from contextlib import contextmanager
 from typing import Iterator
 
-from . import files
+from . import fileupload, files
 from .filecatalog import FileService, RootRecord, _public, clean_labels
 from .filejournal import UNDO_WINDOW, UNDOABLE, JournalFile, open_journal
 from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, Precondition,
@@ -195,6 +195,48 @@ class Organizer:
             seq = self._record(journal, self._base("copy", person, found[0], st, shown, created=True,
                                                    source=fid, new=list(parent_parts) + [shown]))
         return self._view(rec, new_id, seq=seq, journaled=seq is not None)
+
+    # --- upload (package D4) ---
+
+    def upload_check(self, rec: RootRecord, parent: object, name: object, length: int,
+                     limit: int | None = None) -> str:
+        """Judge folder, name, size, quota and disk before the first byte is read; returns the checked name.
+
+        Raises InvalidName, TooLarge, NotFound, Conflict (with a suggestion) or QuotaError.
+        """
+        if not isinstance(name, str):
+            raise InvalidName("the name must be text")
+        checked = files.check_name(name)
+        cap = min(fileupload.MAX_UPLOAD_BYTES if limit is None else limit, fileupload.UPLOAD_CEILING_BYTES)
+        if length > cap:
+            raise fileupload.TooLarge("the file is larger than the allowed size")
+        _, parent_parts = self._folder(rec, parent)
+        room = files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec)
+        return fileupload.preflight(rec.root, parent_parts, checked, length, room=room)
+
+    def upload(self, rec: RootRecord, parent: object, name: object, length: int, read, person: str, *,  # noqa: ANN001
+               magic, limit: int | None = None, extra_waiting=None) -> dict:  # noqa: ANN001
+        """Store one received stream as a new file below a folder; returns the new entry (no overwrite, ever).
+
+        The slow part (reading the body) runs outside the lock, so ordering is not blocked; the folder
+        and the limits are judged again inside the lock before the file gets its name. The journal line
+        `upload` is written but cannot be undone before the trash exists (D5).
+        """
+        checked = self.upload_check(rec, parent, name, length, limit)
+        incoming = fileupload.receive(rec.root, read, length, checked, magic=magic, limit=limit,
+                                      extra_waiting=extra_waiting)
+        try:
+            with self._exclusive(rec) as journal:
+                parent_id, parent_parts = self._folder(rec, parent)
+                room = files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec)
+                st, shown = fileupload.commit(rec.root, incoming, parent_parts, checked, room=room)
+                fid = self._register(rec, parent_id, shown, st)
+                found = self.catalog.row(rec, fid)
+                seq = self._record(journal, self._base("upload", person, found[0], st, shown, created=True,
+                                                       new=list(parent_parts) + [shown]))
+        finally:
+            incoming.close()
+        return self._view(rec, fid, seq=seq, journaled=seq is not None)
 
     def _register(self, rec: RootRecord, parent_id: str, name: str, st) -> str:  # noqa: ANN001
         try:

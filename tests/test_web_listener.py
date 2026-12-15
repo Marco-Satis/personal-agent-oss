@@ -77,6 +77,7 @@ def test_route_table_is_exactly_design_gate_g6():
         ("GET", "/api/files/<id>/raw"), ("GET", "/api/files/<id>/download"),
         ("POST", "/api/files/<id>/labels"), ("POST", "/api/files/<id>/rename"), ("POST", "/api/files/<id>/move"),
         ("POST", "/api/files/<id>/copy"), ("POST", "/api/files/folders"),
+        ("PUT", "/api/files/folders/<id>/upload"),
         ("GET", "/api/files/journal"), ("POST", "/api/files/journal/<id>/undo"),
         ("GET", "/api/events"), ("GET", "/app/*"),
         ("GET", "/approve/<id>"), ("POST", "/approve/<id>"), ("POST", "/twilio/voice"), ("POST", "/twilio/gather"),
