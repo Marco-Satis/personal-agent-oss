@@ -1032,6 +1032,13 @@ TEXTS = {
         "proposal_none": "P{id}: deadline {due}, no free day in {days} days",
         "proposal_too_big": "P{id}: {n} min fit into no day, please split it",
         "question": "P{id}: has this happened - {condition}? ({text})",
+        "plan_today": "Today ({min} min): {items}", "plan_blocks_more": "more blocks: {n}",
+        "plan_little": "Little time today, {n} overdue point(s)",
+        "plan_proposals": "Proposals ({n}): {items}", "plan_questions": "Questions ({n}): {items}",
+        "plan_question": "P{id}: {condition}?", "plan_more": "+{n} more",
+        "plan_tomorrow": "Tomorrow ({min} min): {items}", "plan_tomorrow_little": "Tomorrow little time, nothing new planned",
+        "plan_overdue": "overdue: {n}",
+        "plan_evening_off": "The evening summary is off (PA_RHYTHM_EVENING)",
     },
     "de": {
         "focus": "Fokus", "inbox": "Inbox", "later": "Später", "shopping": "Einkaufsliste", "joy": "Freudeinsel",
@@ -1085,6 +1092,13 @@ TEXTS = {
         "proposal_none": "P{id}: Frist {due}, kein freier Tag in {days} Tagen",
         "proposal_too_big": "P{id}: {n} min passen in keinen Tag, bitte aufteilen",
         "question": "P{id}: ist das eingetreten - {condition}? ({text})",
+        "plan_today": "Heute ({min} min): {items}", "plan_blocks_more": "weitere Blöcke: {n}",
+        "plan_little": "Heute wenig Zeit, {n} Punkt(e) überfällig",
+        "plan_proposals": "Vorschläge ({n}): {items}", "plan_questions": "Rückfragen ({n}): {items}",
+        "plan_question": "P{id}: {condition}?", "plan_more": "+{n} weitere",
+        "plan_tomorrow": "Morgen ({min} min): {items}", "plan_tomorrow_little": "Morgen wenig Zeit, nichts Neues geplant",
+        "plan_overdue": "überfällig: {n}",
+        "plan_evening_off": "Die Abend-Zusammenfassung ist aus (PA_RHYTHM_EVENING)",
     },
 }
 
@@ -1261,10 +1275,75 @@ class FocusService:
         except OSError:
             raise FocusError(t["zeit_not_saved"]) from None
 
-    def _plan(self) -> tuple[steward.Plan, steward.Availability, str | None]:
+    def _plan(self, day: date | None = None) -> tuple[steward.Plan, steward.Availability, str | None]:
         av, hint = availability.load(self.store.path.parent)
         points = self.store.points(self.person, limit=500)
-        return steward.plan_full(points, av, self._today()), av, hint
+        return steward.plan_full(points, av, day or self._today()), av, hint
+
+    def _block_items(self, block: steward.Block) -> str:
+        return "; ".join(f"P{p.id} {p.text} ({p.minutes} min)" for p in block.points)
+
+    def _overdue_count(self) -> int:
+        today = self._today().isoformat()
+        return sum(1 for p in self.store.points(self.person, limit=500) if p.due and p.due < today)
+
+    def _plan_part(self, plan: steward.Plan, key: str, day: date) -> str:
+        blocks = plan.days.get(day.isoformat(), [])
+        if not blocks:
+            return ""
+        text = self.t[key].format(min=blocks[0].minutes, items=self._block_items(blocks[0]))
+        if len(blocks) > 1:
+            text += " (" + self.t["plan_blocks_more"].format(n=len(blocks) - 1) + ")"
+        return text
+
+    def _shown(self, lines: list[str]) -> str:
+        """The first two entries, then "+n more"; the caller has checked that there is at least one."""
+        text = "; ".join(lines[:2])
+        return text + (" (" + self.t["plan_more"].format(n=len(lines) - 2) + ")" if len(lines) > 2 else "")
+
+    def plan_brief_line(self) -> str:
+        """One line for the morning brief: today's first block, the proposals and the questions. No model.
+
+        A day of the type "little time" (0 minutes) stays silent, except for one sentence when points are overdue.
+        Any error in the steward gives "": the brief goes on without the plan line.
+        """
+        t = self.t
+        try:
+            today = self._today()
+            plan, av, _hint = self._plan(today)
+            if av.minutes_on(today) == 0:
+                late = self._overdue_count()
+                return t["plan_little"].format(n=late) if late else ""
+            parts = [self._plan_part(plan, "plan_today", today)]
+            if plan.proposals:
+                parts.append(t["plan_proposals"].format(
+                    n=len(plan.proposals), items=self._shown([self._proposal_line(p) for p in plan.proposals])))
+            if plan.questions:
+                parts.append(t["plan_questions"].format(
+                    n=len(plan.questions),
+                    items=self._shown([t["plan_question"].format(id=p.id, condition=p.condition) for p in plan.questions])))
+            return " | ".join(p for p in parts if p)
+        except Exception as exc:  # noqa: BLE001 - the steward never stops the brief
+            log.warning("focus: plan line failed (%s)", type(exc).__name__)
+            return ""
+
+    def plan_evening_line(self) -> str:
+        """One line for the evening update: tomorrow's first block and the number of overdue points. No model."""
+        t = self.t
+        try:
+            if not self.store.points(self.person, limit=1):
+                return ""
+            tomorrow = self._today() + timedelta(days=1)
+            plan, av, _hint = self._plan(tomorrow)   # planned from tomorrow on: what is left today moves into it
+            parts = [t["plan_tomorrow_little"] if av.minutes_on(tomorrow) == 0
+                     else self._plan_part(plan, "plan_tomorrow", tomorrow)]
+            late = self._overdue_count()
+            if late:
+                parts.append(t["plan_overdue"].format(n=late))
+            return " | ".join(p for p in parts if p)
+        except Exception as exc:  # noqa: BLE001 - the steward never stops the evening update
+            log.warning("focus: evening plan line failed (%s)", type(exc).__name__)
+            return ""
 
     def _proposal_line(self, proposal: steward.Proposal) -> str:
         t, p = self.t, proposal.point

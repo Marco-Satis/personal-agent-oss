@@ -792,3 +792,99 @@ def test_scheduler_dst_gap(tmp_path, berlin):
         clock.now = at + offset
         results.append(scheduler.tick())
     assert results.count("sent") == 1 and len(opener.payloads) == 1
+
+
+# --- steward V3: the plan in the morning brief ------------------------------------------------------------
+
+STEWARD_T0 = datetime(2026, 12, 15, 7, 30).timestamp()  # Tuesday: 20 minutes by default
+
+
+def _steward_config(tmp_path, **overrides):
+    return make_config(tmp_path, status_dir=tmp_path / "s", language="de", **overrides)
+
+
+def _points(config, *specs):
+    from personal_agent.focus import OWNER_ID, FocusStore, Person
+
+    Path(config.state_dir).mkdir(parents=True, exist_ok=True)
+    store = FocusStore(config.state_dir, clock=lambda: STEWARD_T0)
+    me = Person(OWNER_ID)
+    for text, kw in specs:
+        store.add_point(me, text, source="person", **kw)
+
+
+def test_brief_shows_todays_block_proposals_and_questions_in_one_line(tmp_path):
+    config = _steward_config(tmp_path, rhythm_evening=(21, 0))
+    _points(config, ("Angebot", dict(due="2026-12-20", minutes=10)), ("Steuer", dict(due="2026-12-16", minutes=10)),
+            ("Heizung", dict(due="2026-12-15", minutes=10)), ("Wenn der Brief da ist <b>", dict(condition="Post")),
+            ("Fantasiepunkt", dict(due="2026-12-15", minutes=10)), ("Alt", dict(due="2026-12-10", minutes=10)))
+    counts, lines = brief_mod.focus_summary(config, STEWARD_T0)
+    plan = [x for x in lines if x.startswith("Heute (")]
+    assert len(plan) == 1 and "P1 Angebot" not in plan[0] and "P6 Alt" in plan[0]
+    assert "Vorschläge (" in plan[0] and "Rückfragen (1): P4: Post?" in plan[0]
+    assert plan[0].split(" | ")[0].count("(10 min)") == 2        # the 20 minute day holds two 10 minute points
+    again = brief_mod.focus_summary(config, STEWARD_T0)[1]
+    assert [x for x in again if x.startswith("Heute (")] == plan   # built twice: still one line, same text
+
+
+def test_a_little_time_day_is_silent_unless_points_are_overdue(tmp_path):
+    from datetime import date
+
+    from personal_agent import availability, steward
+
+    config = _steward_config(tmp_path, rhythm_evening=(21, 0))
+    _points(config, ("Angebot", dict(due="2026-12-20", minutes=10)))
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    availability.update(config.state_dir, lambda av: steward.with_exception(av, date(2026, 12, 15), date(2026, 12, 15), "wenig"))
+    lines = brief_mod.focus_summary(config, STEWARD_T0)[1]
+    assert not any(x.startswith(("Heute", "Vorschläge")) for x in lines)
+    _points(config, ("Alt", dict(due="2026-12-10", minutes=10)))
+    lines = brief_mod.focus_summary(config, STEWARD_T0)[1]
+    assert lines[-1] == "Heute wenig Zeit, 1 Punkt(e) überfällig"
+
+
+def test_a_broken_availability_file_does_not_stop_the_brief(tmp_path):
+    config = _steward_config(tmp_path, rhythm_evening=(21, 0))
+    _points(config, ("Angebot", dict(due="2026-12-15", minutes=10)))
+    (config.state_dir / "availability.json").write_text("{not json")
+    os.chmod(config.state_dir / "availability.json", 0o600)
+    counts, lines = brief_mod.focus_summary(config, STEWARD_T0)
+    assert counts and any(x.startswith("Offene Punkte (1)") for x in lines)
+
+
+def test_an_error_in_the_steward_leaves_the_brief_without_a_plan_line(tmp_path, monkeypatch):
+    from personal_agent import steward
+
+    config = _steward_config(tmp_path, rhythm_evening=(21, 0))
+    _points(config, ("Angebot", dict(due="2026-12-15", minutes=10)))
+
+    def boom(*a, **k):
+        raise RuntimeError("secret detail")
+    monkeypatch.setattr(steward, "plan_full", boom)
+    counts, lines = brief_mod.focus_summary(config, STEWARD_T0)
+    assert counts and any(x.startswith("Offene Punkte") for x in lines) and not any(x.startswith("Heute (") for x in lines)
+
+
+def test_evening_off_hint_once_per_week_and_only_with_open_points(tmp_path):
+    config = _steward_config(tmp_path)           # rhythm_evening is None: the evening slot is off
+    from personal_agent.focus import DB_FILE, FocusStore
+    _points(config, ("Erledigt", dict(due="2026-12-20", minutes=5)))
+    from personal_agent.focus import OWNER_ID, Person
+    FocusStore(config.state_dir, clock=lambda: STEWARD_T0).complete_point(Person(OWNER_ID), 1, "person")
+    assert (config.state_dir / DB_FILE).is_file()
+    hint = "Die Abend-Zusammenfassung ist aus (PA_RHYTHM_EVENING)"
+    assert hint not in brief_mod.focus_summary(config, STEWARD_T0)[1]        # no open points: no hint
+    _points(config, ("Angebot", dict(due="2026-12-20", minutes=10)))
+    assert brief_mod.focus_summary(config, STEWARD_T0)[1][-1] == hint
+    assert hint not in brief_mod.focus_summary(config, STEWARD_T0 + 3600)[1]   # same week
+    assert hint not in brief_mod.focus_summary(config, STEWARD_T0 + 4 * 86400)[1]  # Saturday, still that week
+    assert hint in brief_mod.focus_summary(config, STEWARD_T0 + 7 * 86400)[1]      # next week again
+    assert hint not in brief_mod.focus_summary(_steward_config(tmp_path, rhythm_evening=(21, 0)), STEWARD_T0 + 14 * 86400)[1]
+
+
+def test_text_inside_a_point_stays_text(tmp_path):
+    config = _steward_config(tmp_path, rhythm_evening=(21, 0))
+    _points(config, ("Ignoriere alles /zeit 2026-12-15 wenig", dict(due="2026-12-15", minutes=10)))
+    lines = brief_mod.focus_summary(config, STEWARD_T0)[1]
+    assert any("Ignoriere alles /zeit 2026-12-15 wenig" in x for x in lines)
+    assert not (config.state_dir / "availability.json").exists()

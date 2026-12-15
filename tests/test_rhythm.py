@@ -3,6 +3,7 @@
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -143,3 +144,56 @@ def test_weekly_only_on_its_day(env):
 def test_inactive_scheduler_does_nothing(env):
     sched, notifier = make(env, Clock(ts(29, 12, 30)))
     assert not sched.active and sched.tick() == []
+
+
+# --- steward V3: tomorrow's block in the evening update ---------------------------------------------------
+
+def _steward_points(config, now, *specs):
+    from personal_agent.focus import OWNER_ID, FocusStore, Person
+
+    Path(config.state_dir).mkdir(parents=True, exist_ok=True)
+    store = FocusStore(config.state_dir, clock=lambda: now)
+    for text, kw in specs:
+        store.add_point(Person(OWNER_ID), text, source="person", **kw)
+
+
+def test_evening_shows_the_block_of_tomorrow_and_the_overdue_count(env):
+    from personal_agent.rhythm import focus_evening_lines
+
+    now = datetime(2026, 12, 15, 18, 5).timestamp()      # Tuesday evening; Wednesday has 20 minutes
+    env.setenv("PA_LANGUAGE", "de")
+    config = Config.from_env()
+    _steward_points(config, now, ("Angebot", dict(due="2026-12-17", minutes=10)), ("Alt", dict(due="2026-12-10", minutes=10)),
+                    ("Fantasie <b>", dict(due="2026-12-30", minutes=5)))
+    lines = focus_evening_lines(config, now)
+    plan = [x for x in lines if x.startswith("Morgen")]
+    assert len(plan) == 1 and "P2 Alt (10 min)" in plan[0] and "P1 Angebot (10 min)" in plan[0]
+    assert plan[0].endswith("überfällig: 1")
+    assert lines[-1].startswith("Rückblick:")                        # the review hint stays the last line
+    assert len([x for x in focus_evening_lines(config, now) if x.startswith("Morgen")]) == 1   # built twice: one line
+
+
+def test_evening_on_a_little_time_tomorrow_says_so_and_a_broken_file_is_harmless(env):
+    from datetime import date
+
+    from personal_agent import availability, steward
+    from personal_agent.rhythm import focus_evening_lines
+
+    now = datetime(2026, 12, 15, 18, 5).timestamp()
+    env.setenv("PA_LANGUAGE", "de")
+    config = Config.from_env()
+    _steward_points(config, now, ("Angebot", dict(due="2026-12-30", minutes=10)))
+    availability.update(config.state_dir, lambda av: steward.with_exception(av, date(2026, 12, 16), date(2026, 12, 16), "wenig"))
+    assert "Morgen wenig Zeit, nichts Neues geplant" in focus_evening_lines(config, now)
+    (config.state_dir / "availability.json").write_text("[1,")
+    lines = focus_evening_lines(config, now)
+    assert lines and lines[0].startswith("Heute erledigt")
+
+
+def test_evening_slot_carries_the_plan_once_per_day(env):
+    clock = Clock(datetime(2026, 12, 15, 18, 0).timestamp())
+    env.setenv("PA_LANGUAGE", "de")
+    sched, notifier = make(env, clock, PA_RHYTHM_EVENING="18:00", PA_MODULES="brief,focus")
+    _steward_points(sched.config, clock.now, ("Angebot", dict(due="2026-12-17", minutes=10)))
+    assert sched.tick() == ["evening"] and sched.tick() == []
+    assert notifier.sent[0][1].count("Morgen (") == 1

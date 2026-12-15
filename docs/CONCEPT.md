@@ -364,6 +364,12 @@ outside service, and it runs unattended. Hence:
   silently. A point with a condition is never planned, it becomes a question. The availability lives in
   `state_dir/availability.json` (private, size capped, atomic writes, strict validation; broken means default
   plus a hint). `/zeit` shows or changes it; the audit log gets area `availability`, fixed words only.
+- Plan in the rhythm (steward V3): `FocusService.plan_brief_line` and `plan_evening_line` render one line each from
+  the same pure plan (no model, no network, no new route or tool) and are appended by `brief.focus_summary` and
+  `rhythm.focus_evening_lines`. Both catch every error and return an empty string, so the brief and the evening update
+  never depend on the steward. A `wenig` day stays silent unless points are overdue; the evening line is planned from
+  the next day on. A marker file `steward_hints.json` limits the "evening summary is off" hint to once per ISO week.
+  Point texts are only displayed; text inside them never changes points, deadlines or the plan.
 
 ### 3d. Tasks and helpers
 

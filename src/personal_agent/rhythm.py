@@ -162,6 +162,9 @@ def focus_evening_lines(config: "Config", now: float) -> list[str]:
         carried = service.carry_over()
         if carried:
             lines.insert(len(lines) - 1, service.t["carried"].format(items=service._items_text(carried)))
+        plan = service.plan_evening_line()   # steward V3: tomorrow's block; never raises
+        if plan:
+            lines.insert(len(lines) - 1, plan)
         _write_day_note(config, service, carried)
         return lines
     except Exception as exc:  # noqa: BLE001 - an update never fails because of the lists

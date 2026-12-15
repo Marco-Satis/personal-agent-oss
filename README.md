@@ -269,6 +269,12 @@ oldest first. A deadline is a latest date; what does not fit before it is never 
 /zeit löschen 24.12. bis 26.12.    # remove exactly that exception
 ```
 
+Stage V3 puts the plan into the existing messages, no new channel: the morning brief gets one extra line with today's
+first block, the first proposals and open conditions (a day of type `wenig` stays silent, except for one sentence when
+points are overdue), and the evening update (`PA_RHYTHM_EVENING`, off by default) gets one line with tomorrow's block and
+the number of overdue points. While the evening slot is off and points are open, the morning brief says so at most once
+per week. A failing plan (broken `availability.json`, database error) leaves the brief and the evening update unchanged.
+
 A waiting item stays on the list and still counts toward the limit of three. The focus view, the morning
 brief and the evening update show it with its date; once the date has passed it is marked as overdue.
 In the evening update the open focus items of today (or earlier) move to the next day, nothing is deleted,

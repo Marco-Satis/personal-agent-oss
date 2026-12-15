@@ -250,7 +250,40 @@ def focus_summary(config: "Config", now_ts: float) -> tuple[str, tuple[str, ...]
     except Exception as exc:  # noqa: BLE001 - the brief never fails because of the lists
         log.warning("brief: focus lists unreadable (%s)", type(exc).__name__)
         return "", ()
+    # Steward V3: the plan of the day and the one-a-week hint; both isolated, a failure leaves the lists as they are.
+    plan = service.plan_brief_line()
+    if plan:
+        lines = [*lines, plan]
+    hint = _evening_off_hint(config, service, now_ts)
+    if hint:
+        lines = [*lines, hint]
     return counts, tuple(lines)
+
+
+HINTS_FILE = "steward_hints.json"
+
+
+def _evening_off_hint(config: "Config", service, now_ts: float) -> str:
+    """"The evening summary is off", at most once per ISO week and only while open points exist.
+
+    Nothing when PA_RHYTHM_EVENING is set, when there are no open points, or when the marker cannot be
+    written (then no hint rather than a hint every day).
+    """
+    try:
+        if getattr(config, "rhythm_evening", None) is not None or not service.store.points(service.person, limit=1):
+            return ""
+        year, week, _ = datetime.fromtimestamp(now_ts).date().isocalendar()
+        key = f"{year}-W{week:02d}"
+        directory = Path(config.state_dir)
+        data = read_private_json(directory, HINTS_FILE, 4096, 1) or {}
+        if data.get("evening_off") == key:
+            return ""
+        if not write_private_json(directory, HINTS_FILE, {"version": 1, "evening_off": key}, prefix=".hints-"):
+            return ""
+        return service.t["plan_evening_off"]
+    except Exception as exc:  # noqa: BLE001 - a hint never stops the brief
+        log.warning("brief: evening hint failed (%s)", type(exc).__name__)
+        return ""
 
 
 def _texts(language: str) -> dict[str, str]:
