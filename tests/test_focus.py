@@ -9,10 +9,12 @@ import threading
 import pytest
 
 from personal_agent.backup import create_backup
+from personal_agent.bridge import TurnResult
 from personal_agent.focus import (
-    DB_FILE, MAX_FOCUS, MIGRATIONS, SHARED, FocusCommand, FocusError, FocusService, FocusStore, Person,
+    DB_FILE, MAX_FOCUS, MIGRATIONS, SHARED, TEXTS, FocusCommand, FocusError, FocusService, FocusStore, Person,
     parse_focus_command,
 )
+from personal_agent.quota import QuotaGuard
 from personal_agent.roles import Role
 from personal_agent.router import Router, RouterConfig
 
@@ -182,58 +184,84 @@ def test_text_is_cleaned_and_capped(store):
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("fokus", FocusCommand("show", "focus")),
-    ("Focus", FocusCommand("show", "focus")),
-    ("fokus Angebot Müller", FocusCommand("add", "focus", "Angebot Müller")),
-    ("fokus gemeinsam Steuer", FocusCommand("add", "focus", "Steuer", shared=True)),
-    ("einkauf privat Geschenk", FocusCommand("add", "shopping", "Geschenk", private=True)),
-    ("fokus #12", FocusCommand("move", "focus", item_id=12)),
-    ("fokus #12 gemeinsam", FocusCommand("move", "focus", shared=True, item_id=12)),
-    ("erledigt 7", FocusCommand("done", item_id=7)),
-    ("done #7", FocusCommand("done", item_id=7)),
-    ("verwerfen 3", FocusCommand("drop", item_id=3)),
-    ("erledigt", FocusCommand("usage")),
-    ("erledigt alles", FocusCommand("usage")),
-    ("fokus gemeinsam privat x", FocusCommand("usage")),
-    ("später", FocusCommand("show", "later")),
-    ("freude Kaffee in der Sonne", FocusCommand("add", "joy", "Kaffee in der Sonne")),
-    ("fokus gemeinsam", FocusCommand("add", "focus", "gemeinsam")),  # a lone keyword is text
+    ("/fokus", FocusCommand("show", "focus")),
+    ("/Focus", FocusCommand("show", "focus")),
+    ("/fokus Angebot Müller", FocusCommand("add", "focus", "Angebot Müller")),
+    ("/fokus gemeinsam Steuer", FocusCommand("add", "focus", "Steuer", shared=True)),
+    ("/einkauf privat Geschenk", FocusCommand("add", "shopping", "Geschenk", private=True)),
+    ("/fokus #12", FocusCommand("move", "focus", item_id=12)),
+    ("/fokus #12 gemeinsam", FocusCommand("move", "focus", shared=True, item_id=12)),
+    ("/erledigt 7", FocusCommand("done", item_id=7)),
+    ("/done #7", FocusCommand("done", item_id=7)),
+    ("/verwerfen 3", FocusCommand("drop", item_id=3)),
+    ("/erledigt", FocusCommand("usage")),
+    ("/erledigt alles", FocusCommand("usage")),
+    ("/fokus gemeinsam privat x", FocusCommand("usage")),
+    ("/später", FocusCommand("show", "later")),
+    ("/freude Kaffee in der Sonne", FocusCommand("add", "joy", "Kaffee in der Sonne")),
+    ("/fokus gemeinsam", FocusCommand("add", "focus", "gemeinsam")),  # a lone keyword is text
 ])
 def test_parse(text, expected):
     assert parse_focus_command(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "!fokus x", "focusing on it", "was ist fokus", "mail", "task x"])
+@pytest.mark.parametrize("text", [
+    "", "!fokus x", "focusing on it", "was ist fokus", "mail", "task x",
+    # T-14: without the leading "/" nothing is a shortcut, whatever the first word is
+    "fokus", "fokus Angebot Müller", "focus", "review the draft before Friday", "done with the call at five",
+    "done #7", "erledigt 7", "erledigt ist das noch nicht", "später", "später rufe ich zurück", "inbox leeren",
+    "freude pur", "rückblick auf die Woche", "matrix 2 sofort", "guter tag sport", "drop 3", "eisenhower 3 plan",
+    # a message the person forces to the assistant, and slash forms that are no command
+    "!/fokus x", "! /fokus x", "/", "/ fokus x", "/unbekannt", "/fokusieren", "/core:daily-plan", "//fokus",
+])
 def test_not_a_focus_command(text):
     assert parse_focus_command(text) is None
 
 
+def test_a_leading_slash_is_the_only_way_in():
+    assert parse_focus_command("/fokus Angebot") == FocusCommand("add", "focus", "Angebot")
+    assert parse_focus_command("  /FOKUS Angebot ") == FocusCommand("add", "focus", "Angebot")
+    assert parse_focus_command("/review the draft") == FocusCommand("review", arg="the draft")
+    assert parse_focus_command("/done 4") == FocusCommand("done", item_id=4)
+    assert parse_focus_command("/guter tag sport") == FocusCommand("good_day", arg="sport")
+
+
+@pytest.mark.parametrize("language", sorted(TEXTS))
+def test_help_and_hint_texts_name_the_commands_with_the_slash(language):
+    texts = TEXTS[language]
+    for key in ("usage", "good_usage", "matrix_usage", "evening_hint"):
+        assert "/" in texts[key], key
+    assert "/fokus" in texts["usage"] and "/erledigt" in texts["usage"] and "/verwerfen" in texts["usage"]
+    assert "/rückblick" in texts["evening_hint"] and "/matrix" in texts["evening_hint"]
+    assert " erledigt <" not in texts["usage"].replace("/erledigt", "") and " fokus " not in texts["usage"].replace("/fokus", "")
+
+
 def test_service_round_trip(store):
     svc = FocusService(store, A, "de")
-    assert svc.command(parse_focus_command("fokus Angebot schreiben")) == ("#1 in Fokus eingetragen", False)
-    svc.command(parse_focus_command("fokus gemeinsam Steuer"))
-    board, err = svc.command(parse_focus_command("fokus"))
+    assert svc.command(parse_focus_command("/fokus Angebot schreiben")) == ("#1 in Fokus eingetragen", False)
+    svc.command(parse_focus_command("/fokus gemeinsam Steuer"))
+    board, err = svc.command(parse_focus_command("/fokus"))
     assert not err and "Fokus · du" in board and "#1 Angebot schreiben" in board and "Fokus · gemeinsam" in board
-    assert svc.command(parse_focus_command("erledigt 1"))[0] == "#1 erledigt: Angebot schreiben"
-    assert "✓ #1 Angebot schreiben" in svc.command(parse_focus_command("fokus"))[0]  # done stays today
-    text, err = svc.command(parse_focus_command("erledigt 99"))
+    assert svc.command(parse_focus_command("/erledigt 1"))[0] == "#1 erledigt: Angebot schreiben"
+    assert "✓ #1 Angebot schreiben" in svc.command(parse_focus_command("/fokus"))[0]  # done stays today
+    text, err = svc.command(parse_focus_command("/erledigt 99"))
     assert err and text == "no item #99"
-    assert svc.command(parse_focus_command("einkauf"))[0] == "Einkaufsliste\n  (leer)"
+    assert svc.command(parse_focus_command("/einkauf"))[0] == "Einkaufsliste\n  (leer)"
 
 
 def test_done_items_from_yesterday_leave_the_board(store):
     svc = FocusService(store, A, "en")
-    svc.command(parse_focus_command("focus old"))
-    svc.command(parse_focus_command("done 1"))
+    svc.command(parse_focus_command("/focus old"))
+    svc.command(parse_focus_command("/done 1"))
     store.clock_box["now"] = T0 + 86_400
-    assert "old" not in svc.command(parse_focus_command("focus"))[0]
+    assert "old" not in svc.command(parse_focus_command("/focus"))[0]
 
 
 def test_full_list_reply(store):
     svc = FocusService(store, A, "en")
     for n in range(MAX_FOCUS):
-        svc.command(parse_focus_command(f"focus t{n}"))
-    assert svc.command(parse_focus_command("focus t3")) == ("focus list full (3): #4 went to Later", False)
+        svc.command(parse_focus_command(f"/focus t{n}"))
+    assert svc.command(parse_focus_command("/focus t3")) == ("focus list full (3): #4 went to Later", False)
 
 
 class NoSession:
@@ -252,10 +280,50 @@ class RefusingGuard:
 def test_router_answers_focus_at_tier_1(store):
     router = Router(NoSession(), None, RefusingGuard(), RouterConfig(), statuses=lambda: [],
                     focus=FocusService(store, A, "en"))
-    assert router.is_tier1("fokus Angebot")
-    reply = router.handle("fokus Angebot")
+    assert router.is_tier1("/fokus Angebot")
+    reply = router.handle("/fokus Angebot")
     assert reply.tier == 1 and reply.text == "added #1 to Focus"
     assert "Focus lists" in router.handle("help").text
+
+
+class Recorder:
+    """A main session that only records what reaches it."""
+
+    def __init__(self):
+        self.sent = []
+        self.last_rate_limit = None
+
+    def send(self, text, on_event=None):
+        self.sent.append(text)
+        return TurnResult("assistant answer", "sid", False, "success", [], 0.0, None)
+
+    def close(self, timeout_s=10):
+        pass
+
+
+def test_sentences_without_the_slash_reach_the_assistant_and_leave_the_lists_alone(store):
+    main = Recorder()
+    router = Router(main, None, QuotaGuard(0.9, None), RouterConfig(small_model=None), statuses=lambda: [],
+                    focus=FocusService(store, A, "en"))
+    sentences = ["review the draft before Friday", "done with the call at five", "fokus Angebot",
+                 "erledigt 1 ist das nicht", "später rufe ich zurück", "inbox leeren und dann Mails"]
+    for sentence in sentences:
+        assert not router.is_tier1(sentence), sentence
+        reply = router.handle(sentence)
+        assert reply.tier == 3 and reply.text == "assistant answer", sentence
+    assert main.sent == sentences
+    assert all(store.items(A, name) == [] for name in ("focus", "inbox", "later", "shopping", "joy"))
+    assert store.review(A) == ([], [])  # no highlight, no good-day point was saved from a sentence
+
+
+def test_the_slash_form_stays_tier_1_and_a_forced_message_never_becomes_a_shortcut(store):
+    main = Recorder()
+    router = Router(main, None, QuotaGuard(0.9, None), RouterConfig(small_model=None), statuses=lambda: [],
+                    focus=FocusService(store, A, "en"))
+    assert router.handle("/fokus Angebot").text == "added #1 to Focus"
+    refused = router.handle("!/fokus Zweites")  # forced to the assistant: a bare "/name" is refused there
+    assert refused.is_error and main.sent == []
+    assert [i.text for i in store.items(A, "focus")] == ["Angebot"]
 
 
 def test_router_without_focus_module_leaves_the_words_alone():
@@ -297,15 +365,15 @@ def test_backup_fails_loudly_on_a_broken_database(tmp_path):
 
 def test_review_highlights_and_good_day(store):
     svc = FocusService(store, A, "de")
-    svc.command(parse_focus_command("fokus Angebot"))
-    svc.command(parse_focus_command("erledigt 1"))
-    assert svc.command(parse_focus_command("rückblick Kunde war begeistert")) == ("Highlight gespeichert (1/2)", False)
-    assert svc.command(parse_focus_command("rückblick Sonne"))[0] == "Highlight gespeichert (2/2)"
-    text, err = svc.command(parse_focus_command("rückblick noch eins"))
+    svc.command(parse_focus_command("/fokus Angebot"))
+    svc.command(parse_focus_command("/erledigt 1"))
+    assert svc.command(parse_focus_command("/rückblick Kunde war begeistert")) == ("Highlight gespeichert (1/2)", False)
+    assert svc.command(parse_focus_command("/rückblick Sonne"))[0] == "Highlight gespeichert (2/2)"
+    text, err = svc.command(parse_focus_command("/rückblick noch eins"))
     assert err and "2 highlights" in text
-    assert svc.command(parse_focus_command("guter tag sport paar")) == ("Guter Tag: Zeit als Paar, Sport", False)
-    assert svc.command(parse_focus_command("guter tag fliegen"))[0].startswith("So geht es: guter tag")
-    shown = svc.command(parse_focus_command("rückblick"))[0]
+    assert svc.command(parse_focus_command("/guter tag sport paar")) == ("Guter Tag: Zeit als Paar, Sport", False)
+    assert svc.command(parse_focus_command("/guter tag fliegen"))[0].startswith("So geht es: /guter tag")
+    shown = svc.command(parse_focus_command("/rückblick"))[0]
     assert "✓ #1 Angebot" in shown and "★ Kunde war begeistert" in shown and "Guter Tag: Zeit als Paar, Sport" in shown
     # reviews are per person: the other owner has their own
     assert store.review(B) == ([], [])
@@ -319,12 +387,12 @@ def test_device_cannot_write_a_review(store):
 
 def test_brief_and_evening_views(store):
     svc = FocusService(store, A, "de")
-    for text in ("fokus Angebot", "fokus gemeinsam Steuer", "inbox Idee", "einkauf Milch", "freude Kaffee draußen"):
+    for text in ("/fokus Angebot", "/fokus gemeinsam Steuer", "/inbox Idee", "/einkauf Milch", "/freude Kaffee draußen"):
         svc.command(parse_focus_command(text))
     counts, lines = svc.brief_view()
     assert counts == "dein Fokus 1/3 offen · gemeinsam 1 · Inbox 1 · Einkauf 1"
     assert lines == ["Fokus · du: #1 Angebot", "Fokus · gemeinsam: #2 Steuer", "Freudeinsel: Kaffee draußen"]
-    svc.command(parse_focus_command("erledigt 2"))
+    svc.command(parse_focus_command("/erledigt 2"))
     evening = svc.evening_lines()
     assert evening[0] == "Heute erledigt: 1: Steuer" and evening[1] == "Noch offen in deinem Fokus: #1 Angebot"
     assert evening[2].startswith("Rückblick:")
@@ -365,11 +433,11 @@ def test_brief_and_evening_read_the_lists_without_creating_them(tmp_path):
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("matrix 3 sofort", FocusCommand("matrix", arg="sofort", item_id=3)),
-    ("matrix #3 planen", FocusCommand("matrix", arg="planen", item_id=3)),
-    ("eisenhower 3 delegate", FocusCommand("matrix", arg="delegate", item_id=3)),
-    ("matrix 3", FocusCommand("matrix_usage")),
-    ("matrix 3 bald", FocusCommand("matrix_usage")),
+    ("/matrix 3 sofort", FocusCommand("matrix", arg="sofort", item_id=3)),
+    ("/matrix #3 planen", FocusCommand("matrix", arg="planen", item_id=3)),
+    ("/eisenhower 3 delegate", FocusCommand("matrix", arg="delegate", item_id=3)),
+    ("/matrix 3", FocusCommand("matrix_usage")),
+    ("/matrix 3 bald", FocusCommand("matrix_usage")),
 ])
 def test_parse_matrix(text, expected):
     assert parse_focus_command(text) == expected
@@ -377,17 +445,17 @@ def test_parse_matrix(text, expected):
 
 def test_matrix_places_items_and_orders_the_evening(store):
     svc = FocusService(store, A, "de")
-    for text in ("fokus Steuer", "fokus Angebot", "fokus Ablage"):
+    for text in ("/fokus Steuer", "/fokus Angebot", "/fokus Ablage"):
         svc.command(parse_focus_command(text))
-    assert svc.command(parse_focus_command("matrix 2 sofort")) == ("#2: sofort", False)
-    assert svc.command(parse_focus_command("matrix 3 abgeben")) == ("#3: abgeben", False)
+    assert svc.command(parse_focus_command("/matrix 2 sofort")) == ("#2: sofort", False)
+    assert svc.command(parse_focus_command("/matrix 3 abgeben")) == ("#3: abgeben", False)
     assert store.matrix_of(2) == (True, True) and store.matrix_of(1) is None
     evening = svc.evening_lines()[1]
     assert evening == "Noch offen in deinem Fokus: #2 Angebot (sofort); #3 Ablage (abgeben); #1 Steuer"
-    svc.command(parse_focus_command("erledigt 2"))
-    text, err = svc.command(parse_focus_command("matrix 2 planen"))
+    svc.command(parse_focus_command("/erledigt 2"))
+    text, err = svc.command(parse_focus_command("/matrix 2 planen"))
     assert err and "already done" in text
-    assert svc.command(parse_focus_command("matrix 9 planen"))[1]  # unknown item
+    assert svc.command(parse_focus_command("/matrix 9 planen"))[1]  # unknown item
 
 
 def test_matrix_follows_the_edit_rights(store):
@@ -413,12 +481,12 @@ def test_every_change_leaves_one_audit_line_without_text(store, tmp_path):
     from personal_agent.audit import AUDIT_FILE, read_audit
 
     svc = FocusService(store, A, "de")
-    for text in ("fokus geheime Notiz", "fokus Angebot", "inbox Idee", "später #3", "matrix 2 sofort",
-                 "erledigt 2", "verwerfen 1", "rückblick Kunde begeistert", "guter tag sport"):
+    for text in ("/fokus geheime Notiz", "/fokus Angebot", "/inbox Idee", "/später #3", "/matrix 2 sofort",
+                 "/erledigt 2", "/verwerfen 1", "/rückblick Kunde begeistert", "/guter tag sport"):
         assert not svc.command(parse_focus_command(text))[1], text
     # reads, usage answers and refused changes leave nothing
-    for text in ("fokus", "später", "rückblick", "erledigt", "matrix 3", "guter tag fliegen", "erledigt 99",
-                 "erledigt 2"):
+    for text in ("/fokus", "/später", "/rückblick", "/erledigt", "/matrix 3", "/guter tag fliegen", "/erledigt 99",
+                 "/erledigt 2"):
         svc.command(parse_focus_command(text))
     assert _change_lines(tmp_path) == [
         ("add", "item:1", "person", "anna"), ("add", "item:2", "person", "anna"),
@@ -440,7 +508,7 @@ def test_assistant_changes_are_marked_and_each_person_is_named(store, tmp_path):
     assert problem is None and not anna.command(command, source=AGENT_SOURCE)[1]
     anna.command(FocusCommand("done", item_id=1), source=AGENT_SOURCE)
     anna.command(FocusCommand("show", "focus"), source=AGENT_SOURCE)  # a read by the assistant: no line
-    FocusService(store, B, "en").command(parse_focus_command("focus own thing"))
+    FocusService(store, B, "en").command(parse_focus_command("/focus own thing"))
     assert _change_lines(tmp_path) == [("add", "item:1", "assistant", "anna"), ("done", "item:1", "assistant", "anna"),
                                        ("add", "item:2", "person", "ben")]
 
@@ -452,7 +520,7 @@ def test_an_unwritable_audit_log_never_fails_the_change(store, tmp_path):
     elsewhere.write_text("")
     (tmp_path / AUDIT_FILE).symlink_to(elsewhere)  # the log refuses symlinks, so the write fails
     svc = FocusService(store, A, "en")
-    text, err = svc.command(parse_focus_command("focus still saved"))
+    text, err = svc.command(parse_focus_command("/focus still saved"))
     assert not err and text == "added #1 to Focus"
     assert [i.text for i in store.items(A, "focus")] == ["still saved"]
     assert elsewhere.read_text() == ""

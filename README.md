@@ -230,20 +230,22 @@ agent[1]> task 3f2a9c queued (0 running, 0 ahead) · result: outputs/tasks/3f2a9
 
 Module `focus`: a focus list per person with **at most three open items**, a shared list, an inbox for
 everything that comes to mind, a "later" list, a shopping list and a joy island (one nice thing a day).
-The commands are answered without a model, in the chat, over Telegram and ntfy:
+The commands start with a slash and are answered without a model, in the chat, over Telegram and ntfy.
+A message without the leading `/` is never taken for a command, so a sentence like "review the draft
+before Friday" goes to the assistant as usual:
 
 ```
-fokus                         # today's board: yours, shared, then the others' (done items stay until midnight)
-fokus Angebot schreiben       # add to your focus list; a fourth open item goes to "later" instead
-fokus gemeinsam Steuer        # add to the shared list
-fokus #12 [gemeinsam]         # move item 12 (e.g. from the inbox) to a focus list; refused when it is full
-erledigt 12 · verwerfen 12    # done / dropped; nothing is ever deleted
-matrix 12 sofort|planen|abgeben|streichen   # Eisenhower: do, plan, hand over, drop
-rückblick [<highlight>] · guter tag sport paar …   # evening review: 1-2 highlights, what made a good day
-inbox|später|einkauf|freude [privat] [<text>]   # show a list, or add to it
+/fokus                        # today's board: yours, shared, then the others' (done items stay until midnight)
+/fokus Angebot schreiben      # add to your focus list; a fourth open item goes to "later" instead
+/fokus gemeinsam Steuer       # add to the shared list
+/fokus #12 [gemeinsam]        # move item 12 (e.g. from the inbox) to a focus list; refused when it is full
+/erledigt 12 · /verwerfen 12  # done / dropped; nothing is ever deleted
+/matrix 12 sofort|planen|abgeben|streichen   # Eisenhower: do, plan, hand over, drop
+/rückblick [<highlight>] · /guter tag sport paar …   # evening review: 1-2 highlights, what made a good day
+/inbox|/später|/einkauf|/freude [privat] [<text>]    # show a list, or add to it
 ```
 
-English words work too (`focus`, `done`, `drop`, `later`, `shopping`, `joy`, `shared`, `private`).
+English words work too (`/focus`, `/done`, `/drop`, `/later`, `/shopping`, `/joy`, `shared`, `private`).
 The assistant works on the same lists through its own tool (`mcp__pa__focus`): it can show, add, move,
 finish and drop items for the person it talks to, with that person's rights. Changes to your own and the
 shared lists run without a prompt; a change to someone else's list, and any change in a turn that carries

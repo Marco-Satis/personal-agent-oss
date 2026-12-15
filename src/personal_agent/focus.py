@@ -8,9 +8,12 @@ shopping list and a joy island. The rules live here, in code, not in a prompt:
 2. A private item is visible and editable for its owner only, whatever their role.
 3. Done items stay (status "done" with a time), so the evening review can show them;
    "drop" marks an item as dropped, nothing is ever deleted here.
-4. The assistant changes lists only through the focus tool of the approval broker: on the person's
-   own and the shared lists without a prompt (a turn with vault notes, a skill or a helper task
-   always asks), on any other list only after the person approved it (approval.py, Tiefen-Audit T-15).
+4. The assistant changes lists only through the focus tool of the approval broker (add, move,
+   done, drop, matrix, highlight, good day): on the person's own and the shared lists without a
+   prompt (a turn with vault notes, a skill or helper output always asks), on any other list only after
+   the person approved it. Every change lands in the audit log (approval.py, Tiefen-Audit T-15).
+5. The person's own shortcuts (tier 1, no model) start with "/": "/fokus ...", "/erledigt 3".
+   A message without the leading "/" is never taken for a shortcut and goes to the assistant.
 
 Storage is one SQLite file (stdlib, state_dir/focus.db, 0600), schema versioned with
 PRAGMA user_version and migrations that only go forward. Every call opens its own short
@@ -511,9 +514,18 @@ _WORD_TO_LIST = {word: name for name, words in LIST_WORDS.items() for word in wo
 
 
 def parse_focus_command(text: str) -> FocusCommand | None:
-    """The tier-1 focus command in text, or None. "!fokus ..." always goes to the assistant."""
+    """The tier-1 focus command in text, or None.
+
+    A command starts with "/" directly followed by its word: "/fokus Angebot schreiben",
+    "/erledigt 7", "/rückblick ...". Everything else goes on to the assistant, so a sentence
+    like "review the draft" or "done with the call" is never taken for a shortcut (Tiefen-Audit
+    T-14, Marco 15.12.2026). "!/fokus ..." and "!fokus ..." always go to the assistant.
+    """
     s = (text or "").strip()
-    if not s or s.startswith("!"):
+    if not s.startswith("/"):
+        return None
+    s = s[1:]
+    if not s or s[0].isspace():
         return None
     first, _, rest = s.partition(" ")
     word = first.lower()
@@ -613,10 +625,10 @@ TEXTS = {
         "you": "you", "shared": "shared", "empty": "(empty)", "added": "added #{id} to {list}",
         "full": "focus list full ({max}): #{id} went to Later",
         "done": "#{id} done: {text}", "dropped": "#{id} dropped: {text}", "moved": "#{id} moved to {list}",
-        "usage": "usage: fokus [gemeinsam|privat] <text> · fokus #<n> [gemeinsam] · erledigt <n> · "
-                 "verwerfen <n> · inbox|später|einkauf|freude [privat] [<text>] · rückblick [<highlight>] · "
-                 "guter tag basics|paar|allein|sport|balance|beruf",
-        "good_usage": "usage: guter tag <points> (basics, paar, allein, sport, balance, beruf)",
+        "usage": "usage: /fokus [gemeinsam|privat] <text> · /fokus #<n> [gemeinsam] · /erledigt <n> · "
+                 "/verwerfen <n> · /inbox|/später|/einkauf|/freude [privat] [<text>] · /rückblick [<highlight>] · "
+                 "/guter tag basics|paar|allein|sport|balance|beruf",
+        "good_usage": "usage: /guter tag <points> (basics, paar, allein, sport, balance, beruf)",
         "review": "Review {day}", "highlights": "Highlights", "good_day": "Good day",
         "finished": "Done today", "highlight_added": "highlight saved ({n}/{max})",
         "good_saved": "good day: {points}",
@@ -624,10 +636,10 @@ TEXTS = {
                    "balance": "balance", "work": "progress at work"},
         "brief_counts": "your focus {own}/{max} open · shared {shared} · inbox {inbox} · shopping {shopping}",
         "evening_done": "Done today: {n}", "evening_open": "Still open in your focus: {items}",
-        "evening_hint": "Review: rückblick <highlight> (1-2) · guter tag sport paar … · "
-                        "open items: matrix <n> sofort|planen|abgeben|streichen, später #<n>",
+        "evening_hint": "Review: /rückblick <highlight> (1-2) · /guter tag sport paar … · "
+                        "open items: /matrix <n> sofort|planen|abgeben|streichen, /später #<n>",
         "joy_today": "Joy island: {text}",
-        "matrix_usage": "usage: matrix <n> sofort|planen|abgeben|streichen (Eisenhower)",
+        "matrix_usage": "usage: /matrix <n> sofort|planen|abgeben|streichen (Eisenhower)",
         "matrix_set": "#{id}: {quadrant}",
         "q_do": "do now", "q_plan": "plan", "q_delegate": "hand over", "q_drop": "drop",
     },
@@ -636,10 +648,10 @@ TEXTS = {
         "you": "du", "shared": "gemeinsam", "empty": "(leer)", "added": "#{id} in {list} eingetragen",
         "full": "Fokusliste voll ({max}): #{id} liegt unter Später",
         "done": "#{id} erledigt: {text}", "dropped": "#{id} verworfen: {text}", "moved": "#{id} nach {list} verschoben",
-        "usage": "So geht es: fokus [gemeinsam|privat] <Text> · fokus #<n> [gemeinsam] · erledigt <n> · "
-                 "verwerfen <n> · inbox|später|einkauf|freude [privat] [<Text>] · rückblick [<Highlight>] · "
-                 "guter tag basics|paar|allein|sport|balance|beruf",
-        "good_usage": "So geht es: guter tag <Punkte> (basics, paar, allein, sport, balance, beruf)",
+        "usage": "So geht es: /fokus [gemeinsam|privat] <Text> · /fokus #<n> [gemeinsam] · /erledigt <n> · "
+                 "/verwerfen <n> · /inbox|/später|/einkauf|/freude [privat] [<Text>] · /rückblick [<Highlight>] · "
+                 "/guter tag basics|paar|allein|sport|balance|beruf",
+        "good_usage": "So geht es: /guter tag <Punkte> (basics, paar, allein, sport, balance, beruf)",
         "review": "Rückblick {day}", "highlights": "Highlights", "good_day": "Guter Tag",
         "finished": "Heute erledigt", "highlight_added": "Highlight gespeichert ({n}/{max})",
         "good_saved": "Guter Tag: {points}",
@@ -647,10 +659,10 @@ TEXTS = {
                    "balance": "Balance", "work": "beruflicher Fortschritt"},
         "brief_counts": "dein Fokus {own}/{max} offen · gemeinsam {shared} · Inbox {inbox} · Einkauf {shopping}",
         "evening_done": "Heute erledigt: {n}", "evening_open": "Noch offen in deinem Fokus: {items}",
-        "evening_hint": "Rückblick: rückblick <Highlight> (1–2) · guter tag sport paar … · "
-                        "Offenes einplanen: matrix <n> sofort|planen|abgeben|streichen, später #<n>",
+        "evening_hint": "Rückblick: /rückblick <Highlight> (1–2) · /guter tag sport paar … · "
+                        "Offenes einplanen: /matrix <n> sofort|planen|abgeben|streichen, /später #<n>",
         "joy_today": "Freudeinsel: {text}",
-        "matrix_usage": "So geht es: matrix <n> sofort|planen|abgeben|streichen (Eisenhower)",
+        "matrix_usage": "So geht es: /matrix <n> sofort|planen|abgeben|streichen (Eisenhower)",
         "matrix_set": "#{id}: {quadrant}",
         "q_do": "sofort", "q_plan": "planen", "q_delegate": "abgeben", "q_drop": "streichen",
     },

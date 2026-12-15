@@ -352,15 +352,15 @@ def test_an_unexpected_turn_error_ends_the_job_and_old_jobs_expire(tmp_path):
     config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "s", port=0, chat_devices=True)
     chat = DeviceChat(config, DeviceStore(config.state_dir), lambda say: Broken(), has_login=lambda: True,
                       monotonic=lambda: now[0])
-    code, payload = chat.submit("phone", "fokus")
+    code, payload = chat.submit("phone", "/fokus")
     assert code == 202 and chat.work_once(timeout=0.01)
     code, body = chat.result("phone", payload["id"], 0)
     assert code == 200 and "KeyError" in body["reply"]
     for i in range(devchat.MAX_JOBS):  # jobs nobody runs (the worker is gone) fill the table
         chat._jobs[f"stuck{i:011d}"] = devchat.Job(f"stuck{i:011d}", "phone", "x", now[0])
-    assert chat.submit("phone", "fokus")[0] == 429
+    assert chat.submit("phone", "/fokus")[0] == 429
     now[0] += devchat.STALE_JOB_S + 1
-    assert chat.submit("phone", "fokus")[0] == 202  # an hour later the stuck jobs are gone
+    assert chat.submit("phone", "/fokus")[0] == 202  # an hour later the stuck jobs are gone
 
 
 # --- T-03: empty Twilio fields count for the signature ---------------------------------------------------------
