@@ -283,6 +283,9 @@ class Catalog:
     def scan(self, rec: RootRecord, parent: str = "", *, recursive: bool = True) -> ScanResult:
         """Read the root (or one folder) into the catalog within the limits.
 
+        The disk is read inside the write transaction (bounded by the budget, 5 s): moving the reading out
+        of it would need a two-phase scan; until then a search rescan can make other writers wait (audit F-15).
+
         A complete full scan removes rows that were not seen. A folder refresh removes the missing
         children of that folder. A partial scan removes nothing. RootError when the root changed.
         """

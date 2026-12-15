@@ -1370,6 +1370,8 @@ class WebHandler(Handler):
                 self._json(415, {"error": "the content does not fit the file type"})
             elif isinstance(exc, fileupload.BadLength):
                 self._json(400, {"error": "the body does not match Content-Length"})
+            elif isinstance(exc, fileupload.TooSlow):
+                self._json(408, {"error": "the upload was too slow and was stopped; try again with a better connection"})
             elif isinstance(exc, fileupload.Aborted):
                 self._json(400, {"error": "the upload was interrupted"})
             elif isinstance(exc, QuotaError):

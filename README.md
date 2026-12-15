@@ -1281,7 +1281,9 @@ counted as it arrives: more bytes than announced, or a connection that ends earl
 The finished file is synced and gets its name in one step that never replaces anything (mode 0640, no execute bit); a
 name taken in the last instant is a 409, never an overwrite. Unknown extensions are accepted but are never shown
 inline. The upload is journaled and audited with the entry id only, never a name; undoing it moves the new file into
-the trash. Leftover temporary files of the app older than one hour are removed at the next upload.
+the trash. Leftover temporary files of the app older than one hour are removed at the next upload; until then those older than
+one upload may last (15 minutes) count toward the quota. A sender that stays below 10 KB/s over a whole minute is
+stopped (408) so that it does not hold one of the four transfer places.
 
 ### The trash of the file area
 
@@ -1289,7 +1291,8 @@ Nothing in the file area is deleted by ordering. `POST /api/files/<id>/trash` (s
 changes) moves a file or folder with `RENAME_NOREPLACE` to `.nightporch/trash/<YYYY-MM-DD>/<id>` on the same file
 system, through checked descriptors only (the folders are 0700 and ours). The entry vanishes from lists and search
 and stays reachable through the trash. The trash counts toward the 5 GB quota, and an entry that is already in the
-trash cannot be put in again.
+trash cannot be put in again. After a crash, listing the trash drops entries whose object is gone and lists objects
+that have no entry; it never deletes anything for that.
 
 - `GET /api/files/trash` lists the entries (newest first): number, id, display name, kind, size, number of files,
   deletion time, remaining days (of 30) and who triggered it (`person` or `assistant`).

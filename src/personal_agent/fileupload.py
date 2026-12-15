@@ -45,6 +45,8 @@ SWEEP_LOOK_AT = 200                          # names looked at per sweep
 CHUNK = 64 * 1024
 HEAD_BYTES = 8192                            # the start of the file the type check looks at
 MAX_SECONDS = 900                            # one upload may take this long, whatever the speed
+MIN_RATE_BYTES_S = 10 * 1024                 # slower than this over a whole window is a stalled sender (it holds a slot)
+MIN_RATE_WINDOW_S = 60
 
 
 class TooLarge(FilesError):
@@ -67,6 +69,12 @@ class Aborted(FilesError):
     """The sender stopped, was too slow or the connection broke."""
 
     code = "aborted"
+
+
+class TooSlow(Aborted):
+    """The sender delivered less than MIN_RATE_BYTES_S over a window of MIN_RATE_WINDOW_S seconds."""
+
+    code = "too_slow"
 
 
 MagicCheck = Callable[[str, bytes, bool], bool]
@@ -284,10 +292,16 @@ def _stream(incoming: Incoming, read: Callable[[int], bytes], length: int, name:
     if length == 0 and not magic(name, b"", True):
         raise TypeMismatch("the content does not fit the file type")
     got, head, checked = 0, bytearray(), length == 0
-    deadline = clock() + MAX_SECONDS
+    window_start, window_got = clock(), 0
+    deadline = window_start + MAX_SECONDS
     while got < length:
-        if clock() > deadline:
+        moment = clock()
+        if moment > deadline:
             raise Aborted("the upload took too long")
+        if moment - window_start >= MIN_RATE_WINDOW_S:
+            if got - window_got < MIN_RATE_BYTES_S * MIN_RATE_WINDOW_S:
+                raise TooSlow("the upload is too slow")      # frees the transfer slot for others
+            window_start, window_got = moment, got
         try:
             chunk = read(min(CHUNK, length - got))
         except (OSError, ValueError):

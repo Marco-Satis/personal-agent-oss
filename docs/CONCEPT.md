@@ -608,7 +608,9 @@ free disk (507), and only then takes one of the four transfer places. The body g
 in `.nightporch/incoming/` (created through checked descriptors with `O_EXCL|O_NOFOLLOW`, 0600; the folder is 0700, on
 the same device and ours, otherwise the root is reported unusable before anything changes), is counted as it is read
 and is checked against its extension once the first 8 KB are there. More bytes than announced (a socket heuristic: only
-bytes that already arrived can be seen), fewer bytes, or a stalled sender (15 minutes in all) discard the temporary file.
+bytes that already arrived can be seen), fewer bytes, a stalled sender (15 minutes in all) or one slower than 10 KB/s over a minute (so it frees its transfer place) discard
+the temporary file. Unfinished temporary files older than one upload may last still count toward the quota until the
+sweep removes them.
 The finished file is synced, set to 0640 on its own descriptor and renamed to its name with `RENAME_NOREPLACE` (or the
 same link-then-unlink fallback as ordering), after the folder, the name and the quota were judged again under the write
 lock. The reading itself runs outside that lock, so ordering is not blocked by a slow upload. The module has exactly one
@@ -625,7 +627,9 @@ since when is `.nightporch/trash.json` (entry number, origin folder identity, na
 trigger, inode of the object): the journal trims itself after a few hundred lines and so cannot carry a 30-day
 clock. The index is read through a descriptor (regular file, one link, ours, size-capped, strictly validated) and
 replaced by writing `trash.tmp` and renaming it; every change happens under the same write lock as ordering. The
-index is saved before the move and put back when the move fails, so it never lists something that did not move.
+index is saved before the move and put back when the move fails, so it never lists something that did not move. A crash between the index write and the move leaves a ghost entry;
+listing the trash (and every new put) reconciles: ghosts are dropped, an object without an entry is adopted as an
+entry (or only counted when it cannot be), and nothing is deleted by that.
 The trash bytes count toward the root quota (copy and upload judge the room minus the trash).
 
 Restore moves the object back with the same no-replace rename to the origin folder (found by the inode recorded

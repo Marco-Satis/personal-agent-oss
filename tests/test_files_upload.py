@@ -854,3 +854,52 @@ def test_a_stale_catalog_is_refreshed_before_the_quota_decision_only_after_a_com
     now[0] += 100
     with pytest.raises(QuotaError):
         organizer.upload(record, "", "no.txt", 10, reader(b"x" * 10), "marco", magic=magic_ok)
+
+
+# --- a stalled sender gives its slot back (F-15) ---------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def _trickle(clock, step_s, chunk):
+    """A sender that delivers `chunk` bytes per call and lets `step_s` seconds pass each time."""
+    def read(n):
+        clock.now += step_s
+        return b"x" * min(n, chunk)
+    return read
+
+
+def test_a_stalled_sender_is_stopped_after_one_window_and_leaves_nothing(svc, rec):
+    clock = _Clock()
+    with pytest.raises(fileupload.TooSlow) as caught:
+        fileupload.receive(rec.root, _trickle(clock, 10, 100), 5_000_000, "a.bin", magic=magic_ok, clock=clock)
+    assert isinstance(caught.value, fileupload.Aborted) and clock.now < fileupload.MAX_SECONDS
+    assert os.listdir(os.path.join(rec.root.path, files.APP_DIR, fileupload.INCOMING_DIR)) == []
+
+
+def test_a_slow_but_steady_sender_above_the_minimum_rate_goes_through(svc, rec):
+    clock = _Clock()
+    rate = fileupload.MIN_RATE_BYTES_S                       # exactly the minimum, per second
+    incoming = fileupload.receive(rec.root, _trickle(clock, 1, rate), rate * 150, "a.bin", magic=magic_ok, clock=clock)
+    try:
+        assert incoming.size == rate * 150
+    finally:
+        incoming.close()
+
+
+def test_a_fast_sender_that_pauses_a_little_is_not_cut_off(svc, rec):
+    clock = _Clock()
+    pauses = iter([30.0, 0.0, 0.0, 0.0, 0.0])
+
+    def read(n):
+        clock.now += next(pauses, 0.0)
+        return b"y" * min(n, 200_000)
+
+    incoming = fileupload.receive(rec.root, read, 800_000, "a.bin", magic=magic_ok, clock=clock)
+    incoming.close()
