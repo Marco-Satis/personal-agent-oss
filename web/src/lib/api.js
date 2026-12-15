@@ -48,7 +48,12 @@ export function explain(error) {
   switch (error.status) {
     case 0: return 'Der Server ist gerade nicht erreichbar. Prüfe die Verbindung und versuche es noch einmal.';
     case 401: return 'Das hat nicht geklappt. Prüfe deine Eingaben und versuche es noch einmal.';
-    case 429: return Number.isFinite(wait) && wait > 0
+    case 429: if (error.body.error === 'rate limited') {
+      return Number.isFinite(wait) && wait > 0
+        ? `Zu viele Änderungen kurz hintereinander. Bitte warte ${Math.ceil(wait)} Sekunden.`
+        : 'Zu viele Änderungen kurz hintereinander. Bitte warte kurz.';
+    }
+      return Number.isFinite(wait) && wait > 0
       ? `Zu viele Versuche. Bitte warte ${wait < 90 ? `${Math.ceil(wait)} Sekunden` : `${Math.ceil(wait / 60)} Minuten`}.`
       : 'Zu viele Versuche. Bitte warte kurz.';
     case 503: return 'Der Server ist gerade ausgelastet. Versuche es in ein paar Sekunden noch einmal.';

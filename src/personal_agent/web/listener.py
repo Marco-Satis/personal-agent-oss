@@ -37,7 +37,7 @@ from pathlib import Path
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
     DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_MAX_FAILS, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
-    USER_RE, Accounts, AuthError, Busy, Lockout, Pending, Sessions, address_key, csrf_token, device_token, device_user,
+    USER_RE, Accounts, AuthError, Busy, Lockout, Pending, RateLimit, Sessions, address_key, csrf_token, device_token, device_user,
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
@@ -139,6 +139,11 @@ def cookie(name: str, value: str, max_age: int) -> str:
     return f"{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max(0, int(max_age))}"
 
 
+# Writing routes with the narrower bucket: dropping an entry, settings and everything that holds secrets (MB621).
+SENSITIVE_WRITES = frozenset({"focus_drop", "settings_put", "secret_put", "secret_delete", "mail_accounts_put",
+                              "mail_accounts_delete"})
+
+
 class WebState:
     """What the web listener keeps besides the agent: accounts, sessions and the short-lived state."""
 
@@ -146,6 +151,7 @@ class WebState:
         self.accounts = Accounts(state_dir)
         self.sessions = Sessions(state_dir)
         self.lockout = Lockout()
+        self.rate = RateLimit()  # writing calls per session (MB621)
         self.key = server_key(state_dir)  # known-device cookies (review M3)
         prepare()  # the dummy hash, so the first unknown account takes no longer (review N7)
         self.pending_login = Pending()           # password passed, second factor missing
@@ -256,6 +262,11 @@ class WebHandler(Handler):
                 self._json(401, {"error": "unauthorized"})
                 return
             self.session_token, self.user = session
+            if method != "GET":  # before any check, so refused calls count too (MB621)
+                wait = self.web.rate.hit(self.session_token, route.name in SENSITIVE_WRITES)
+                if wait:
+                    self._rate_limited(wait)
+                    return
             sent = self.headers.get("X-CSRF-Token", "").encode("utf-8", "replace")  # bytes: any header is safe
             if method != "GET" and not (self._same_origin() and hmac.compare_digest(
                     sent, csrf_token(self.session_token).encode())):
@@ -336,6 +347,9 @@ class WebHandler(Handler):
 
     def _too_many(self, wait_s: int) -> None:
         self._reply(429, {"error": "too many attempts, wait", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
+
+    def _rate_limited(self, wait_s: int) -> None:
+        self._reply(429, {"error": "rate limited", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
 
     def _notice(self, text: str) -> None:
         notifier = self.agent.notifier

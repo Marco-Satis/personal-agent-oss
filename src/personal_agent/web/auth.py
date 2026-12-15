@@ -731,6 +731,55 @@ class Lockout:
                     recent.pop()
 
 
+WRITES_PER_MINUTE = 60          # every writing route, per signed-in session (MB621)
+SENSITIVE_WRITES_PER_MINUTE = 10  # drop, settings and secrets: the narrower bucket
+RATE_WINDOW_S = 60
+MAX_RATE_SESSIONS = 1_000
+
+
+class RateLimit:
+    """A sliding window of writing calls per session (MB621): too many in a minute get a wait, never a lock-out.
+
+    `hit` counts the call at once, before anything is run, so refused calls (401/403/400) count too and
+    guessing cannot be used to dodge the limit. A call over the limit is not counted again, so the wait
+    ends one window after the last accepted call. Kept in memory: a restart clears it.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.time, general: int | None = None,
+                 sensitive: int | None = None) -> None:
+        self.clock = clock
+        self.general = WRITES_PER_MINUTE if general is None else general
+        self.sensitive = SENSITIVE_WRITES_PER_MINUTE if sensitive is None else sensitive
+        self._calls: OrderedDict[tuple[str, bool], list[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def hit(self, key: str, sensitive: bool = False) -> int:
+        """0: go ahead (and the call is counted); otherwise the seconds to wait."""
+        now = self.clock()
+        with self._lock:
+            waits = []
+            fresh = {}
+            for bucket, limit in (((key, False), self.general), ((key, True), self.sensitive)):
+                if bucket[1] and not sensitive:
+                    continue
+                recent = [t for t in self._calls.get(bucket, []) if now - t < RATE_WINDOW_S]
+                fresh[bucket] = recent
+                if len(recent) >= limit:
+                    waits.append(recent[len(recent) - limit] + RATE_WINDOW_S - now)
+            if waits:
+                for bucket, recent in fresh.items():
+                    self._calls.pop(bucket, None)
+                    if recent:
+                        self._calls[bucket] = recent
+                return max(1, int(max(waits) + 0.999))
+            for bucket, recent in fresh.items():
+                self._calls.pop(bucket, None)
+                self._calls[bucket] = recent + [now]
+            while len(self._calls) > MAX_RATE_SESSIONS * 2:
+                self._calls.popitem(last=False)
+            return 0
+
+
 # --- known devices (review M3) --------------------------------------------------------------------------
 
 DEVICE_COOKIE = "__Host-pa_device"
