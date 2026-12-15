@@ -841,3 +841,23 @@ def test_a_long_name_on_the_card_keeps_its_ending():
     assert quoted.endswith('.exe"') and "…" in quoted and len(quoted) <= filetool.CARD_NAME_CHARS + 2
     assert filetool._quoted("kurz.txt") == '"kurz.txt"'
     assert filetool._quoted("b" * 80).startswith('"bbb') and "…" in filetool._quoted("b" * 80)
+
+
+def test_a_name_changed_after_the_card_was_shown_is_not_applied(env):
+    """The etag holds no name: renaming the object between card and run must not apply the old card (F-16)."""
+    env.put("a.txt")
+    a = env.entry("a.txt")
+    request = {"action": "rename", "id": a["id"], "name": "B.txt", "etag": a["etag"]}
+    verdict = env.decide(request)
+    assert verdict.allow and "a.txt" in env.channel.calls[-1].summary
+    env.tool.organizer.rename(env.rec, a["id"], "other.txt", a["etag"], "marco")   # the person renames it meanwhile
+    result = env.call(request)
+    assert result.get("isError") and "a name changed" in result["content"][0]["text"]
+    assert env.names() == ["other.txt"]
+
+
+def test_an_unchanged_card_still_runs(env):
+    env.put("a.txt")
+    a = env.entry("a.txt")
+    verdict, result, is_error = env.run({"action": "rename", "id": a["id"], "name": "B.txt", "etag": a["etag"]})
+    assert verdict.allow and not is_error and env.names() == ["B.txt"]

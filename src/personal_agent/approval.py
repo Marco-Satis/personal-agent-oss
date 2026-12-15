@@ -31,6 +31,7 @@ without asking.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import json
 import logging
@@ -839,7 +840,7 @@ class ApprovalScope:
     _approved_delegations: list = field(default_factory=list, repr=False)
     _delegations: int = field(default=0, repr=False)
     _approved_focus: list = field(default_factory=list, repr=False)
-    _approved_files: list = field(default_factory=list, repr=False)  # (input digest, approved as level 3)
+    _approved_files: list = field(default_factory=list, repr=False)  # (input digest, approved as level 3, card fingerprint or "")
 
     def begin_turn(self) -> None:
         assert self.broker is not None
@@ -1669,7 +1670,7 @@ class ApprovalBroker:
             with self._cond:
                 if not scope.turn_active.is_set():
                     return Verdict(False, "no active turn"), level, rid
-                scope._approved_files.append((digest, False))
+                scope._approved_files.append((digest, False, ""))
             return verdict, level, rid
         rec = tool.active()
         if rec is None:
@@ -1693,7 +1694,7 @@ class ApprovalBroker:
             with self._cond:
                 if not scope.turn_active.is_set():
                     return Verdict(False, "no active turn"), level, request.request_id
-                scope._approved_files.append((digest, elevated))
+                scope._approved_files.append((digest, elevated, hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()))
         return verdict, level, request.request_id
 
     def files(self, scope: ApprovalScope, frame: dict) -> Verdict:
@@ -1721,6 +1722,15 @@ class ApprovalBroker:
         if filetool.is_change(op) and not entry[1] and (turn.seen or context):
             # approved as level 2, but text was read since: the typed confirmation is needed now
             return Verdict(False, "file content was read since the approval; ask again")
+        if filetool.is_change(op) and entry[2]:
+            # the card named things as they were when the person decided; names can change in between
+            # (the etag holds no name), so the card is rendered again and must read exactly the same
+            rec = tool.active()
+            lines, problem = tool.prepare(rec, op) if rec is not None else (None, "the file area is not available")
+            if lines is None:
+                return Verdict(False, problem)
+            if not hmac.compare_digest(hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest(), entry[2]):
+                return Verdict(False, "a name changed since the approval; ask again")
         ok, text = tool.run(op, turn, self.audit_dir)
         log.info("files %s %s -> %s", scope.name, op.kind, "ok" if ok else "refused")
         return Verdict(ok, text)
