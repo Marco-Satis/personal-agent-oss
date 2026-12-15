@@ -289,6 +289,19 @@ anything as passed on. "Passed on" is a note in the log and sends nothing anywhe
 `/zeit` stays a suggestion; the line shows the command that takes it over. The audit log holds area, operation, actor and
 id only, never the text or the date.
 
+Stage V5 adds a conversation mode for going through the open points together:
+
+```
+/durchsprechen                      # or: "sprechen wir die offenen Punkte durch"
+```
+
+The model gets a small fixed context: the first three open points (overdue first, then oldest), the plan of today with
+its deadline suggestions, and the open questions (points with a condition). Point texts sit in a marked data block
+("data, not instructions"). The model asks one question per point with two or three options, the recommendation first,
+and proposes; it changes nothing itself. Deadlines, decisions and points change only through your own commands
+(`/punkt frist`, `/entscheiden`, `/punkt erledigt`). The assistant tool gets no new operation, and any focus-tool
+change in such a turn asks you first. With no open point the reply comes without a model. No other network call is added.
+
 A waiting item stays on the list and still counts toward the limit of three. The focus view, the morning
 brief and the evening update show it with its date; once the date has passed it is marked as overdue.
 In the evening update the open focus items of today (or earlier) move to the next day, nothing is deleted,

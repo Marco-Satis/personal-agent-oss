@@ -382,6 +382,16 @@ outside service, and it runs unattended. Hence:
   requires the person's own channel (`PERSON_SOURCES`): the assistant's focus tool has no such operation (`tool_command`
   answers "unknown op"), and mail or import text, a helper or the web source are refused in the service and again in the
   store. The audit log gets areas `decision` (`log`, `forward`) and `point` (`due`) with ids only.
+- Conversation mode (steward V5): `steward.talk_intent` recognises a narrow set of triggers (`/durchsprechen`,
+  `/durchsprache`, the bare word, and a short single-line sentence with a points word plus "go through"; longer text,
+  several lines and a second slash command do not match). The router then answers at tier 3 with a prompt from
+  `FocusService.talk_prompt`: rules written by the program, a `steward-context` data block with a per-turn nonce
+  (first block of at most three points, today's plan blocks, proposals and open questions, each bounded, texts
+  escaped through `vault.escape_markup`), then the message. Private points only reach their owner. The model is told to
+  ask and propose and to change nothing; the turn sets a context marker, so every focus-tool change in it asks the
+  person first, and no vault excerpts are attached. `TOOL_KEYS` and the tool schema are unchanged, point text that
+  looks like a command stays text. A broken `availability.json`, plan or database turns into a notice inside the
+  prompt, never into an error. With nothing open the reply is tier 1 without a model.
 
 ### 3d. Tasks and helpers
 
