@@ -997,7 +997,10 @@ The ports must differ per instance, and `ENV_FILE` is a 0600 file that only you 
 ### Mail for your Claude sessions (MCP)
 
 `pa-mail` is a stdio MCP server for your own Claude Code sessions: `mail_list` and `mail_search` (the
-checked window: id, date, account address, category, unread mark, sender, subject), `mail_read` (one mail
+checked window: id, date, account address, category, unread mark, sender, subject; `mail_search` with
+`scope: "all"` asks the mail servers instead: every folder including trash and spam and older mail, read
+only, at most one search per minute, 3 to 80 plain ASCII characters, shown as account, folder, date,
+sender and subject without any body or id, with every cut reported as truncated), `mail_read` (one mail
 in full, with its warning signals) and `mail_draft` (a complete reply to one mail, saved in the drafts
 folder of the same account; needs `allow_draft_append`). Nothing else: no tool sends, deletes, moves or
 flags mail, and a draft always goes to the sender of the mail it answers. A draft needs the mail read with

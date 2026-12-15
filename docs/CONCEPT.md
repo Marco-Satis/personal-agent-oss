@@ -128,7 +128,10 @@ is built to limit what that can achieve: it has no tool that sends, deletes, mov
 that names a free recipient (a draft always answers the sender of a cached mail), every answer frames mail
 text as data written by others, one-time codes are masked before any text reaches the session, the
 worker's warning signals are shown, the passwords stay in the worker, and Claude sessions get their own
-share of worker starts (10 per hour). A draft needs the mail read first, and a mail with warning signals
+share of worker starts (10 per hour). Searching older mail and the trash goes through the same worker:
+`mail_search` with `scope: "all"` examines (never selects) every folder, runs one of two fixed search
+forms and fetches only the sender, subject and date headers of the newest matches, so no body and no write
+command can follow, at most once a minute and never for a paused account. A draft needs the mail read first, and a mail with warning signals
 gets no draft from a session. Sending stays a separate, approved step outside the session: `mail send <id>`
 sends only the exact text a draft saved (recorded in the state folder, not re-read from the vault or the
 mailbox), each mail needs tap plus PIN on the one-time link that shows the whole text (and, for a draft a
