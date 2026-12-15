@@ -91,9 +91,41 @@ def first_ref(svc):
     ("Invoice #12 overdue", {}, "deadline"),
     ("Neue Sprachnachricht auf Ihrem Anrufbeantworter", {"is_auto": True}, "call"),
     ("Anrufzusammenfassung: Rückrufbitte Herr Muster", {}, "call"),
+    # automatic acknowledgements of receipt are information, not a request
+    ("Ihre Anfrage ist eingegangen", {}, "receipt"),
+    ("Ihre Anfrage ist bei uns eingegangen", {}, "receipt"),
+    ("Eingangsbestätigung Ihrer Anfrage", {}, "receipt"),
+    ("Empfangsbestätigung", {}, "receipt"),
+    ("Eingangsbestaetigung: Ihre Beschwerde", {}, "receipt"),
+    ("Wir haben Ihre Anfrage erhalten (Ticket 48213)", {}, "receipt"),
+    ("Ihre Anfrage – Ticket #48213", {}, "receipt"),
+    ("Your request has been received", {}, "receipt"),
+    ("We have received your inquiry", {}, "receipt"),
+    # a real answer, a notice to the owner and everything with a deadline or money stays important
+    ("Re: Ihre Anfrage – Ticket #48213", {}, "request"),
+    ("Neue Anfrage über das Kontaktformular eingegangen", {}, "request"),
+    ("Ihre Anfrage wurde bearbeitet", {}, "request"),
+    ("Ihre Anfrage wurde abgelehnt", {}, "request"),
+    ("Ihre Anfrage: Rückfrage zu Ihrem Auskunftsersuchen", {}, "request"),
+    ("Eingangsbestätigung – Frist beachten", {}, "deadline"),
+    ("Eingangsbestätigung Ihrer Rechnung", {}, "payment"),
+    ("Mahnung: Ihre Zahlung ist nicht eingegangen", {}, "deadline"),
+    ("Ihr Sicherheitscode wurde erhalten", {}, "confidential"),
+    ("Ihre Anfrage ist eingegangen", {"is_auto": True}, "automated"),
 ])
 def test_classify(subject, flags, expected):
     assert classify(subject, **flags) == expected
+
+
+def test_an_acknowledgement_is_neither_important_nor_flagged_nor_moved():
+    from personal_agent.mailtriage import IMPORTANT, label, sort_action
+
+    assert "receipt" not in IMPORTANT
+    assert sort_action("receipt", "support@shop.example") == "keep"
+    assert label("receipt", "de") == "Empfangsbestätigung" and label("receipt", "en") == "acknowledgement"
+    counts = category_counts([("Ihre Anfrage ist eingegangen", False, False), ("Eingangsbestätigung", False, False),
+                              ("Rechnung 1", False, False)])
+    assert counts == [("payment", 1), ("receipt", 2)]
 
 
 def test_category_counts_keep_order_and_drop_zeros():

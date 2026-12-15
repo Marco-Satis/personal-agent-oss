@@ -33,14 +33,15 @@ from typing import Iterable
 from .mailparse import IBAN_LENGTHS, iban_ok  # defined there: the installed mail worker has no mailtriage
 from .statefiles import read_private_json, write_private_json
 
-CATEGORIES = ("call", "deadline", "payment", "complaint", "request", "confidential", "automated", "other")
+CATEGORIES = ("call", "deadline", "payment", "complaint", "request", "confidential", "receipt", "automated",
+              "other")
 LABELS = {
     "en": {"call": "call back", "deadline": "deadline/legal", "payment": "invoice/payment", "complaint": "complaint",
-           "request": "request", "confidential": "confidential", "automated": "newsletter/automatic",
-           "other": "other"},
+           "request": "request", "confidential": "confidential", "receipt": "acknowledgement",
+           "automated": "newsletter/automatic", "other": "other"},
     "de": {"call": "Rückruf", "deadline": "Frist/Recht", "payment": "Rechnung/Zahlung", "complaint": "Reklamation",
-           "request": "Anfrage", "confidential": "Vertraulich", "automated": "Newsletter/automatisch",
-           "other": "Sonstiges"},
+           "request": "Anfrage", "confidential": "Vertraulich", "receipt": "Empfangsbestätigung",
+           "automated": "Newsletter/automatisch", "other": "Sonstiges"},
 }
 
 # Word stems (German and English), matched at a word start, case-insensitive.
@@ -66,6 +67,42 @@ _PATTERNS = tuple((cat, re.compile(r"(?<![\w])(?:" + "|".join(re.escape(w) for w
                   for cat, words in _RULES)
 
 
+# An automatic acknowledgement ("Ihre Anfrage ist eingegangen", "Eingangsbestätigung", "we have received
+# your request"): the sender only says the mail arrived, nobody has to act. It is addressed to the reader
+# ("Ihre", "your", "wir haben ... erhalten"), so a notice to the owner ("Neue Anfrage eingegangen" from a
+# contact form) never matches. A reply keeps its category: "Re:" and words such as "bearbeitet" or
+# "beantwortet" are not in the list.
+_RECEIPT = re.compile(
+    r"(?:eingangs|empfangs)best(?:ä|ae)tigung"
+    r"|best(?:ä|ae)tigung (?:des |über den )?(?:eingangs?|empfangs?)\b"
+    r"|\bihr(?:e|en|er|es)?\b[^:\n]{0,40}?\b(?:ist|sind|wurde|wurden)\b[^:\n]{0,25}?"
+    r"\b(?:eingegangen|empfangen|erhalten|entgegengenommen|registriert|erfasst|angekommen|übermittelt)\b"
+    r"|\bwir haben ihr(?:e|en|er|es)?\b[^:\n]{0,40}?\berhalten\b"
+    r"|\b(?:vielen )?dank für ihre kontaktaufnahme"
+    r"|\bwe(?:'ve| have) (?:successfully )?(?:received|got) your\b"
+    r"|\byour\b[^:\n]{0,40}?\b(?:has|have|was|is) been (?:successfully )?"
+    r"(?:received|submitted|registered|logged|created)\b"
+    r"|\bconfirmation of receipt\b|\breceipt confirmation\b|\bthank you for (?:contacting|reaching out)\b",
+    re.IGNORECASE)
+# A support ticket number next to "your request" and no reply prefix: the opening acknowledgement of a help desk.
+_TICKET = re.compile(r"\b(?:ihre?|your)\b[^:\n]{0,20}?\b(?:anfrage|nachricht|request|inquiry|message)\b"
+                     r"[^:\n]{0,30}?\b(?:ticket|vorgang|case)\b[^:\n\d]{0,12}\d{3,}", re.IGNORECASE)
+_REPLY_PREFIX = re.compile(r"\s*(?:re|aw|antw|fw|fwd|wg)\s*:", re.IGNORECASE)
+
+
+def is_receipt(subject: str) -> bool:
+    """True for the subject of an automatic acknowledgement of receipt (see _RECEIPT)."""
+    text = subject or ""
+    if _RECEIPT.search(text):
+        return True
+    return not _REPLY_PREFIX.match(text) and bool(_TICKET.search(text))
+
+
+# Only these two give way to an acknowledgement: a deadline, a payment, a call back or a security code
+# stays what it is even when the subject also says "eingegangen".
+_RECEIPT_YIELDS = ("request", "complaint")
+
+
 def classify(subject: str, *, is_list: bool = False, is_auto: bool = False) -> str:
     """One category for a mail from its subject and flags."""
     text = subject or ""
@@ -76,10 +113,12 @@ def classify(subject: str, *, is_list: bool = False, is_auto: bool = False) -> s
             # Newsletters say "Angebot" all the time: a list mail is never a request.
             if category == "request" and (is_list or is_auto):
                 return "automated"
+            if category in _RECEIPT_YIELDS and is_receipt(text):
+                return "receipt"
             return category
     if is_list or is_auto:
         return "automated"
-    return "other"
+    return "receipt" if is_receipt(text) else "other"
 
 
 IMPORTANT = ("call", "deadline", "payment", "complaint", "confidential", "request")

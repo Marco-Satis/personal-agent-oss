@@ -1054,7 +1054,10 @@ morning brief then reads a cache that is at most a few minutes old. After each c
 (ntfy by default) tells you about:
 
 - **new important mail:** unread mail in INBOX that arrived since the last check and falls into call back,
-  deadline, payment, complaint, request or confidential. `PA_MAIL_PUSH=count` (default) says how many per
+  deadline, payment, complaint, request or confidential. An automatic acknowledgement of receipt ("your
+  request has been received", "Eingangsbestätigung", a ticket number without a question) counts as
+  information, not as a request: it stays in INBOX, is listed as "acknowledgement" and never pushes; a
+  reply, a rejection or anything with a deadline keeps its category. `PA_MAIL_PUSH=count` (default) says how many per
   account and of which kind; `detail` adds sender and subject (one-time codes masked, at most five per
   account); `off` sends nothing. The first check only notes where INBOX stands, so switching it on sends no
   old mail. Everything else waits for the morning brief.

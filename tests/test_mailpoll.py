@@ -136,6 +136,25 @@ def test_new_important_unread_mail_is_pushed_once_with_the_address(config):
     assert worker.calls.count("describe") == 1  # the addresses are asked for once per config file
 
 
+def test_an_automatic_acknowledgement_is_no_push_but_a_real_answer_is(config):
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Anfrage ist eingegangen"),
+                          rec(7, "Eingangsbestätigung Ihrer Anfrage"),
+                          rec(8, "Wir haben Ihre Anfrage erhalten (Ticket 48213)")], uidnext=9)
+    step(clock, p)
+    assert notifier.sent == []  # three acknowledgements: no push at all
+    worker.answer = scan([rec(5, "Hallo"), rec(9, "Ihre Anfrage ist eingegangen"),
+                          rec(10, "Ihre Anfrage wurde abgelehnt"), rec(11, "Eingangsbestätigung – Frist beachten")],
+                         uidnext=12)
+    step(clock, p)
+    assert len(notifier.sent) == 1
+    text = notifier.sent[0][1]
+    assert f"2 in {OWNER}" in text and "request 1" in text and "deadline/legal 1" in text
+    assert "acknowledgement" not in text  # the acknowledgement was not counted into the push
+
+
 def test_detail_mode_names_sender_and_subject_with_codes_masked(config, monkeypatch):
     monkeypatch.setenv("PA_MAIL_PUSH", "detail")
     monkeypatch.setenv("PA_LANGUAGE", "de")
