@@ -1235,6 +1235,9 @@ python3 -m pip install -e '.[dev,web]'   # without web the passkey and push test
 python3 -m pytest
 ```
 
+GitHub Actions runs the same tests on Python 3.10, and checks that the committed web build matches its
+sources, on every push and pull request to `main`.
+
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License

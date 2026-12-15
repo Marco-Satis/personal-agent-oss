@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Read-only token, no secrets: the tests never place a call, touch an account or spend money.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The committed web build must belong to the sources in web/. Plain Node, no npm install, no network.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Web build matches its sources
+        run: node web/scripts/manifest.mjs --check
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install the package with the dev and web extras
+        run: python -m pip install -e ".[dev,web]"
+      - name: Run the tests
+        run: python -m pytest -q
