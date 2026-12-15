@@ -7,6 +7,9 @@ from personal_agent.config import Config, ConfigError
 from personal_agent.modules import KINDS, MODULES, NAMES, by_name, describe, parse_modules
 
 
+DEFAULT_NAMES = tuple(name for name in NAMES if name != "files")  # files is off by default (MB627 D0)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -26,7 +29,7 @@ def test_manifests_are_consistent():
 
 
 @pytest.mark.parametrize("raw,expected", [
-    (None, NAMES), ("", NAMES), ("all", NAMES), ("none", ()),
+    (None, DEFAULT_NAMES), ("", DEFAULT_NAMES), ("all", NAMES), ("none", ()),
     ("telegram, BRIEF", ("brief", "telegram")), ("tasks,tasks", ("tasks",)), ("mail", ("mail",)),
 ])
 def test_parse_modules(raw, expected):

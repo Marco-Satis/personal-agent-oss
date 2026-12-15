@@ -40,6 +40,8 @@ MODULES: tuple[Module, ...] = (
            "PA_FOCUS_"),
     Module("mail", "both", "read mail, sort it, payment check, reply drafts (never sends)", "PA_MAIL_",
            needs=("imap",)),
+    Module("files", "both", "file management inside one registered root folder (off until set up)",
+           "PA_FILES_", default=False),
 )
 NAMES = tuple(m.name for m in MODULES)
 

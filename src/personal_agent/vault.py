@@ -23,7 +23,6 @@ swapped for a symlink is refused instead of followed.
 
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import math
@@ -38,6 +37,7 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterator
 
+from .fdtree import APPEND_FLAGS, CREATE_FLAGS, DIR_FLAGS, READ_FLAGS, UNSAFE_ERRNOS, write_all
 from .textsafe import is_unsafe, strip_invisible
 
 log = logging.getLogger(__name__)
@@ -170,11 +170,11 @@ RESULT_CUT_MARKER = "\n\n…(cut)"
 # Subtrees that are never attached to the main session or the brief: helper-written data.
 CONTEXT_SKIP = frozenset({"wiki/domains"})
 
-_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-_APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_UNSAFE_ERRNOS = (errno.ELOOP, errno.ENOTDIR, errno.ENXIO)
+_DIR_FLAGS = DIR_FLAGS
+_READ_FLAGS = READ_FLAGS
+_CREATE_FLAGS = CREATE_FLAGS
+_APPEND_FLAGS = APPEND_FLAGS
+_UNSAFE_ERRNOS = UNSAFE_ERRNOS
 
 _TOKEN = re.compile(r"[\wäöüß]+")
 _STEM_SPLIT = re.compile(r"[-_./ ]+")
@@ -341,11 +341,7 @@ def _read_at(dir_fd: int, name: str, cap: int) -> tuple[str, float, int] | None:
         os.close(fd)
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        written = os.write(fd, view)
-        view = view[written:]
+_write_all = write_all
 
 
 def _paragraphs(path: str, text: str, mtime: float) -> list[_Paragraph]:
