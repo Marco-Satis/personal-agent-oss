@@ -50,7 +50,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     # the file root is the security border of the file management: a fresh factor, and the listener checks the
     # path with files.register_root before it is saved (MB622, D1b)
     # whether the chat assistant may read the text of files (D6a); anything but "on" or empty means off
-    ("roots", ("PA_FILES_ROOT", "PA_FILES_ASSISTANT_CONTENT"), True),
+    ("roots", ("PA_FILES_ROOT", "PA_FILES_ASSISTANT_CONTENT", "PA_FILES_PURGE"), True),
     # PA_ROADMAP_FILE (roadmap page, R1) is deliberately NOT editable here: it is read from the process
     # environment only. On a shared host an owner of one instance could otherwise point it at the file of
     # another instance (tenants never see the operator's data).

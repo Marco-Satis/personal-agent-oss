@@ -850,6 +850,20 @@ def start_rhythm_thread(config: Config, stop: threading.Event,
     return thread
 
 
+def start_trash_thread(config: Config, stop: threading.Event,
+                       notifier: Notifier | None = None) -> threading.Thread | None:
+    """The daily trash run of the file area (filepurge.py): a dry run unless PA_FILES_PURGE=on."""
+    if "files" not in config.modules:
+        return None
+    from .filepurge import TrashScheduler
+
+    thread = threading.Thread(target=_brief_loop, args=(TrashScheduler(config, notifier=notifier), stop, 300),
+                              daemon=True, name="trash-clock")
+    thread.start()
+    log.info("trash clock on (a dry run unless PA_FILES_PURGE=on)")
+    return thread
+
+
 def serve(config: Config) -> None:
     config.validate_for_serve()
     if config.web_enabled:
@@ -907,6 +921,7 @@ def _serve_locked(config: Config) -> None:
     watcher.start()
     start_brief_thread(config, stop, notifier)
     start_rhythm_thread(config, stop, notifier)
+    start_trash_thread(config, stop, notifier)
     from .mailpoll import start_mail_poll_thread
 
     start_mail_poll_thread(config, stop, notifier)  # off unless PA_MAIL_POLL_MIN is set

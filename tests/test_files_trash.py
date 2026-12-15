@@ -644,11 +644,11 @@ def test_purge_expired_ignores_an_index_it_cannot_trust(svc, rec, org, tree, sta
     assert Path(rec.root.path, "Berichte", "q1.txt").read_bytes() == b"q1" and old["nr"] == 1
 
 
-def test_purge_expired_is_not_wired_into_any_running_code():
+def test_purge_expired_is_called_only_by_the_trash_clock():
     package = Path(personal_agent.__file__).parent
     users = [str(p.relative_to(package)) for p in package.rglob("*.py")
              if "purge_expired" in p.read_text() and p.name != "filetrash.py"]
-    assert users == []
+    assert users == ["filepurge.py"]
 
 
 # --- undo of copy, new folder and upload goes through the trash -----------------------------------------------

@@ -628,23 +628,59 @@ class Store:
                     pass
 
 
-# --- automatic clean-up (not wired anywhere: Marco decides when and by what it runs) -----------------
+# --- automatic clean-up (run by `filepurge.TrashScheduler`; permanent only when Marco switched it on) --
 
 
-def purge_expired(root: Root, root_id: str, state_dir, *, now: float | None = None) -> int:
-    """Permanently remove trash entries deleted more than TRASH_DAYS days ago; returns how many went.
+_UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
+REPORT_NAMES = 20                   # names a dry-run report lists at most
+REPORT_NAME_CHARS = 60
 
-    A pure function of the registered root: no schedule, no thread, nothing calls it yet. It does
-    nothing when the root check fails (device or inode differ), touches only index entries below
-    `.nightporch/trash/`, at most PURGE_BATCH per run, oldest first, and writes one audit line with the
-    count and the root id (never a name) when it removed something.
+
+def _inert_name(name: str) -> str:
+    """A file name made safe for a log line or a report: no control or bidi characters, cut short."""
+    return _UNSAFE_NAME.sub("?", name)[:REPORT_NAME_CHARS]
+
+
+def scan_expired(root: Root, *, now: float | None = None) -> dict:
+    """Read-only look at the trash clock: which entries are overdue, which fall due by the next run.
+
+    Changes nothing, writes nothing. `due` counts every overdue entry, `batch` the part one run would
+    take (PURGE_BATCH, oldest first), `soon` the entries that become overdue within the next day, so
+    tomorrow's run takes them. `numbers` are the entry numbers of the batch and of the soon ones (the
+    scheduler keeps them as the "announced" set), `names` the first few names of the batch, made inert.
     """
     moment = time.time() if now is None else now
     limit = moment - TRASH_DAYS * DAY_SECONDS
+    tomorrow = moment - (TRASH_DAYS - 1) * DAY_SECONDS
+    with open_journal(root) as journal:
+        items = Store(root, journal).items()
+    overdue = sorted((i for i in items if i["ts"] < limit), key=lambda i: (i["ts"], i["n"]))
+    batch = overdue[:PURGE_BATCH]
+    soon = [i for i in items if limit <= i["ts"] < tomorrow]
+    return {"due": len(overdue), "batch": len(batch), "files": sum(max(1, i["files"]) for i in batch),
+            "soon": len(soon), "names": [_inert_name(i["name"]) for i in batch[:REPORT_NAMES]],
+            "batch_numbers": [i["n"] for i in batch], "soon_numbers": [i["n"] for i in soon]}
+
+
+def purge_expired(root: Root, root_id: str, state_dir, *, now: float | None = None,
+                  only: Iterable[int] | None = None) -> int:
+    """Permanently remove trash entries deleted more than TRASH_DAYS days ago; returns how many went.
+
+    A pure function of the registered root: no schedule, no thread (the scheduler lives in
+    `filepurge`). It does nothing when the root check fails (device or inode differ), touches only
+    index entries below `.nightporch/trash/`, at most PURGE_BATCH per run, oldest first, and writes one
+    audit line with the count and the root id (never a name) when it removed something. With `only`
+    it takes just the entries with those numbers: the scheduler passes the ones it announced the day
+    before, so nothing dies without a warning.
+    """
+    moment = time.time() if now is None else now
+    limit = moment - TRASH_DAYS * DAY_SECONDS
+    allowed = None if only is None else set(only)
     try:
         with open_journal(root) as journal:
             store = Store(root, journal)
-            due = sorted((i for i in store.items() if i["ts"] < limit), key=lambda i: (i["ts"], i["n"]))[:PURGE_BATCH]
+            due = sorted((i for i in store.items() if i["ts"] < limit and (allowed is None or i["n"] in allowed)),
+                         key=lambda i: (i["ts"], i["n"]))[:PURGE_BATCH]
             if not due:
                 return 0
             removed, _failed = store.remove(i["n"] for i in due)
@@ -663,4 +699,4 @@ def purge_expired(root: Root, root_id: str, state_dir, *, now: float | None = No
 
 
 __all__ = ["MAX_PERMANENT_FILES", "OriginMissing", "Store", "TRASH_DAYS", "TooMany", "delete_object", "measure",
-           "public_item", "purge_expired"]
+           "public_item", "purge_expired", "scan_expired"]
