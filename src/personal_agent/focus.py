@@ -882,8 +882,14 @@ def parse_focus_command(text: str) -> FocusCommand | None:
     return FocusCommand("add", list_name, rest, shared=shared, private=private)
 
 
-TOOL_KEYS = frozenset({"op", "list", "text", "item_id", "shared", "private", "quadrant", "points"})
+TOOL_KEYS = frozenset({"op", "list", "text", "item_id", "shared", "private", "quadrant", "points", "who", "until"})
 AGENT_SOURCE = "agent"
+
+
+def clean_who(who: str) -> str:
+    """The "who" of a wait, whitespace-normalized; "" when empty or longer than MAX_WAITING."""
+    who = _SPACES.sub(" ", strip_invisible(who)).strip()
+    return who if len(who) <= MAX_WAITING else ""
 
 
 def tool_command(tool_input: object) -> tuple[FocusCommand | None, str | None]:
@@ -896,8 +902,11 @@ def tool_command(tool_input: object) -> tuple[FocusCommand | None, str | None]:
     item_id = tool_input.get("item_id", 0)
     shared = tool_input.get("shared", False)
     private = tool_input.get("private", False)
+    who = tool_input.get("who", "")
+    until = tool_input.get("until", "")
     if not isinstance(shared, bool) or not isinstance(private, bool) or not isinstance(text, str) \
-            or not isinstance(list_name, str) or isinstance(item_id, bool) or not isinstance(item_id, int):
+            or not isinstance(list_name, str) or isinstance(item_id, bool) or not isinstance(item_id, int) \
+            or not isinstance(who, str) or not isinstance(until, str):
         return None, "invalid focus request"
     if list_name and list_name not in LISTS:
         return None, "unknown list"
@@ -927,6 +936,17 @@ def tool_command(tool_input: object) -> tuple[FocusCommand | None, str | None]:
         if op == "move" and not list_name:
             return None, "move needs list"
         return FocusCommand(op, list_name if op == "move" else "", shared=shared, item_id=item_id), None
+    if op == "wait":
+        who = clean_who(who)
+        if item_id < 1 or not who or len(until) > 20:
+            return None, f"wait needs item_id and who (1 to {MAX_WAITING} characters), until optional (date)"
+        return FocusCommand("wait", arg=who, item_id=item_id, until=until.strip()), None
+    if op == "wait_clear":
+        if item_id < 1:
+            return None, "wait_clear needs item_id"
+        return FocusCommand("wait_clear", item_id=item_id), None
+    if op == "carry":
+        return FocusCommand("carry"), None
     return None, "unknown op"
 
 

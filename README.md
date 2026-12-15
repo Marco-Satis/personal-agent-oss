@@ -266,7 +266,7 @@ listed. The web app shows the waiting note and the overdue mark, it does not edi
 
 English words work too (`/focus`, `/done`, `/drop`, `/later`, `/shopping`, `/joy`, `shared`, `private`).
 The assistant works on the same lists through its own tool (`mcp__pa__focus`): it can show, add, move,
-finish and drop items for the person it talks to, with that person's rights. Changes to your own and the
+finish and drop items, mark an item as waiting (`wait`, `wait_clear`) and carry the day over (`carry`, with the day note) for the person it talks to, with that person's rights. Changes to your own and the
 shared lists run without a prompt; a change to someone else's list, and any change in a turn that carries
 note or skill context, asks you first. Every change is in the [audit log](#audit-log); dropped items can
 be moved back. Helpers never get the tool.

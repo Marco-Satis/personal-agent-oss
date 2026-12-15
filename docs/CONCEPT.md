@@ -348,7 +348,7 @@ outside service, and it runs unattended. Hence:
   `day`). Nothing is deleted. If a vault exists, a day note `outputs/tag-<day>.md` lists done items,
   highlights and carried-over items; it is never created without a vault, and private items are only
   counted. `/übertrag` carries at any time and writes the same note; the evening update keeps the items
-  carried earlier that day in it. The web app displays the waiting state and has no write path for it.
+  carried earlier that day in it. The assistant's focus tool offers the same operations (`wait`, `wait_clear`, `carry`; steward V1) under the same rules: own or shared items run without a prompt in a clean turn, other people's items and any turn with foreign context ask first, `until` is checked like the shortcut, and the audit line (actor `assistant`) holds ids and fixed words only. The web app displays the waiting state and has no write path for it.
 - Open points (steward V0): table `points` in the same database (schema version 4, with an empty table
   `decisions` for later stages). A point has a deadline (ISO date) or a condition, never both, and minutes
   (default 5). `/punkt`, `/punkte` run without a model. Overdue points come first, then by date, then by age.
