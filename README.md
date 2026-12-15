@@ -1263,6 +1263,23 @@ while the entry is still exactly what the journal recorded and the old name is f
 folders are journaled but come back only through the trash that follows with D5. The routes use the normal CSRF check
 and the write rate limit.
 
+### Uploading files into the file area
+
+`PUT /api/files/folders/<folder id>/upload?name=<percent-encoded name>` stores the raw request body as a new file
+(the folder id may also be the root id; no multipart, nothing in the body is interpreted). Signed-in owner sessions
+only, with the normal CSRF check and the shared write rate limit. The refusals come in a fixed order: module off 404,
+other role 403, unusable name 400 (same name rules as everywhere, exactly one `name` parameter, no `+` decoding),
+`Content-Length` missing or chunked 411 (malformed 400), larger than 50 MB 413 (decided from the announced length
+before a byte is read; the limit can never be raised above 500 MB), unknown folder or root 404, name taken 409 with a
+free suggestion (also as a look-alike), quota (5 GB per root) or less than 1 GB free on the disk 507, content that does
+not fit a known extension 415 (a `.png` that is a web page), more than 4 transfers at once 503. The body is read in
+small blocks into a private temporary file below `.nightporch/incoming/` (same file system, `O_EXCL`, mode 0600) and
+counted as it arrives: more bytes than announced, or a connection that ends early, remove the temporary file again.
+The finished file is synced and gets its name in one step that never replaces anything (mode 0640, no execute bit); a
+name taken in the last instant is a 409, never an overwrite. Unknown extensions are accepted but are never shown
+inline. The upload is journaled and audited with the entry id only, never a name; it comes back only through the trash
+that follows with D5. Leftover temporary files of the app older than one hour are removed at the next upload.
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status

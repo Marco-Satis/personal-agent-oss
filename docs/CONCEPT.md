@@ -599,6 +599,22 @@ and the old name is free, and is refused otherwise instead of touching anything.
 the actor and the id, never a name. Residual risk, as in the design: a foreign process of the same account can still
 race the final rename; the descriptors and the no-replace flag keep that to a refused change, not an overwrite.
 
+### 3f-5. File area: upload
+
+An upload is one raw `PUT` stream (no multipart parser, so no part boundaries, headers or file names are ever
+interpreted). The route skips the generic body reader of the listener and judges everything that does not need the
+body first, in a fixed order: module, role, name, announced length (411/400/413), folder, name collision, quota and
+free disk (507), and only then takes one of the four transfer places. The body goes into a randomly named temporary file
+in `.nightporch/incoming/` (created through checked descriptors with `O_EXCL|O_NOFOLLOW`, 0600; the folder is 0700, on
+the same device and ours, otherwise the root is reported unusable before anything changes), is counted as it is read
+and is checked against its extension once the first 8 KB are there. More bytes than announced (a socket heuristic: only
+bytes that already arrived can be seen), fewer bytes, or a stalled sender (15 minutes in all) discard the temporary file.
+The finished file is synced, set to 0640 on its own descriptor and renamed to its name with `RENAME_NOREPLACE` (or the
+same link-then-unlink fallback as ordering), after the folder, the name and the quota were judged again under the write
+lock. The reading itself runs outside that lock, so ordering is not blocked by a slow upload. The module has exactly one
+unlink, which removes an unfinished temporary file of the app after checking its inode (own failed upload, and leftovers
+older than an hour at the next upload); a test pins that. Uploads are journaled but not undoable until the trash exists.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:
