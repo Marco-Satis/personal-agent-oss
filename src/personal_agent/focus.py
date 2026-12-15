@@ -802,6 +802,9 @@ class FocusService:
         self.person = person
         self.t = TEXTS.get(language, TEXTS["en"])
         self.landed: str | None = None  # where the last "add" of this service landed (set by the same write)
+        # Called with the carried items after "/übertrag" (the day note into the vault, MB-Entscheid 15.12. 18:58);
+        # it must never fail the command.
+        self.after_carry: Callable[[list[Item]], None] | None = None
 
     def help_line(self) -> str:
         return ("Focus lists (at most 3 open per person and shared), inbox, later, shopping list, joy island: "
@@ -864,6 +867,11 @@ class FocusService:
             return t["wait_cleared"].format(id=item.id), f"item:{item.id}"
         if cmd.kind == "carry":
             carried = self.carry_over(source)
+            if self.after_carry is not None:
+                try:
+                    self.after_carry(carried)
+                except Exception:  # noqa: BLE001 - the day note never fails the command
+                    pass
             return (t["carried"].format(items=self._items_text(carried)) if carried else t["carried_none"]), None
         if cmd.kind == "matrix":
             urgent, important = QUADRANTS[cmd.arg]
@@ -941,6 +949,10 @@ class FocusService:
         """
         t, person = self.t, self.person
         day = self.store.day_of()
+        if not carried:
+            # carried earlier today ("/übertrag"): the evening note still lists what waits for tomorrow
+            tomorrow = (self._today() + timedelta(days=1)).isoformat()
+            carried = [i for i in self.store.items(person, "focus") if i.day == tomorrow]
         done = self.store.done_since(person, self._midnight())
         highlights, _good = self.store.review(person)
         lines = [f"# {t['note_title'].format(day=day)}", "", f"## {t['note_done']}"]

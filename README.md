@@ -252,8 +252,9 @@ A waiting item stays on the list and still counts toward the limit of three. The
 brief and the evening update show it with its date; once the date has passed it is marked as overdue.
 In the evening update the open focus items of today (or earlier) move to the next day, nothing is deleted,
 and, if a vault exists, a short day note (done items, highlights, carried-over items) is written to
-`outputs/tag-<day>.md`. Private items are only counted there, never listed. The web app shows the waiting
-note and the overdue mark, it does not edit them.
+`outputs/tag-<day>.md`. The shortcut `/übertrag` does the same at any time, including the day note; the
+evening update then keeps the carried items in the note. Private items are only counted there, never
+listed. The web app shows the waiting note and the overdue mark, it does not edit them.
 
 English words work too (`/focus`, `/done`, `/drop`, `/later`, `/shopping`, `/joy`, `shared`, `private`).
 The assistant works on the same lists through its own tool (`mcp__pa__focus`): it can show, add, move,

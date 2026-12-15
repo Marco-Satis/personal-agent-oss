@@ -305,6 +305,10 @@ def finish_assistant(parts: AssistantParts, *, tasks: "TaskService | None", dele
     # One person per installation until channels are paired per person (M4): the owner.
     focus = FocusService(FocusStore(config.state_dir), Person(OWNER_ID), config.language) \
         if "focus" in config.modules else None
+    if focus is not None:
+        from .rhythm import _write_day_note  # lazy: rhythm imports a lot of the package
+
+        focus.after_carry = lambda carried: _write_day_note(config, focus, carried)  # "/übertrag" writes the day note too
     try:
         if focus is not None:
             broker.enable_focus(focus)  # rewrites mcp.json before the main session starts

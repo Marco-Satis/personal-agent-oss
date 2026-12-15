@@ -295,3 +295,52 @@ def test_the_day_note_is_only_written_into_an_existing_vault(tmp_path):
     lines = focus_evening_lines(config, T0)
     assert lines[1] == "Still open in your focus: #1 Offer" and lines[2] == "Carried to tomorrow: #1 Offer"
     assert not (tmp_path / "novault").exists()  # no vault, no note, nothing created
+
+
+# --- "/übertrag" writes the day note too (Marco 15.12.2026 18:58, 1b-3) ---------------------------------------------
+
+
+def _carry_setup(tmp_path):
+    from personal_agent.focus import OWNER_ID, FocusService
+    from personal_agent.rhythm import _write_day_note
+    from personal_agent.vault import Vault
+
+    config = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "s", language="de", vault_dir=tmp_path / "vault")
+    vault = Vault(config.vault_path, "de")
+    vault.init()
+    config.state_dir.mkdir(exist_ok=True)
+    store = FocusStore(config.state_dir, clock=lambda: T0)
+    service = FocusService(store, Person(OWNER_ID), "de")
+    service.after_carry = lambda carried: _write_day_note(config, service, carried)
+    store.add(Person(OWNER_ID), "Angebot", "focus")
+    store.add(Person(OWNER_ID), "Geheim", "focus", private=True)
+    return config, vault, store, service
+
+
+def test_the_carry_command_writes_the_day_note(tmp_path):
+    config, vault, store, service = _carry_setup(tmp_path)
+    reply, _ = service.command(parse_focus_command("/übertrag"))
+    assert reply.startswith("Auf morgen übertragen: #1 Angebot")
+    note = vault.read_output("tag-2026-12-15.md")
+    assert "## Auf morgen übertragen\n- #1 Angebot\n- (+1 privat, nicht aufgeführt)\n" in note
+    assert "Geheim" not in note
+
+
+def test_the_evening_note_keeps_what_the_carry_command_moved_earlier(tmp_path):
+    from personal_agent.rhythm import focus_evening_lines
+
+    config, vault, store, service = _carry_setup(tmp_path)
+    service.command(parse_focus_command("/übertrag"))
+    focus_evening_lines(config, T0 + 60)  # nothing left to carry: the list must not vanish from the note
+    assert "- #1 Angebot" in vault.read_output("tag-2026-12-15.md").split("## Auf morgen übertragen")[1]
+
+
+def test_a_failing_day_note_never_fails_the_carry_command(tmp_path):
+    config, vault, store, service = _carry_setup(tmp_path)
+
+    def boom(_carried):
+        raise RuntimeError("vault gone")
+
+    service.after_carry = boom
+    reply, _ = service.command(parse_focus_command("/übertrag"))
+    assert reply.startswith("Auf morgen übertragen")

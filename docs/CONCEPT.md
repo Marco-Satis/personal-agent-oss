@@ -347,7 +347,8 @@ outside service, and it runs unattended. Hence:
 - The evening update moves the caller's open focus items of today or earlier to the next day (field
   `day`). Nothing is deleted. If a vault exists, a day note `outputs/tag-<day>.md` lists done items,
   highlights and carried-over items; it is never created without a vault, and private items are only
-  counted. The web app displays the waiting state and has no write path for it.
+  counted. `/übertrag` carries at any time and writes the same note; the evening update keeps the items
+  carried earlier that day in it. The web app displays the waiting state and has no write path for it.
 
 ### 3d. Tasks and helpers
 
