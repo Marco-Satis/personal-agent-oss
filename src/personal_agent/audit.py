@@ -39,7 +39,7 @@ def _text(value: object, limit: int = 120) -> str:
     return _TEXT_RE.sub("?", str(value))[:limit] if value is not None else ""
 
 
-ACTORS = ("person", "assistant")
+ACTORS = ("person", "assistant", "system")      # "system": a run nobody asked for in that moment (trash cleanup)
 _TARGET_RE = re.compile(r"(?:[a-z_]{1,20}:)?[A-Za-z0-9_.\-]{1,40}")
 
 
@@ -61,8 +61,11 @@ def record_approval(state_dir: Path | str, *, scope: str, channel: str, tool: st
 
 
 def record_change(state_dir: Path | str, *, person: str, actor: str, area: str, op: str,
-                  target: str | None = None, now: float | None = None) -> None:
-    """One line per change to shared state: ids and fixed words only, never the changed text."""
+                  target: str | None = None, now: float | None = None, count: int | None = None) -> None:
+    """One line per change to shared state: ids and fixed words only, never the changed text.
+
+    `count` is the number of objects a bulk change touched (permanent delete, trash cleanup).
+    """
     entry = {
         "ts": round(time.time() if now is None else now, 3),
         "action": "change",
@@ -73,6 +76,8 @@ def record_change(state_dir: Path | str, *, person: str, actor: str, area: str, 
     }
     if target is not None:
         entry["target"] = target if isinstance(target, str) and _TARGET_RE.fullmatch(target) else "?"
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        entry["count"] = count
     _append(state_dir, entry)
 
 

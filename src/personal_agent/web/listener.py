@@ -44,8 +44,8 @@ from .auth import (
 from ..audit import record_approval, record_change
 from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
-from .. import fileupload
-from ..fileorganize import Organizer
+from .. import filetrash, fileupload
+from ..fileorganize import ORIGIN, Organizer
 from ..files import (Conflict, FilesError, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable, OpError,
                      Precondition, QuotaError, RootError, StaleError, check_name)
 from ..focus import (
@@ -157,7 +157,7 @@ def cookie(name: str, value: str, max_age: int) -> str:
 
 # Writing routes with the narrower bucket: dropping an entry, settings and everything that holds secrets (MB621).
 SENSITIVE_WRITES = frozenset({"focus_drop", "settings_put", "secret_put", "secret_delete", "mail_accounts_put",
-                              "mail_accounts_delete", "feedback"})
+                              "mail_accounts_delete", "feedback", "files_trash_purge", "files_trash_empty"})
 
 
 class WebState:
@@ -1004,22 +1004,26 @@ class WebHandler(Handler):
 
     # --- ordering (D3): labels, rename, move, folders, copy, journal and undo; no deletion anywhere ---
 
-    def _files_write(self, body: bytes, need_match: bool) -> tuple[FileService, object, dict, str | None] | None:
+    def _files_write(self, body: bytes, need_match: bool, extra_actions: tuple[str, ...] = (),
+                     empty_ok: bool = False) -> tuple[FileService, object, dict, str | None] | None:
         """(service, root record, JSON body, If-Match) or None after an answer was sent.
 
         Order of the refusals: module off 404, role 403, bad body 400, missing If-Match 428, malformed
         If-Match 400, no root 404. Session, CSRF, same origin and the write rate limit were applied
-        by `_dispatch` for every POST before this runs.
+        by `_dispatch` for every POST before this runs. `extra_actions` are further rights the role
+        needs (the trash: files.trash, permanent delete: files.purge); `empty_ok` lets a call without
+        any body (DELETE) through as an empty request.
         """
         config = self.agent.config
         if "files" not in config.modules:
             self._json(404, {"error": "not found"})
             return None
         role = self._role()
-        if not (allowed(role, "files.view", own=False) and allowed(role, "files.organize", own=False)):
+        if not (allowed(role, "files.view", own=False) and allowed(role, "files.organize", own=False)
+                and all(allowed(role, action, own=False) for action in extra_actions)):
             self._json(403, {"error": "forbidden"})  # D3: no per-person root yet, so owners only
             return None
-        payload = self._payload(body)
+        payload = {} if (empty_ok and not body) else self._payload(body)
         if payload is None:
             self._json(400, {"error": "invalid request"})
             return None
@@ -1041,9 +1045,14 @@ class WebHandler(Handler):
         return service, rec, payload, wanted
 
     def _organize(self, params: dict, body: bytes, op: str, call, *, need_match: bool = True,  # noqa: ANN001
-                  need_id: bool = True, gate: bool = False) -> None:
-        """Run one ordering change and answer; audit line (op, actor, id) only after it succeeded."""
-        context = self._files_write(body, need_match)
+                  need_id: bool = True, gate: bool = False, extra_actions: tuple[str, ...] = (),
+                  empty_ok: bool = False, target_of=None) -> None:  # noqa: ANN001
+        """Run one ordering change and answer; audit line (op, actor, id) only after it succeeded.
+
+        `target_of(result)` gives the audit target and count when the result is no single entry (the
+        trash clean-up); the audit never gets a name.
+        """
+        context = self._files_write(body, need_match, extra_actions, empty_ok)
         if context is None:
             return
         service, rec, payload, wanted = context
@@ -1068,6 +1077,11 @@ class WebHandler(Handler):
             self._json(409, {"error": "name taken", "suggestion": exc.suggestion})
         except NotUndoable as exc:
             self._json(409, {"error": "cannot be undone", "reason": str(exc)})
+        except filetrash.OriginMissing:
+            self._json(409, {"error": "origin folder missing"})
+        except filetrash.TooMany as exc:  # the send code does not exist in the web layer yet (D5, open point)
+            self._json(409, {"error": "too many files", "files": exc.count, "limit": filetrash.MAX_PERMANENT_FILES,
+                             "reason": "more files than the limit need the send code, which is not available here yet"})
         except QuotaError:
             self._json(507, {"error": "the file area is full"})
         except RootError:
@@ -1083,8 +1097,9 @@ class WebHandler(Handler):
             self._json(500, {"error": "the change failed"})
         else:
             try:  # ids and fixed words only, never a name (MB621)
+                target, count = target_of(result) if target_of else (f"file:{result['id']}", None)
                 record_change(self.agent.config.state_dir, person=self.user or "?", actor="person", area="files",
-                              op=op, target=f"file:{result['id']}")
+                              op=op, target=target, count=count)
             except OSError:
                 log.warning("audit line for a file change could not be written")
             self._json(200, {"root": service.public_root(rec), "entry": result})
@@ -1140,6 +1155,65 @@ class WebHandler(Handler):
             self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
         else:
             self._json(200, {"root": service.public_root(rec), "entries": entries})
+
+    # --- the trash (D5): move in, list, restore, delete for good (fresh second factor); owners only ---
+
+    @staticmethod
+    def _trash_number(params: dict) -> int | None:
+        number = params.get("nr", "")
+        return int(number) if number.isdigit() and len(number) < 10 else None
+
+    def _web_files_trash(self, params: dict, query: str, body: bytes) -> None:
+        self._organize(params, body, "trash", lambda o, rec, fid, data, tag: o.trash(
+            rec, fid, tag, self.user or "?"), extra_actions=("files.trash",))
+
+    def _web_files_trash_restore(self, params: dict, query: str, body: bytes) -> None:
+        number = self._trash_number(params)
+        self._organize({}, body, "restore", lambda o, rec, fid, data, tag: o.restore(
+            rec, number, self.user or "?", data["parent"] if "parent" in data else ORIGIN, data.get("name")),
+            need_match=False, need_id=False, extra_actions=("files.trash",), empty_ok=True)
+
+    def _web_files_trash_purge(self, params: dict, query: str, body: bytes) -> None:
+        number = self._trash_number(params)
+        self._organize({}, body, "purge", lambda o, rec, fid, data, tag: o.purge(rec, number, self.user or "?"),
+                       need_match=False, need_id=False, extra_actions=("files.trash", "files.purge"), empty_ok=True,
+                       target_of=lambda result: (f"trash:{number}", result["removed"]))
+
+    def _web_files_trash_empty(self, params: dict, query: str, body: bytes) -> None:
+        context = {"root": ""}
+
+        def target_of(result: dict) -> tuple[str, int]:
+            return f"root:{context['root']}", result["removed"]
+
+        def call(o, rec, fid, data, tag):  # noqa: ANN001, ANN202
+            context["root"] = rec.root_id
+            return o.empty_trash(rec, self.user or "?")
+
+        self._organize({}, body, "empty", call, need_match=False, need_id=False,
+                       extra_actions=("files.trash", "files.purge"), empty_ok=True, target_of=target_of)
+
+    def _web_files_trash_list(self, params: dict, query: str, body: bytes) -> None:
+        config = self.agent.config
+        if "files" not in config.modules:
+            self._json(404, {"error": "not found"})
+            return
+        role = self._role()
+        if not all(allowed(role, action, own=False) for action in ("files.view", "files.organize", "files.trash")):
+            self._json(403, {"error": "forbidden"})
+            return
+        service = self.web.file_service(config)
+        rec = service.active(layers.merged_environ(config.state_dir).get("PA_FILES_ROOT"))
+        if rec is None:
+            self._json(200, {"root": None, "entries": [], "total": 0, "bytes": 0})
+            return
+        try:
+            listing = self.web.file_organizer(config).trash_list(rec)
+        except RootError:
+            self._json(409, {"error": "the file root is not available"})
+        except LimitError:
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+        else:
+            self._json(200, {"root": service.public_root(rec), **listing})
 
     # --- upload (D4): one raw PUT stream into a folder; the body is read here, never by `_dispatch` ---
 

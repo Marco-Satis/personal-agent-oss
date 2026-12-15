@@ -16,29 +16,35 @@ Rules:
   half-inside each other; of two renames to the same name exactly one wins, the other is refused.
 * The journal line is written after the change succeeded. If writing it fails the change stays
   (never a silent revert of user data) and the answer says `journaled: false`.
-* Undo is offered for rename, move and labels, for the newest UNDO_WINDOW changes, once each. It
-  runs only when the object is still exactly what the journal recorded (place, inode, size, mtime)
-  and the old name is free; otherwise it is refused and nothing is touched. Copy and new folder are
-  journaled but not undoable in D3: taking them back means deleting, which comes with the trash (D5).
+* Undo is offered for rename, move, labels, copy, new folder and upload, for the newest UNDO_WINDOW
+  changes, once each. It runs only when the object is still exactly what the journal recorded (place,
+  inode, size, mtime) and the old name is free; otherwise it is refused and nothing is touched. Taking
+  back a copy, a new folder (only while it is empty) or an upload moves the created object into the
+  trash (D5); it is not deleted.
 * Rows of the catalog are updated in place after a change, so ids survive a rename or move.
+* The trash (D5): `trash` moves an entry below `.nightporch/trash/`, `restore` brings it back under
+  its old name (never over another entry), `purge`/`empty_trash` delete for good (module `filetrash`,
+  the only place that deletes; the trash counts toward the quota).
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from typing import Iterator
 
-from . import fileupload, files
+from . import filetrash, fileupload, files
 from .filecatalog import FileService, RootRecord, _public, clean_labels
 from .filejournal import UNDO_WINDOW, UNDOABLE, JournalFile, open_journal
-from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, Precondition,
+from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, OpError, Precondition,
                     QuotaError, StaleError)
 
 log = logging.getLogger(__name__)
 
 LOCK_WAIT_S = 10.0
+ORIGIN = object()          # "the caller named no folder": restore goes back to where the entry came from
 
 
 def _etag(row) -> str:  # noqa: ANN001
@@ -94,6 +100,14 @@ class Organizer:
         if row["kind"] != "dir":
             raise InvalidName("the target is not a folder")
         return fid, parts
+
+    def _room(self, rec: RootRecord, journal: JournalFile | None = None) -> int:
+        """Free quota in bytes: the root's quota minus the visible files minus what the trash still holds."""
+        if journal is None:
+            with self._exclusive(rec) as own:
+                return self._room(rec, own)
+        trash = filetrash.Store(rec.root, journal).used_bytes()
+        return files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec) - trash
 
     def _view(self, rec: RootRecord, fid: str, **extra: object) -> dict:
         found = self.catalog.row(rec, fid)
@@ -188,7 +202,7 @@ class Organizer:
             target = row["name"] if name in (None, "") else name
             if not isinstance(target, str):
                 raise InvalidName("the name must be text")
-            room = files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec)
+            room = self._room(rec, journal)
             st, shown = files.copy_file(rec.root, parts, parent_parts, target, (row["dev"], row["ino"]), room=room)
             new_id = self._register(rec, parent_id, shown, st)
             found = self.catalog.row(rec, new_id)
@@ -211,7 +225,7 @@ class Organizer:
         if length > cap:
             raise fileupload.TooLarge("the file is larger than the allowed size")
         _, parent_parts = self._folder(rec, parent)
-        room = files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec)
+        room = self._room(rec)
         return fileupload.preflight(rec.root, parent_parts, checked, length, room=room)
 
     def upload(self, rec: RootRecord, parent: object, name: object, length: int, read, person: str, *,  # noqa: ANN001
@@ -220,7 +234,7 @@ class Organizer:
 
         The slow part (reading the body) runs outside the lock, so ordering is not blocked; the folder
         and the limits are judged again inside the lock before the file gets its name. The journal line
-        `upload` is written but cannot be undone before the trash exists (D5).
+        `upload` can be undone: that moves the new file into the trash.
         """
         checked = self.upload_check(rec, parent, name, length, limit)
         incoming = fileupload.receive(rec.root, read, length, checked, magic=magic, limit=limit,
@@ -228,7 +242,7 @@ class Organizer:
         try:
             with self._exclusive(rec) as journal:
                 parent_id, parent_parts = self._folder(rec, parent)
-                room = files.ROOT_QUOTA_BYTES - self.catalog.used_bytes(rec)
+                room = self._room(rec, journal)
                 st, shown = fileupload.commit(rec.root, incoming, parent_parts, checked, room=room)
                 fid = self._register(rec, parent_id, shown, st)
                 found = self.catalog.row(rec, fid)
@@ -248,6 +262,142 @@ class Organizer:
             if found is None:
                 raise
             return found
+
+    # --- the trash (package D5) ---
+
+    def _to_trash(self, rec: RootRecord, journal: JournalFile, row, parts: tuple[str, ...], person: str,  # noqa: ANN001
+                  by: str, *, only_empty: bool = False) -> dict:
+        """Move a judged entry into the trash, drop its catalog rows; returns the public trash view."""
+        now = time.time()
+        item = filetrash.Store(rec.root, journal).put(
+            parts, (row["dev"], row["ino"]),
+            {"id": row["id"], "parent": row["parent"], "by": by, "person": person, "only_empty": only_empty}, now)
+        try:
+            self.catalog.forget(rec, row["id"])
+        except FilesError:
+            log.warning("the catalog could not follow a change; the next scan repairs it")
+            self._sync(rec, row["parent"])
+        return filetrash.public_item(item, now) | {"origin": row["id"]}
+
+    def trash(self, rec: RootRecord, fid: str, if_match: str, person: str, by: str = "person") -> dict:
+        """Put one file or folder into the trash (a move, not a delete). `by` is the trigger: person or assistant."""
+        if by not in ("person", "assistant"):
+            raise InvalidName("the trigger is not valid")
+        with self._exclusive(rec) as journal:
+            row, parts = self._object(rec, fid, if_match)
+            view = self._to_trash(rec, journal, row, parts, person, by)
+            seq = self._record(journal, {"op": "trash", "actor": by, "person": person, "id": row["id"],
+                                         "kind": row["kind"], "name": row["name"], "trash": view["nr"],
+                                         "size": view["size"], "parent": row["parent"]})
+        return view | {"seq": seq, "journaled": seq is not None}
+
+    def trash_list(self, rec: RootRecord) -> dict:
+        """What the trash holds (newest first) and how many bytes it counts toward the quota."""
+        now = time.time()
+        with self._exclusive(rec) as journal:
+            items = filetrash.Store(rec.root, journal).items()
+        shown = [filetrash.public_item(i, now) for i in sorted(items, key=lambda i: (i["ts"], i["n"]), reverse=True)]
+        return {"entries": shown, "total": len(shown), "bytes": sum(i["size"] for i in items),
+                "keep_days": filetrash.TRASH_DAYS}
+
+    def _origin(self, rec: RootRecord, item: dict) -> tuple[str, tuple[str, ...]]:
+        """(catalog id, parts) of the folder an entry came from; OriginMissing when it is gone."""
+        if item["parent"] == "":
+            return "", ()
+        pid = self.catalog.id_by_inode(rec, item["pdev"], item["pino"])
+        if pid is None:
+            try:
+                self.service._scan(rec)
+            except FilesError:
+                pass
+            pid = self.catalog.id_by_inode(rec, item["pdev"], item["pino"])
+        if pid is None:
+            raise filetrash.OriginMissing("the origin folder is gone")
+        try:
+            row, parts = self._object(rec, pid, None)
+        except (NotFound, Precondition):
+            raise filetrash.OriginMissing("the origin folder is gone") from None
+        if row["kind"] != "dir":
+            raise filetrash.OriginMissing("the origin folder is gone")
+        return pid, parts
+
+    def _adopt(self, rec: RootRecord, fid: str) -> None:
+        """Read a restored folder tree into the catalog, folder by folder (a recursive scan below one folder
+        would also sweep the rows of everything else)."""
+        queue, seen = [fid], 0
+        while queue and seen < filetrash.MAX_TREE_ENTRIES:
+            pid = queue.pop()
+            self.service._scan(rec, pid, recursive=False)
+            offset = 0
+            while True:
+                rows, total = self.catalog.children(rec, pid, offset, 500)
+                seen += len(rows)
+                queue.extend(r["id"] for r in rows if r["kind"] == "dir")
+                offset += len(rows)
+                if not rows or offset >= total:
+                    break
+
+    def restore(self, rec: RootRecord, number: object, person: str, parent: object = ORIGIN,
+                name: object = None) -> dict:
+        """Bring a trash entry back (never over another entry).
+
+        Without `parent` it goes to its origin folder (OriginMissing when that is gone); with `parent`
+        ("" is the root) to that folder. `name` may choose another name; a taken name is a Conflict with
+        a free suggestion.
+        """
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise NotFound()
+        if name is not None and not isinstance(name, str):
+            raise InvalidName("the name must be text")
+        with self._exclusive(rec) as journal:
+            store = filetrash.Store(rec.root, journal)
+            item = next((i for i in store.items() if i["n"] == number), None)
+            if item is None:
+                raise NotFound()
+            parent_id, parent_parts = self._origin(rec, item) if parent is ORIGIN else self._folder(rec, parent)
+            done, st, shown = store.restore(number, parent_parts, name or None)
+            new_id = self._register(rec, parent_id, shown, st)
+            if done["kind"] == "dir":
+                try:
+                    self._adopt(rec, new_id)
+                except FilesError:
+                    log.warning("the catalog could not read a restored folder; the next scan repairs it")
+            found = self.catalog.row(rec, new_id)
+            seq = self._record(journal, {"op": "restore", "actor": "person", "person": person, "id": new_id,
+                                         "kind": done["kind"], "name": shown, "trash": number,
+                                         "parent": found[0]["parent"] if found else parent_id})
+        return self._view(rec, new_id, seq=seq, journaled=seq is not None, nr=number)
+
+    def purge(self, rec: RootRecord, number: object, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES) -> dict:
+        """Delete one trash entry for good. More than `max_files` files in it is TooMany (nothing touched)."""
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise NotFound()
+        with self._exclusive(rec) as journal:
+            store = filetrash.Store(rec.root, journal)
+            item = next((i for i in store.items() if i["n"] == number), None)
+            if item is None:
+                raise NotFound()
+            count = max(1, item["files"])
+            if count > max_files:
+                raise filetrash.TooMany("too many files", count)
+            removed, failed = store.remove([number])
+            if failed:
+                raise OpError("the entry could not be removed")
+            seq = self._record(journal, {"op": "purge", "actor": "person", "person": person, "count": removed})
+        return {"removed": removed, "files": count, "seq": seq, "journaled": seq is not None}
+
+    def empty_trash(self, rec: RootRecord, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES) -> dict:
+        """Delete everything in the trash for good. More than `max_files` files in total is TooMany."""
+        with self._exclusive(rec) as journal:
+            store = filetrash.Store(rec.root, journal)
+            items = store.items()
+            total = sum(max(1, i["files"]) for i in items)
+            if total > max_files:
+                raise filetrash.TooMany("too many files", total)
+            removed, failed = store.remove([i["n"] for i in items])
+            seq = self._record(journal, {"op": "purge", "actor": "person", "person": person, "count": removed}) \
+                if removed else None
+        return {"removed": removed, "failed": failed, "files": total, "seq": seq, "journaled": seq is not None}
 
     # --- journal and undo ---
 
@@ -281,6 +431,8 @@ class Organizer:
             try:
                 if target["op"] == "label":
                     view = self._undo_label(rec, target)
+                elif target["op"] in ("copy", "mkdir", "upload"):
+                    view = self._undo_created(rec, journal, target, person)
                 else:
                     view = self._undo_move(rec, target)
             except (KeyError, TypeError, ValueError):
@@ -289,6 +441,27 @@ class Organizer:
                     "kind": target.get("kind", ""), "name": view.get("name", ""), "undid": target["op"]}
             new_seq = self._record(journal, line)
         return view | {"seq": new_seq, "journaled": new_seq is not None, "undone_seq": seq}
+
+    def _undo_created(self, rec: RootRecord, journal: JournalFile, target: dict, person: str) -> dict:
+        """Take back a copy, a new folder or an upload: the object goes into the trash, nothing is deleted.
+
+        Only when it is still exactly what the journal recorded (place, inode, and for a file size and
+        mtime); a folder only while it is empty.
+        """
+        fid = str(target["id"])
+        dev, ino = int(target["dev"]), int(target["ino"])
+        new = [str(x) for x in target["new"]]
+        try:
+            row, parts = self._object(rec, fid, None)
+        except (NotFound, Precondition):
+            raise NotUndoable("the entry changed since") from None
+        if list(parts) != new or (row["dev"], row["ino"]) != (dev, ino):
+            raise NotUndoable("the entry was changed or moved since")
+        now = files.info(rec.root, parts, rec.key)
+        if (now.dev, now.ino) != (dev, ino) or (
+                row["kind"] == "file" and (now.size, now.mtime_ns) != (int(target["size"]), int(target["mtime_ns"]))):
+            raise NotUndoable("the entry was changed since")
+        return self._to_trash(rec, journal, row, parts, person, "person", only_empty=row["kind"] == "dir")
 
     def _undo_label(self, rec: RootRecord, target: dict) -> dict:
         fid = str(target["id"])

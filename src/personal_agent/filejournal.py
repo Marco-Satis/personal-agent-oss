@@ -41,7 +41,7 @@ TRIM_AT = 400
 KEEP_LINES = 200
 UNDO_WINDOW = 50               # the last 50 changes can be undone
 LOCK_WAIT_S = 10.0
-UNDOABLE = ("rename", "move", "label")
+UNDOABLE = ("rename", "move", "label", "copy", "mkdir", "upload")   # copy, mkdir, upload go to the trash (D5)
 
 
 class JournalFile:
@@ -49,6 +49,11 @@ class JournalFile:
 
     def __init__(self, app_fd: int, fd: int) -> None:
         self._app, self._fd = app_fd, fd
+
+    @property
+    def app_fd(self) -> int:
+        """The checked descriptor of `.nightporch` (valid while the lock is held; the caller never closes it)."""
+        return self._app
 
     def entries(self) -> list[dict]:
         """All readable lines (a damaged line is skipped, never fatal), oldest first."""

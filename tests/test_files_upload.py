@@ -137,7 +137,7 @@ def test_a_raw_stream_becomes_a_file_with_catalog_journal_and_an_audit_line_with
     assert [e["name"] for e in listing["entries"]] == ["Geheim-Rechnung 2026.pdf"]
     assert listing["entries"][0]["id"] == entry["id"]
     code, _, journal = call(base + "/api/files/journal", headers=session)
-    assert code == 200 and journal["entries"][0]["op"] == "upload" and journal["entries"][0]["undoable"] is False
+    assert code == 200 and journal["entries"][0]["op"] == "upload" and journal["entries"][0]["undoable"] is True
     lines = [e for e in read_audit(config.state_dir) if e.get("op") == "upload"]
     assert len(lines) == 1 and lines[0]["area"] == "files" and lines[0]["actor"] == "person"
     assert lines[0]["target"] == f"file:{entry['id']}"
@@ -163,13 +163,19 @@ def test_an_empty_file_is_a_file(site):
     assert code == 200 and body["entry"]["size"] == 0 and (folder / "leer.txt").read_bytes() == b""
 
 
-def test_an_upload_cannot_be_undone_before_the_trash_exists(site):
+def test_an_upload_is_undone_into_the_trash_and_only_while_unchanged(site):
     web, base, config, folder, session, root_id = site
     _, _, body = raw_put(base, session, root_id, "a.txt", b"abc")
     seq = body["entry"]["seq"]
+    (folder / "a.txt").write_bytes(b"abc, edited")           # changed since: refused, nothing touched
     code, _, answer = call(base + f"/api/files/journal/{seq}/undo", "POST", {}, session)
     assert code == 409 and answer["error"] == "cannot be undone"
-    assert (folder / "a.txt").read_bytes() == b"abc"
+    assert (folder / "a.txt").read_bytes() == b"abc, edited"
+    _, _, body = raw_put(base, session, root_id, "b.txt", b"xyz")
+    code, _, answer = call(base + f"/api/files/journal/{body['entry']['seq']}/undo", "POST", {}, session)
+    assert code == 200 and not (folder / "b.txt").exists()   # moved into the trash, not deleted
+    day = next((folder / files.APP_DIR / "trash").iterdir())
+    assert [p.read_bytes() for p in day.iterdir()] == [b"xyz"]
 
 
 def test_a_larger_file_arrives_whole(site):
@@ -580,7 +586,9 @@ def test_the_core_stores_exactly_the_announced_bytes_and_journals_the_upload(svc
     assert out["name"] == "a.txt" and out["size"] == 5 and out["journaled"] is True
     assert open(os.path.join(rec.root.path, "a.txt"), "rb").read() == b"hallo"
     journal = org.journal(rec)
-    assert journal[0]["op"] == "upload" and journal[0]["undoable"] is False
+    assert journal[0]["op"] == "upload" and journal[0]["undoable"] is True
+    org.undo(rec, journal[0]["seq"], "marco")
+    assert not os.path.exists(os.path.join(rec.root.path, "a.txt")) and len(org.trash_list(rec)["entries"]) == 1
     with pytest.raises(NotUndoable):
         org.undo(rec, journal[0]["seq"], "marco")
 

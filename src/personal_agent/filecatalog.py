@@ -379,6 +379,17 @@ class Catalog:
                 self._rollback(conn)
                 raise
 
+    def forget(self, rec: RootRecord, fid: str) -> None:
+        """The entry (and everything below it) left the visible tree, for example into the trash: drop its rows."""
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._drop(conn, rec.root_id, "id=?", (fid,))
+                conn.execute("COMMIT")
+            except BaseException:
+                self._rollback(conn)
+                raise
+
     def add_entry(self, rec: RootRecord, parent: str, name: str, info: os.stat_result) -> str:
         """Register a file or folder the app just created; returns its catalog id."""
         parts = self._parts_or_empty(rec, parent) + (name,)

@@ -568,16 +568,19 @@ def test_undo_of_a_move_needs_the_old_folder_to_be_the_same(svc, rec, org, tree)
     assert os.path.isfile(os.path.join(base, "Leer", "q1.txt")) and os.listdir(os.path.join(base, "Berichte")) == []
 
 
-def test_copy_and_folder_changes_are_journaled_but_not_undoable(svc, rec, org, tree):
+def test_copy_and_folder_changes_are_undone_into_the_trash_not_deleted(svc, rec, org, tree):
     item = find(svc, rec, "a.txt")
     made = org.mkdir(rec, "", "Neu", "marco")
     copied = org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
     ops = {e["op"]: e for e in org.journal(rec)}
-    assert ops["mkdir"]["undoable"] is False and ops["copy"]["undoable"] is False
+    assert ops["mkdir"]["undoable"] is True and ops["copy"]["undoable"] is True
+    org.undo(rec, copied["seq"], "marco")
+    org.undo(rec, made["seq"], "marco")
+    assert not os.path.exists(os.path.join(rec.root.path, "Neu")) and not os.path.exists(os.path.join(rec.root.path, "k.txt"))
+    assert sorted(e["kind"] for e in org.trash_list(rec)["entries"]) == ["dir", "file"]   # moved, not deleted
     for seq in (made["seq"], copied["seq"]):
-        with pytest.raises(NotUndoable):
+        with pytest.raises(NotUndoable):                    # once each
             org.undo(rec, seq, "marco")
-    assert os.path.isdir(os.path.join(rec.root.path, "Neu")) and os.path.isfile(os.path.join(rec.root.path, "k.txt"))
     for seq in (9999, "x", None, True, -1):
         with pytest.raises(NotFound):
             org.undo(rec, seq, "marco")

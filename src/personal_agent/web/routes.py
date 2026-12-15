@@ -102,6 +102,11 @@ ROUTES: tuple[Route, ...] = (
     Route("PUT", "/api/files/folders/<id>/upload", "session", "files_upload"),  # D4: raw stream, name in the query
     Route("GET", "/api/files/journal", "session", "files_journal"),
     Route("POST", "/api/files/journal/<id>/undo", "session", "files_undo"),  # <id> is the journal number
+    Route("POST", "/api/files/<id>/trash", "session", "files_trash"),         # D5: a move into the trash, If-Match
+    Route("GET", "/api/files/trash", "session", "files_trash_list"),
+    Route("POST", "/api/files/trash/<nr>/restore", "session", "files_trash_restore"),  # <nr> is the trash number
+    Route("DELETE", "/api/files/trash/<nr>", "confirm", "files_trash_purge"),         # delete for good: fresh factor
+    Route("DELETE", "/api/files/trash", "confirm", "files_trash_empty"),
     Route("GET", "/api/events", "session", "events"),
     Route("GET", "/app/*", "static", "app"),
     Route("GET", "/approve/<id>", "own", "approve_page"),

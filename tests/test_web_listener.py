@@ -79,6 +79,8 @@ def test_route_table_is_exactly_design_gate_g6():
         ("POST", "/api/files/<id>/copy"), ("POST", "/api/files/folders"),
         ("PUT", "/api/files/folders/<id>/upload"),
         ("GET", "/api/files/journal"), ("POST", "/api/files/journal/<id>/undo"),
+        ("POST", "/api/files/<id>/trash"), ("GET", "/api/files/trash"), ("POST", "/api/files/trash/<nr>/restore"),
+        ("DELETE", "/api/files/trash/<nr>"), ("DELETE", "/api/files/trash"),
         ("GET", "/api/events"), ("GET", "/app/*"),
         ("GET", "/approve/<id>"), ("POST", "/approve/<id>"), ("POST", "/twilio/voice"), ("POST", "/twilio/gather"),
         ("POST", "/chat"), ("GET", "/chat/<id>"),
@@ -108,7 +110,7 @@ def test_internal_routes_do_not_exist_on_the_web_port(web, path):
                          ids=lambda r: f"{r.method} {r.path}")
 def test_every_session_route_answers_401_without_sign_in(web, route):
     _, base = web
-    path = route.path.replace("<id>", "x1").replace("<name>", "telegram")
+    path = route.path.replace("<id>", "x1").replace("<name>", "telegram").replace("<nr>", "1")
     data = b"{}" if route.method != "GET" else None
     code, headers, body = call(base + path, route.method, data, {"Content-Type": "application/json"})
     assert code == 401 and json.loads(body) == {"error": "unauthorized"}
