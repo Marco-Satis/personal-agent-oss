@@ -103,8 +103,13 @@ class Op:
 
 def secret_hit(text: str) -> bool:
     """Whether the text looks like a credential (the plugin checker's patterns, on NFKC-casefolded text)."""
-    norm = unicodedata.normalize("NFKC", text).casefold()
-    return any(pattern.search(norm) for pattern in CREDENTIAL_PATTERNS)
+    # Both the text as written and the text as the model will read it (invisible characters removed): a
+    # credential split by a zero-width character is whole again after cleaning (audit F-01).
+    for variant in (text, strip_invisible(text, keep="\n\t")):
+        norm = unicodedata.normalize("NFKC", variant).casefold()
+        if any(pattern.search(norm) for pattern in CREDENTIAL_PATTERNS):
+            return True
+    return False
 
 
 def _plain(value: object, field: str, limit: int, *, allow: str = "") -> str:
