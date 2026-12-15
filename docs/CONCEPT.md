@@ -670,8 +670,29 @@ app, so strict `If-Match`, no overwrite, no deletion and the trash window stay a
 root change and no copy out. The tool has no code path to Codex, Gemini, NVIDIA, Ollama, ntfy, mail or the call
 channel; the approval notice has no parameter for the input. Audit lines, notices, logs and error texts carry ids and
 fixed words only. The broker counts the files whose text was delivered; the chat shows that number as a marker line
-(the web view renders it in package D7). Cost: the tool adds no model call; a turn costs what the model's tool calls
+(the web app has no chat view yet, so it does not render the marker). Cost: the tool adds no model call; a turn costs what the model's tool calls
 cost, and the per-turn read, call, refusal and plan-size limits bound it.
+
+### 3f-8. File area: the screen
+
+The screen `Dateien` (Svelte, `web/src/screens/Files.svelte` with `FileCard`, `FileDetail`, `FileViewer`,
+`FolderPicker` and `UndoNotice`) adds no server capability: it uses the delivery, ordering, upload and trash routes of
+3f-3 to 3f-6. Security properties of the client: names, labels and text previews are rendered as text only (no
+`innerHTML`, no `{@html}`; the end-to-end test seeds a file whose name is markup and asserts that nothing executes);
+images come only from the `raw` route, which the server serves inline for four raster types under the sandboxing
+headers, and everything else is a download; no file name reaches the console or an error text (messages are the fixed
+German texts of `explain()`/`problem()`); no file content is kept in browser storage. Thumbnails honour the server's
+read limit (at most 16 images of at most 300 KB per view).
+
+One server addition: after a successful change, `_files_changed(rec)` publishes the event `files.changed` carrying only
+the root id on the existing event stream (ordering and upload paths; the stream skips `files.*` for roles without
+`files.view`). The client treats it as "reload what is open". Permanent deletion reuses the on-demand second factor
+(`403 confirm required`); the 20-file limit answers `409` and is shown as a message, because the web layer has no
+send-code route.
+
+While wiring the screen, a race in `Catalog.set_root` was found and fixed: two simultaneous first requests on a root
+set by environment each registered a new random root id, so ids from the first answer returned 404 on the second. The
+registration is now serialized by a lock (regression test with six threads).
 
 ### 3g. Telegram
 

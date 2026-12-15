@@ -1344,6 +1344,30 @@ tool, and an unknown action is denied at level 3.
 - The chat shows `[file content read: n files]` when the tool delivered text in the turn (counted by the broker from
   the tool's own log), and the system instruction asks the assistant to say so in its answer as well.
 
+### The files screen of the web app
+
+With module `files` on and a file root active, the web app has a screen "Dateien" (route `#/dateien`). Without a root
+it shows a hint with a way to the settings; with the module off the file routes answer 404 and the screen says so.
+It uses only the file routes described above, no new capability:
+
+- **Browse and find:** breadcrumbs from the root, a list (default on phones) or tiles with thumbnails of small images
+  (default from 821 px), search by name and a label filter.
+- **Order:** details area (bottom sheet on phones, side drawer on desktop) with size, date, labels, rename, move
+  through a folder picker, copy and trash; new folder; multi-select (long press on phones) with one action bar. Every
+  change shows a message with "Rückgängig" that uses the change journal.
+- **Upload:** file picker, drag onto the list, or the camera or gallery on phones; a raw `PUT` stream with progress
+  and abort, queued at most four at a time.
+- **Trash:** its own tab with the days left, restore (the parent can be chosen when the old folder is gone) and
+  permanent delete. Permanent delete asks for a fresh second factor on demand (the server answers `403 confirm
+  required`, the app shows the code dialog and retries) and refuses more than 20 files at once (`409`).
+- **Viewer:** images fullscreen with swipe, zoom and keyboard, focus kept inside; text files as plain text preview;
+  everything else as a download button. File names, labels and contents are always set as text, never as markup.
+- **Live:** after every successful change the server publishes the event `files.changed` with the root id only (one
+  helper, `_files_changed`, called from the ordering and upload paths). Open views reload without dropping typed text
+  or the selection. Roles without `files.view` do not receive it.
+
+The chat marker `[[datei:<id>]]` is not rendered yet: the web app has no chat view.
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status
