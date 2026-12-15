@@ -789,6 +789,7 @@ def _watch_loop(agent: Agent, stop: threading.Event, interval_s: int = 60) -> No
     The beat comes from this loop on purpose: if a round hangs, alive.json goes stale and
     `personal-agent watch check` reports it, even while /healthz still answers.
     """
+    from .metrics import record_daily
     from .watch import beat
 
     beat(agent.config.state_dir)
@@ -802,6 +803,7 @@ def _watch_loop(agent: Agent, stop: threading.Event, interval_s: int = 60) -> No
         except Exception as exc:  # the beat must still follow
             log.error("note cleanup failed: %s", type(exc).__name__)
         beat(agent.config.state_dir)
+        record_daily(agent.config)  # K1: one line of numbers per day; never raises
 
 
 def _brief_loop(scheduler: "BriefScheduler", stop: threading.Event, interval_s: float = 30) -> None:

@@ -608,6 +608,26 @@ def _cmd_watch(config: Config, args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_metrics(config: Config, args: argparse.Namespace) -> int:
+    """The daily numbers of this instance (state/metrics.jsonl): latest line and a short history."""
+    from .metrics import format_line, read_metrics
+
+    entries = read_metrics(config.state_dir, max(1, min(args.last, 400)))
+    if args.json:
+        print(json.dumps({"latest": entries[-1] if entries else None, "history": entries}, indent=2))
+        return 0
+    if not entries:
+        print("no measurements yet (serve takes one snapshot per day, from midday on)")
+        return 0
+    print("latest:")
+    print("  " + format_line(entries[-1]))
+    if len(entries) > 1:
+        print("history (oldest first):")
+        for entry in entries[:-1]:
+            print("  " + format_line(entry))
+    return 0
+
+
 def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
     """Device tokens for phone shortcuts (POST /chat, PA_CHAT_DEVICES=on)."""
     import datetime as _dt
@@ -1053,6 +1073,10 @@ def build_parser() -> argparse.ArgumentParser:
     watch_check.add_argument("--alive-max-s", type=int, default=300, help="sign of life older than this is trouble")
     watch_check.add_argument("--backup-max-h", type=float, default=30.0, help="newest backup older than this is trouble")
 
+    metrics = sub.add_parser("metrics", help="daily numbers of this instance: memory, CPU, disk, spend (never contents)")
+    metrics.add_argument("--last", type=int, default=7, help="how many days to show (default 7, at most 400)")
+    metrics.add_argument("--json", action="store_true", help="print JSON")
+
     devices = sub.add_parser("devices", help="device tokens for phone shortcuts (POST /chat, tailnet only)")
     devices_sub = devices.add_subparsers(dest="devices_command", required=True)
     devices_add = devices_sub.add_parser("add", help="create a token for a phone; shown once")
@@ -1128,6 +1152,7 @@ COMMANDS = {
     "mail": _cmd_mail,
     "backup": _cmd_backup,
     "watch": _cmd_watch,
+    "metrics": _cmd_metrics,
     "audit": _cmd_audit,
     "devices": _cmd_devices,
     "web": _cmd_web,

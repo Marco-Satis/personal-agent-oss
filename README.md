@@ -1121,6 +1121,21 @@ the state. `--require-signed` refuses a tag without a valid git signature. Not t
 it) and the watcher and backup timers (they start fresh code on every run). The checkout of an instance must not
 be shared with another instance, because the code of the other would change without a restart.
 
+### Measuring an instance
+
+What an instance costs to run is read from one line of numbers a day, never from contents. `serve` writes
+`state/metrics.jsonl` (0600, newest 400 lines) from its session-watch loop, at most once per local day, in the
+first round at or after midday (no extra daemon or timer). A line holds the instance name, the memory (`VmRSS`)
+and CPU time of the serve process, the size of the state folder, the free disk space, today's and this month's
+cost from the spend ledger and the number of mail accounts polled and paused. Only `/proc/<pid>/status` and
+`/proc/<pid>/stat` are read, never the process environment. The hardened mail worker has no lasting process
+(its socket unit starts it per connection), so its memory is not measured. Nothing is sent anywhere.
+
+```bash
+personal-agent metrics            # latest line and the last 7 days
+personal-agent metrics --last 30 --json
+```
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status

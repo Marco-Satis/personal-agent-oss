@@ -618,6 +618,10 @@ servers. Discord keeps counts by default.
   is one `register(...)` call and appears on `/api/system` under `connections` without a change to the core.
   A state function returns names, fixed state words and times only, and the registry has no write path:
   a secret never passes through the web process.
+- Cost per instance is measured, not guessed (`metrics.py`): one line of numbers per local day in
+  `state/metrics.jsonl` (serve's RSS and CPU time from `/proc/<pid>/status` and `stat` only, size of the state
+  folder, free disk space, spend ledger, mail account counts), written from the existing session-watch beat, newest
+  400 lines kept. No contents, no environment, no network; `personal-agent metrics` reads it.
 - Telegram needs no inbound port: `serve` polls `api.telegram.org` over outbound HTTPS (3g).
 
 ### 6. Secrets
