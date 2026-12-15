@@ -1,7 +1,12 @@
-// The screens of the signed-in app. Stage A: Heute. Stage B adds Freigaben, Einstellungen and System by
-// adding a component under screens/ and one row here (enabled: true shows it in the navigation).
+// The screens of the signed-in app (enabled: true shows a screen in the navigation).
 import Today from './screens/Today.svelte';
+import Approvals from './screens/Approvals.svelte';
+import Settings from './screens/Settings.svelte';
+import System from './screens/System.svelte';
 
 export const ROUTES = [
   { id: 'heute', label: 'Heute', component: Today, enabled: true },
+  { id: 'freigaben', label: 'Freigaben', component: Approvals, enabled: true },
+  { id: 'einstellungen', label: 'Einstellungen', component: Settings, enabled: true },
+  { id: 'system', label: 'System', component: System, enabled: true },
 ];

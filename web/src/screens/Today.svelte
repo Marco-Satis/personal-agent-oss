@@ -8,6 +8,7 @@
   // A source that does not exist yet says "noch keine Daten" and nothing else.
   let today = $state(null);
   let approvals = $state(null); // null: not allowed to see them
+  let approvalsError = $state(false); // the last load failed: do not show a possibly outdated list as if it were current
   let load = $state('loading'); // loading | ready | error
   let live = $state('connecting'); // connecting | on | off
   let paused = $state(false);
@@ -26,7 +27,7 @@
   const doneCount = (l) => l.items.filter((i) => i.done).length;
   const inbox = $derived(today?.focus?.inbox ?? []);
   const joy = $derived(today?.focus?.joy ?? []);
-  const pending = $derived(approvals ? approvals.length : (today?.approvals_pending ?? 0));
+  const pending = $derived(approvals && !approvalsError ? approvals.length : (today?.approvals_pending ?? 0));
 
   const needsLine = $derived(
     pending === 0 ? 'Gerade wartet nichts auf dein Okay.'
@@ -50,9 +51,15 @@
   async function loadApprovals() {
     try {
       approvals = (await api('/api/approvals')).approvals ?? [];
+      approvalsError = false;
     } catch (e) {
       fail(e);
-      if (e instanceof ApiError && e.status === 403) approvals = null;
+      if (e instanceof ApiError && e.status === 403) {
+        approvals = null;
+        approvalsError = false;
+      } else if (!(e instanceof ApiError && e.status === 401)) {
+        approvalsError = true;
+      }
     }
   }
 
@@ -198,13 +205,16 @@
       {/if}
     </section>
 
-    {#if approvals !== null}
+    {#if approvals !== null || approvalsError}
       <section class="needs" aria-labelledby="needs-h">
         <div class="sec-head">
           <h2 id="needs-h">Braucht dich</h2>
-          <span class="count num" class:attn={approvals.length > 0}>{approvals.length ? `${approvals.length} offen` : 'nichts offen'}</span>
+          <span class="count num" class:attn={!approvalsError && approvals.length > 0}>{approvalsError ? 'Stand unklar' : approvals.length ? `${approvals.length} offen` : 'nichts offen'}</span>
         </div>
-        {#if approvals.length}
+        {#if approvalsError}
+          <p class="error" role="alert">Die Freigaben konnten nicht geladen werden.</p>
+          <button class="linkish" type="button" onclick={loadApprovals}>Noch einmal versuchen</button>
+        {:else if approvals.length}
           <ul>
             {#each approvals as entry (entry.id)}
               <li class="need">
@@ -216,7 +226,7 @@
               </li>
             {/each}
           </ul>
-          <p class="note">Entscheiden kannst du vorerst über den Link in der Benachrichtigung. Die Freigabe-Ansicht kommt als Nächstes.</p>
+          <p class="note"><a href="#/freigaben">Alle Freigaben ansehen und entscheiden</a></p>
         {:else}
           <p class="empty">Gerade wartet nichts auf dich.</p>
         {/if}

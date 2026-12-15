@@ -173,6 +173,39 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
     return found
 
 
+def status(config: "Config", *, now: float) -> dict:
+    """What the System screen shows: the sign of life, the newest backup and the last restore test.
+
+    States and times only, never paths or file names. Read only; unreadable files count as "none".
+    """
+    from .backup import archive_time, backup_dir, list_backups, read_created, read_probe
+
+    alive = read_alive(config.state_dir)
+    if alive is None:
+        agent = {"state": "never", "time": None}
+    else:
+        agent = {"state": "ok" if now - alive["time"] <= ALIVE_MAX_S else "stale", "time": alive["time"]}
+    target = backup_dir(config.state_dir)
+    archives = list_backups(target)
+    created = read_created(target)
+    backup: dict = {"state": "none", "time": None}
+    if archives:
+        try:
+            last = archive_time(archives[-1])
+        except OSError:
+            last = None
+        bad = created is not None and created.get("ok") is False
+        old = last is None or (now - last) / 3600 > BACKUP_MAX_H
+        backup = {"state": "bad" if bad else "old" if old else "ok", "time": None if last is None else round(last)}
+    probe_data = read_probe(target)
+    probe: dict = {"state": "none", "time": None}
+    if probe_data is not None and isinstance(probe_data.get("time"), (int, float)):
+        failed = probe_data.get("ok") is False
+        old = now - probe_data["time"] > PROBE_MAX_DAYS * 86400
+        probe = {"state": "failed" if failed else "old" if old else "ok", "time": round(probe_data["time"])}
+    return {"agent": agent, "backup": backup, "probe": probe}
+
+
 def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier | None" = None,
               fetch: Callable[[str], bool] = http_ok, alive_max_s: int = ALIVE_MAX_S,
               backup_max_h: float = BACKUP_MAX_H,
@@ -212,4 +245,4 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
     return 0, text
 
 
-__all__ = ["ALIVE_FILE", "WATCH_FILE", "Finding", "beat", "findings", "http_ok", "read_alive", "run_check"]
+__all__ = ["ALIVE_FILE", "WATCH_FILE", "Finding", "beat", "findings", "http_ok", "read_alive", "run_check", "status"]

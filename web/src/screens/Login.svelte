@@ -19,6 +19,14 @@
   let recoveryCodes = $state([]);
   const hasPasskeys = typeof window !== 'undefined' && 'PublicKeyCredential' in window && !!navigator.credentials;
 
+  // Each step replaces the form that had the focus: put the focus on the new heading so keyboard and screen reader
+  // users land on the new step (not on the first screen, where nothing was replaced yet).
+  let landed = false;
+  function landing(node) {
+    if (landed) node.focus();
+    landed = true;
+  }
+
   const toB64 = (buffer) => {
     let text = '';
     for (const byte of new Uint8Array(buffer)) text += String.fromCharCode(byte);
@@ -132,7 +140,7 @@
   <div class="login-card">
     {#if mode === 'start'}
       <form onsubmit={passwordStep}>
-        <h1>Anmelden</h1>
+        <h1 tabindex="-1" use:landing>Anmelden</h1>
         <p>Dein Assistent läuft auf deinem eigenen Server. Melde dich mit Passkey an oder mit Passwort und Authenticator-Code.</p>
         {#if hasPasskeys}
           <button class="btn primary" type="button" disabled={busy} onclick={passkeyStep}>Mit Passkey anmelden</button>
@@ -148,7 +156,7 @@
       </form>
     {:else if mode === 'totp' || mode === 'recovery'}
       <form onsubmit={codeStep}>
-        <h1>{mode === 'totp' ? 'Code eingeben' : 'Wiederherstellungscode'}</h1>
+        <h1 tabindex="-1" use:landing>{mode === 'totp' ? 'Code eingeben' : 'Wiederherstellungscode'}</h1>
         <p>
           {#if mode === 'totp'}Der sechsstellige Code aus deiner Authenticator-App.{:else}Einer deiner Wiederherstellungscodes. Jeder gilt nur einmal.{/if}
         </p>
@@ -163,7 +171,7 @@
       </form>
     {:else if mode === 'setup'}
       <form onsubmit={finishSetup}>
-        <h1>Konto einrichten</h1>
+        <h1 tabindex="-1" use:landing>Konto einrichten</h1>
         <p>Willkommen, {setup.user}. Du legst jetzt dein Passwort fest und koppelst eine Authenticator-App.</p>
         <label for="secret">1. Schlüssel in die Authenticator-App eintragen (zeitbasiert)</label>
         <div class="secret num" id="secret">{grouped}</div>
@@ -177,7 +185,7 @@
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       </form>
     {:else}
-      <h1>Wiederherstellungscodes</h1>
+      <h1 tabindex="-1" use:landing>Wiederherstellungscodes</h1>
       <p>Speichere diese Codes jetzt an einem sicheren Ort, zum Beispiel in deinem Passwortmanager. Sie werden nur dieses eine Mal angezeigt. Wenn du dein Telefon verlierst, kommst du nur mit ihnen wieder hinein.</p>
       <div class="codes num">
         {#each recoveryCodes as c (c)}<span>{c}</span>{/each}

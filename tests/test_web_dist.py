@@ -94,6 +94,29 @@ def test_sources_never_render_foreign_text_as_html():
             assert "{@html" not in text and "innerHTML" not in text, path.name
 
 
+def test_stage_b_screens_are_routed_and_hide_the_telegram_settings():
+    from personal_agent.settings import GROUPS
+
+    routes = (WEB / "src" / "routes.js").read_text()
+    for route_id in ("freigaben", "einstellungen", "system"):
+        assert f"id: '{route_id}'" in routes, route_id
+    meta = (WEB / "src" / "lib" / "settingsMeta.js").read_text()
+    for _, keys, _ in GROUPS:
+        for key in keys:
+            if "TELEGRAM" in key:
+                assert key in meta.split("GROUP_TEXT")[0], key  # listed under HIDDEN
+    for name in ("Approvals", "Settings", "System", "ConfirmDialog"):
+        src = next((WEB / "src").rglob(name + ".svelte")).read_text()
+        assert "{@html" not in src and "innerHTML" not in src and "localStorage" not in src, name
+
+
+@needs_dist
+def test_built_app_contains_the_stage_b_screens():
+    code = "".join(p.read_text() for p in (DIST_DIR / "assets").glob("*.js"))
+    for needle in ("/api/approvals", "/api/settings", "/api/system", "/api/confirm", "one-time-code"):
+        assert needle in code, needle
+
+
 @needs_dist
 def test_font_licence_ships_with_the_build():
     assert "SIL OPEN FONT LICENSE" in (DIST_DIR / "OFL-HankenGrotesk.txt").read_text().upper()

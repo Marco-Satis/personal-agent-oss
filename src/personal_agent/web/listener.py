@@ -43,6 +43,7 @@ from .auth import (
 from ..audit import record_approval, record_change
 from ..focus import OWNER_ID, SHARED, FocusError, FocusStore, Person as FocusPerson
 from .. import settings as layers
+from .. import watch
 from ..roles import allowed, may_see_approval
 from . import events as live
 from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
@@ -503,6 +504,7 @@ class WebHandler(Handler):
         # the summary is model or tool text: the app shows it as plain text only (Masterplan 5.1)
         self._json(200, {"approvals": [{"id": e.id, "number": e.sequence, "tool": e.tool_name, "level": e.level,
                                         "summary": e.summary[:2000], "origin": e.origin, "context": e.context,
+                                        "link_only": bool(e.send_pin),
                                         "expires_in": max(0, int(e.expires_at - now))} for e in entries]})
 
     def _web_approval_decide(self, params: dict, query: str, body: bytes) -> None:
@@ -536,6 +538,7 @@ class WebHandler(Handler):
         self._json(200, {"modules": list(config.modules), "access_mode": config.access_mode, "language": config.language,
                          "approvals": self.agent.approvals is not None, "telegram": bool(config.telegram_token),
                          "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time,
+                         "health": watch.status(config, now=time.time()),  # states and times only, no paths
                          "push_key": self.web.push.keys.public_b64})  # the browser needs it to subscribe
 
     def _web_push_subscribe(self, params: dict, query: str, body: bytes) -> None:

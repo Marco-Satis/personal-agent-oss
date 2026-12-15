@@ -131,3 +131,31 @@ def test_a_second_session_of_the_same_person_is_still_the_same_person(app):
     second = {"Cookie": jar(h2), "X-CSRF-Token": body["csrf"]}
     assert call(base + f"/api/approvals/{entry.id}", "POST", {"decision": "allow"}, second)[0] == 403
     assert entry.state == "pending"
+
+
+def test_the_list_marks_requests_that_only_the_one_time_link_may_allow(app):
+    """A mail-send request travels through the one-time page (send code), not through the app (Stufe B1)."""
+    _, base, _, inbox, session = app
+    plain = inbox.register("Write", 2, "x", 300)
+    link = inbox.register("mail_send", 3, "send a draft", 300)
+    link.send_pin = True
+    rows = {a["id"]: a for a in call(base + "/api/approvals", headers=session)[2]["approvals"]}
+    assert rows[plain.id]["link_only"] is False and rows[link.id]["link_only"] is True
+    assert call(base + f"/api/approvals/{link.id}", "POST", {"decision": "allow"}, session)[0] == 400
+    assert call(base + f"/api/approvals/{link.id}", "POST", {"decision": "deny"}, session)[0] == 200
+
+
+def test_system_reports_service_and_backup_state_without_paths(app):
+    import time
+
+    from personal_agent import watch
+    from personal_agent.backup import record_probe
+
+    _, base, config, _, session = app
+    health = call(base + "/api/system", headers=session)[2]["health"]
+    assert health["agent"]["state"] == "never" and health["backup"]["state"] == "none"
+    assert health["probe"]["state"] == "none"
+    watch.beat(config.state_dir)
+    health = call(base + "/api/system", headers=session)[2]["health"]
+    assert health["agent"]["state"] == "ok" and isinstance(health["agent"]["time"], int)
+    assert str(config.state_dir) not in str(health)

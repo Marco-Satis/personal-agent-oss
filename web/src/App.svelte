@@ -7,7 +7,7 @@
   import { initTheme } from './lib/theme.svelte.js';
 
   initTheme();
-  startRouter();
+  startRouter(ROUTES);
   load();
 
   const Screen = $derived((ROUTES.find((r) => r.id === router.id) || ROUTES[0]).component);
