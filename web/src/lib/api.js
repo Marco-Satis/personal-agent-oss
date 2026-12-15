@@ -56,6 +56,7 @@ export function explain(error) {
       return Number.isFinite(wait) && wait > 0
       ? `Zu viele Versuche. Bitte warte ${wait < 90 ? `${Math.ceil(wait)} Sekunden` : `${Math.ceil(wait / 60)} Minuten`}.`
       : 'Zu viele Versuche. Bitte warte kurz.';
+    case 423: return 'Heute wurden zu viele falsche Codes eingegeben, darum ist die Code-Eingabe gesperrt. Melde dich neu mit einem Passkey oder einem Wiederherstellungscode an. Sonst endet die Sperre nach 24 Stunden von selbst.';
     case 503: return 'Der Server ist gerade ausgelastet. Versuche es in ein paar Sekunden noch einmal.';
     default: return 'Etwas ist schiefgelaufen. Bitte versuche es noch einmal.';
   }
