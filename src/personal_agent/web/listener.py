@@ -693,11 +693,12 @@ class WebHandler(Handler):
                          "push_key": self.web.push.keys.public_b64})  # the browser needs it to subscribe
 
     def _web_roadmap(self, params: dict, query: str, body: bytes) -> None:
-        """GET: the roadmap file named by PA_ROADMAP_FILE, normalized (R1). Owners only; the path never leaves."""
+        """GET: the roadmap file named by PA_ROADMAP_FILE, normalized (R1). Owners only; the path never leaves.
+        The path comes from the process environment only, never from settings.json or the app."""
         if not allowed(self._role(), "roadmap.view"):
             self._json(403, {"error": "forbidden"})
             return
-        path_text = layers.merged_environ(self.agent.config.state_dir).get("PA_ROADMAP_FILE")
+        path_text = os.environ.get("PA_ROADMAP_FILE")
         self._json(200, roadmap.load(path_text))
 
     def _web_push_subscribe(self, params: dict, query: str, body: bytes) -> None:

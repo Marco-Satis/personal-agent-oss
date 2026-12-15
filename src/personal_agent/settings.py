@@ -50,8 +50,9 @@ GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     # the file root is the security border of the file management: a fresh factor, and the listener checks the
     # path with files.register_root before it is saved (MB622, D1b)
     ("roots", ("PA_FILES_ROOT",), True),
-    # the roadmap page reads this one JSON file and shows a cut-down copy; empty (the default) means not set up (R1)
-    ("roadmap", ("PA_ROADMAP_FILE",), True),
+    # PA_ROADMAP_FILE (roadmap page, R1) is deliberately NOT editable here: it is read from the process
+    # environment only. On a shared host an owner of one instance could otherwise point it at the file of
+    # another instance (tenants never see the operator's data).
 )
 EDITABLE: dict[str, tuple[str, bool]] = {key: (group, confirm) for group, keys, confirm in GROUPS for key in keys}
 RESTART_KEYS = frozenset({"PA_MODULES"})  # the Telegram token joins these with the credentials (L1-6)

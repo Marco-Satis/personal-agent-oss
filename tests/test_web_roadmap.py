@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+from pathlib import Path
 
 import pytest
 from test_web_approvals import FakeNotifier
@@ -194,9 +195,16 @@ def test_there_is_no_write_route(app, method):
     assert code in (404, 405)
 
 
-def test_the_setting_is_layered_below_the_environment(app, tmp_path, monkeypatch):
-    from personal_agent.settings import operator_keys
-
-    assert "PA_ROADMAP_FILE" in EDITABLE and EDITABLE["PA_ROADMAP_FILE"] == ("roadmap", True)
-    monkeypatch.setenv("PA_ROADMAP_FILE", "/x")
-    assert "PA_ROADMAP_FILE" in operator_keys()
+def test_the_path_is_environment_only_not_editable_in_the_app(app, tmp_path, monkeypatch):
+    """A tenant owner must not be able to point the page at another instance's file (shared host)."""
+    assert "PA_ROADMAP_FILE" not in EDITABLE
+    base, session, config, _ = app
+    folder = Path(config.state_dir) / "web"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "roadmap.json"
+    target.write_text(json.dumps({"stand": "x", "projekte": []}), encoding="utf-8")
+    (folder / "settings.json").write_text(json.dumps({"version": 1, "values": {"PA_ROADMAP_FILE": str(target)}}),
+                                          encoding="utf-8")
+    monkeypatch.delenv("PA_ROADMAP_FILE", raising=False)
+    code, _, body = get(base, session)
+    assert code == 200 and body == {"configured": False}

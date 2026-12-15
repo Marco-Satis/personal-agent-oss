@@ -498,7 +498,7 @@ channel that is not ready is skipped and logged, never replaced by another one.
 ### 3f-2. Roadmap page (read only)
 
 The web app can show an overview of all projects from one JSON file that the operator maintains outside this
-project (`PA_ROADMAP_FILE`, empty by default). The route `GET /api/roadmap` needs a signed-in owner session; other
+project (`PA_ROADMAP_FILE`, process environment only and not editable in the app, empty by default). The route `GET /api/roadmap` needs a signed-in owner session; other
 roles get 403 and an unset path gives `{"configured": false}`, so an instance for someone else never shows the
 operator's data. The file is foreign data: it is opened once, only a regular file up to 256 KB is read, the
 content is normalized (known keys, expected types, text up to 500 characters, up to 100 entries per list, control

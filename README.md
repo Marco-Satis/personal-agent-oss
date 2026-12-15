@@ -641,7 +641,7 @@ not start; the previous file stays as `settings.json.last-good`.
 
 **Roadmap page.** `GET /api/roadmap` (owners only, read only) shows a cut-down copy of one JSON file that you
 maintain elsewhere (keys `stand`, `hinweis`, `projekte` with `jetzt`, `naechstes`, `spaeter`, `erledigt`, and
-`offene_mb`). The file is named by `PA_ROADMAP_FILE` (environment or `settings.json`, empty by default: the page
+`offene_mb`). The file is named by `PA_ROADMAP_FILE` (process environment only, never editable in the app; empty by default: the page
 says it is not set up, so a tenant instance never shows another person's data). The file is read with a 256 KB
 limit and only if it is a regular file; texts are cut to 500 characters, lists to 100 entries, control
 characters are removed, and unexpected types are ignored. Problems are reported as `missing`, `unreadable` or
