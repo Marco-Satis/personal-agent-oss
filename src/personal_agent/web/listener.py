@@ -24,11 +24,13 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 import stat
 import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -39,6 +41,7 @@ from .auth import (
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
+from ..focus import OWNER_ID, SHARED, FocusError, FocusStore, Person as FocusPerson
 from .. import settings as layers
 from ..roles import allowed, may_see_approval
 from . import events as live
@@ -62,7 +65,11 @@ STATIC_TYPES = {
     ".png": "image/png",
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",  # the font licence
 }
+# Built assets carry a content hash in their name (Vite), so they never change under the same URL.
+IMMUTABLE_PREFIX = "assets/"
+IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 APP_CSP = ("default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
            "base-uri 'none'; form-action 'self'")
 BASE_HEADERS = (
@@ -430,8 +437,43 @@ class WebHandler(Handler):
     def _web_today(self, params: dict, query: str, body: bytes) -> None:
         inbox = self.agent.approvals
         pending = len(self._visible(inbox.pending())) if inbox is not None and self._may_approve() else 0
+        # goal: no source of revenue figures exists yet, so the app shows "no data yet" (never an invented number)
         self._json(200, {"user": self.user, "role": self._role(), "approvals_pending": pending,
-                         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+                         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "focus": self._focus_view(), "goal": None})
+
+    def _focus_view(self) -> dict | None:
+        """The focus lists, the inbox and the joy island of the signed-in person; None when the module is off.
+
+        Read only, through the module's own rules (private items stay private, done items of today stay visible).
+        Item text is user or model text: the app shows it as plain text only (Masterplan 5.1). The sole owner of an
+        installation is the person the assistant itself acts for (OWNER_ID), until channels are paired per person (M4).
+        """
+        config = self.agent.config
+        if "focus" not in config.modules:
+            return None
+        role = self._role()
+        sole_owner = role == "owner" and self.web.accounts.owners() == 1
+        me = OWNER_ID if sole_owner else (self.user or "")
+        person = FocusPerson(me, role)
+        store = FocusStore(config.state_dir)
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+        def rows(items: list) -> list[dict]:
+            return [{"id": i.id, "text": i.text[:300], "done": i.status == "done"} for i in items]
+
+        try:
+            lists = []
+            for owner in store.focus_owners(person):
+                items = rows(store.items(person, "focus", owner=owner, include_done_since=midnight))
+                kind = "own" if owner == me else "shared" if owner == SHARED else "other"
+                if items or kind != "other":
+                    lists.append({"kind": kind, "name": owner[:64] if kind == "other" else "", "items": items})
+            inbox = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "inbox")]
+            joy = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "joy")]
+        except (FocusError, sqlite3.Error, OSError) as exc:
+            log.warning("focus view failed: %s", type(exc).__name__)
+            return {"unavailable": True}
+        return {"lists": lists, "inbox": inbox, "joy": joy}
 
     def _may_approve(self) -> bool:
         role = self._role()
@@ -752,7 +794,8 @@ class WebHandler(Handler):
         self.send_response(200)
         self.send_header("Content-Type", STATIC_TYPES[target.suffix.lower()])
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
+        hashed = params["rest"].startswith(IMMUTABLE_PREFIX)
+        self.send_header("Cache-Control", IMMUTABLE_CACHE if hashed else "no-cache")  # the shell is always revalidated
         self.end_headers()
         self.wfile.write(data)
 

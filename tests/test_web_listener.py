@@ -195,12 +195,12 @@ def test_static_files_stay_inside_dist(tmp_path):
     (dist / "index.html").write_text("<!doctype html>")
     (dist / "assets" / "app.js").write_text("1")
     (dist / ".env").write_text("SECRET=1")
-    (dist / "notes.txt").write_text("x")
+    (dist / "notes.log").write_text("x")
     (tmp_path / "outside.js").write_text("x")
     os.symlink(tmp_path / "outside.js", dist / "link.js")
     assert static_file(dist, "") == dist.resolve() / "index.html"
     assert static_file(dist, "assets/app.js") == dist.resolve() / "assets" / "app.js"
-    for rest in ("../outside.js", "assets/../../outside.js", ".env", "notes.txt", "link.js", "assets//app.js",
+    for rest in ("../outside.js", "assets/../../outside.js", ".env", "notes.log", "link.js", "assets//app.js",
                  "missing.js", "assets"):
         assert static_file(dist, rest) is None, rest
 

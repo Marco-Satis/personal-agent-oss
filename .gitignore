@@ -29,3 +29,7 @@ PLAN.md
 CLAUDE.md.*
 PLAN.md.*
 PROGRESS.md.*
+
+# Web app: build output is checked in (hash manifest in dist/manifest.json), node_modules is not
+!src/personal_agent/web/dist/
+node_modules/

@@ -1,0 +1,189 @@
+<script>
+  import { api, explain, ApiError } from '../lib/api.js';
+  import { signedIn } from '../lib/session.svelte.js';
+
+  // Sign-in as the server offers it (routes.py): passkey; password then authenticator code (or a recovery code);
+  // and the one-time setup link of `personal-agent web init` (#setup=<token>) for a new account.
+  const SETUP = /^#setup=([A-Za-z0-9_-]{16,200})$/;
+
+  let mode = $state('start'); // start | totp | recovery | setup | codes
+  let busy = $state(false);
+  let error = $state('');
+  let user = $state('');
+  let password = $state('');
+  let repeat = $state('');
+  let code = $state('');
+  let setupToken = '';
+  let setup = $state({ user: '', secret: '' });
+  let finished = null; // the answer of setup/finish, applied once the recovery codes are acknowledged
+  let recoveryCodes = $state([]);
+  const hasPasskeys = typeof window !== 'undefined' && 'PublicKeyCredential' in window && !!navigator.credentials;
+
+  const toB64 = (buffer) => {
+    let text = '';
+    for (const byte of new Uint8Array(buffer)) text += String.fromCharCode(byte);
+    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const fromB64 = (text) => {
+    const raw = atob(text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (text.length % 4)) % 4));
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  };
+
+  async function run(task, failure) {
+    busy = true;
+    error = '';
+    try {
+      await task();
+    } catch (e) {
+      error = failure ? failure(e) : explain(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // The setup link carries its token in the fragment, which never reaches the server or its logs.
+  $effect(() => {
+    const found = SETUP.exec(location.hash);
+    if (!found) return;
+    setupToken = found[1];
+    history.replaceState(null, '', location.pathname + location.search);
+    run(async () => {
+      const data = await api('/api/setup/begin', { method: 'POST', body: { token: setupToken } });
+      setup = { user: String(data.user || ''), secret: String(data.totp_secret || '') };
+      mode = 'setup';
+    }, (e) => (e instanceof ApiError && e.status === 401
+      ? 'Der Einrichtungslink ist ungültig oder abgelaufen. Lass dir vom Betreiber einen neuen geben.'
+      : explain(e)));
+  });
+
+  function passwordStep(event) {
+    event.preventDefault();
+    run(async () => {
+      await api('/api/login/password', { method: 'POST', body: { user: user.trim().toLowerCase(), password } });
+      password = '';
+      code = '';
+      mode = 'totp';
+    });
+  }
+
+  function codeStep(event) {
+    event.preventDefault();
+    const path = mode === 'recovery' ? '/api/recovery' : '/api/login/totp';
+    run(async () => {
+      const data = await api(path, { method: 'POST', body: { code: code.trim() } });
+      signedIn(data);
+    }, (e) => (e instanceof ApiError && e.status === 401
+      ? 'Der Code stimmt nicht. Gib einen aktuellen Code ein oder fang mit dem Passwort noch einmal an.'
+      : explain(e)));
+  }
+
+  function passkeyStep() {
+    run(async () => {
+      const begin = (await api('/api/login/passkey/begin', { method: 'POST', body: {} })).publicKey;
+      const credential = await navigator.credentials.get({ publicKey: {
+        challenge: fromB64(begin.challenge), rpId: begin.rpId, userVerification: begin.userVerification,
+        timeout: begin.timeout, allowCredentials: [],
+      } });
+      const r = credential.response;
+      signedIn(await api('/api/login/passkey/finish', { method: 'POST', body: {
+        id: credential.id, clientDataJSON: toB64(r.clientDataJSON), authenticatorData: toB64(r.authenticatorData),
+        signature: toB64(r.signature), userHandle: r.userHandle ? toB64(r.userHandle) : null,
+      } }));
+    }, (e) => (e && e.name === 'NotAllowedError'
+      ? 'Die Passkey-Abfrage wurde abgebrochen oder lief ab. Versuche es noch einmal oder melde dich mit Passwort an.'
+      : e instanceof ApiError && e.status === 401
+        ? 'Dieser Passkey gehört zu keinem Konto auf diesem Server.'
+        : explain(e)));
+  }
+
+  function finishSetup(event) {
+    event.preventDefault();
+    if (password !== repeat) { error = 'Die beiden Passwörter sind nicht gleich.'; return; }
+    run(async () => {
+      const data = await api('/api/setup/finish', { method: 'POST', body: { token: setupToken, password, code: code.trim() } });
+      password = '';
+      repeat = '';
+      finished = data;
+      recoveryCodes = Array.isArray(data.recovery_codes) ? data.recovery_codes.map(String) : [];
+      mode = 'codes';
+    }, (e) => (e instanceof ApiError && e.status === 400
+      ? 'Das Passwort braucht mindestens 12 Zeichen, und der Code muss der aktuelle aus deiner Authenticator-App sein.'
+      : e instanceof ApiError && e.status === 401
+        ? 'Der Einrichtungslink ist abgelaufen. Lass dir vom Betreiber einen neuen geben.'
+        : explain(e)));
+  }
+
+  function acknowledge() {
+    recoveryCodes = [];
+    signedIn(finished);
+  }
+
+  function restart() {
+    mode = 'start';
+    error = '';
+    code = '';
+    password = '';
+  }
+
+  const grouped = $derived((setup.secret.match(/.{1,4}/g) || []).join(' '));
+</script>
+
+<main class="login enter">
+  <div class="login-card">
+    {#if mode === 'start'}
+      <form onsubmit={passwordStep}>
+        <h1>Anmelden</h1>
+        <p>Dein Assistent läuft auf deinem eigenen Server. Melde dich mit Passkey an oder mit Passwort und Authenticator-Code.</p>
+        {#if hasPasskeys}
+          <button class="btn primary" type="button" disabled={busy} onclick={passkeyStep}>Mit Passkey anmelden</button>
+          <p class="or">oder mit Passwort</p>
+        {/if}
+        <label for="user">Benutzername</label>
+        <input class="field" id="user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required bind:value={user}>
+        <label for="password">Passwort</label>
+        <input class="field" id="password" name="password" type="password" autocomplete="current-password" required bind:value={password}>
+        <button class="btn" class:primary={!hasPasskeys} type="submit" disabled={busy}>Weiter zum Authenticator-Code</button>
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        <p class="note">Neues Konto? Öffne den einmaligen Einrichtungslink, den dir der Betreiber gegeben hat.</p>
+      </form>
+    {:else if mode === 'totp' || mode === 'recovery'}
+      <form onsubmit={codeStep}>
+        <h1>{mode === 'totp' ? 'Code eingeben' : 'Wiederherstellungscode'}</h1>
+        <p>
+          {#if mode === 'totp'}Der sechsstellige Code aus deiner Authenticator-App.{:else}Einer deiner Wiederherstellungscodes. Jeder gilt nur einmal.{/if}
+        </p>
+        <label for="code">{mode === 'totp' ? 'Sechsstelliger Code' : 'Wiederherstellungscode'}</label>
+        <input class="field num" id="code" name="code" autocomplete="one-time-code" inputmode={mode === 'totp' ? 'numeric' : 'text'} autocapitalize="none" spellcheck="false" required bind:value={code}>
+        <button class="btn primary" type="submit" disabled={busy}>Anmelden</button>
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        <button class="linkish" type="button" onclick={() => { mode = mode === 'totp' ? 'recovery' : 'totp'; code = ''; error = ''; }}>
+          {mode === 'totp' ? 'Stattdessen einen Wiederherstellungscode benutzen' : 'Zurück zum Authenticator-Code'}
+        </button>
+        <button class="linkish" type="button" onclick={restart}>Von vorn anfangen</button>
+      </form>
+    {:else if mode === 'setup'}
+      <form onsubmit={finishSetup}>
+        <h1>Konto einrichten</h1>
+        <p>Willkommen, {setup.user}. Du legst jetzt dein Passwort fest und koppelst eine Authenticator-App.</p>
+        <label for="secret">1. Schlüssel in die Authenticator-App eintragen (zeitbasiert)</label>
+        <div class="secret num" id="secret">{grouped}</div>
+        <label for="newpw">2. Passwort festlegen (mindestens 12 Zeichen)</label>
+        <input class="field" id="newpw" type="password" autocomplete="new-password" minlength="12" required bind:value={password}>
+        <label for="repeat">Passwort wiederholen</label>
+        <input class="field" id="repeat" type="password" autocomplete="new-password" minlength="12" required bind:value={repeat}>
+        <label for="code">3. Aktuellen sechsstelligen Code aus der App eingeben</label>
+        <input class="field num" id="code" autocomplete="one-time-code" inputmode="numeric" required bind:value={code}>
+        <button class="btn primary" type="submit" disabled={busy}>Konto einrichten</button>
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+      </form>
+    {:else}
+      <h1>Wiederherstellungscodes</h1>
+      <p>Speichere diese Codes jetzt an einem sicheren Ort, zum Beispiel in deinem Passwortmanager. Sie werden nur dieses eine Mal angezeigt. Wenn du dein Telefon verlierst, kommst du nur mit ihnen wieder hinein.</p>
+      <div class="codes num">
+        {#each recoveryCodes as c (c)}<span>{c}</span>{/each}
+      </div>
+      <button class="btn primary" type="button" onclick={acknowledge}>Ich habe die Codes gespeichert</button>
+    {/if}
+    {#if busy && mode === 'start' && !error && !hasPasskeys}<span class="sr" role="status">Einen Moment</span>{/if}
+  </div>
+</main>

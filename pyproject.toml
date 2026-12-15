@@ -21,6 +21,9 @@ personal-agent = "personal_agent.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"personal_agent.web" = ["dist/*", "dist/assets/*"]  # the built web app (web/ -> npm run build)
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

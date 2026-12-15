@@ -1,0 +1,22 @@
+{
+  "name": "nightporch-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Web app of the personal agent (Svelte 5 + Vite). The build lands in src/personal_agent/web/dist/.",
+  "scripts": {
+    "build": "vite build && node scripts/manifest.mjs",
+    "check": "node scripts/manifest.mjs --check"
+  },
+  "dependencies": {
+    "@fontsource-variable/hanken-grotesk": "5.3.1"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "svelte": "5.59.2",
+    "vite": "8.4.0"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}
