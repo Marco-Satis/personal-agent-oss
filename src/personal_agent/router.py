@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .focus import FocusService, parse_focus_command
+from .steward import talk_intent
 from .bridge import MAX_PROMPT_CHARS, SKILL_TOOL, UnexpectedOutput
 from .mail import NOT_CONFIGURED, MailCommand, parse_mail_command
 from .quota import API_KEY_SOURCE, RESET_COMMAND, SUBSCRIPTION_KEY_SOURCE, QuotaGuard, is_overage
@@ -68,6 +69,9 @@ CONTEXT_MARKER = "note context in this turn"
 # Same text as approval.SKILL_CONTEXT: a "/<plugin>:<name>" message is expanded by the CLI
 # itself, without a Skill tool call, so the broker would never see that a skill runs.
 SKILL_MARKER = "plugin skill in this turn"
+# The conversation about the open points (steward V5) carries texts of points in the prompt: like notes, they
+# make every change through the focus tool in that turn ask the person first.
+TALK_MARKER = "open points in this turn"
 SIMPLE_STARTERS = (
     "what", "who", "when", "where", "which", "why", "how", "define", "translate", "explain",
     "convert", "calculate", "was", "wer", "wann", "wo", "welche", "welcher", "welches", "warum",
@@ -577,6 +581,9 @@ class Router:
             )
         if self.focus is not None:
             lines.append(self.focus.help_line())
+            lines.append('"/durchsprechen" or "sprechen wir die offenen Punkte durch" talks through your open points '
+                         "with the main assistant (one model turn; it changes nothing itself, you do that with "
+                         "/punkt frist, /entscheiden, /punkt erledigt).")
         if self.mail is not None:
             line = self.mail.help_line(self.channel)
             if line:
@@ -678,6 +685,8 @@ class Router:
 
     def is_tier1(self, text: str) -> bool:
         """Whether handle(text) answers without any model (notes, task commands, fixed answers)."""
+        if self.focus is not None and talk_intent(text) is not None:
+            return False  # a model turn, even when nothing is open
         if prefix_command(text) is not None or parse_command(text) is not None \
                 or parse_mail_command(text) is not None \
                 or (self.focus is not None and parse_focus_command(text) is not None):
@@ -700,7 +709,17 @@ class Router:
             if focus_command is not None:
                 text_out, is_error = self.focus.command(focus_command)  # tier 1: no model, no quota
                 return Reply(text_out, 1, is_error=is_error)
-        tier, body = choose_tier(text, self.config)
+        talk_prompt = None
+        talk = talk_intent(text) if self.focus is not None else None
+        if talk is not None:
+            # Steward V5: tier 3 only, with the first block, the plan of today and the questions in front.
+            # Nothing open: answered here without a model.
+            talk_prompt = self.focus.talk_prompt(talk)
+            if talk_prompt is None:
+                return Reply(self.focus.points_empty_text(), 1)
+            tier, body = 3, talk
+        else:
+            tier, body = choose_tier(text, self.config)
         if tier == 1:
             return Reply(self._fixed(body), 1)
         if not body:
@@ -730,7 +749,11 @@ class Router:
         count = 0
         if slash and self.on_context is not None:
             self.on_context(SKILL_MARKER)
-        if tier == 3 and not slash:
+        if talk_prompt is not None:
+            body = talk_prompt  # no vault notes next to it: the model sees the points and the message only
+            if self.on_context is not None:
+                self.on_context(TALK_MARKER)
+        elif tier == 3 and not slash:
             body, count = self._with_context(body)
             if count and self.on_context is not None:
                 self.on_context(CONTEXT_MARKER)

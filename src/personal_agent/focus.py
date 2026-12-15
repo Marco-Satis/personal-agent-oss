@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import time
@@ -1592,6 +1593,43 @@ class FocusService:
         except Exception as exc:  # noqa: BLE001 - the steward never stops the evening update
             log.warning("focus: evening plan line failed (%s)", type(exc).__name__)
             return ""
+
+    def talk_prompt(self, message: str, nonce: str | None = None) -> str | None:
+        """The model prompt for "going through the open points" (steward V5), or None when nothing is open.
+
+        Read-only: the first block, the plan of today and the open questions as an escaped data block in front
+        of the person's message (steward.render_talk). A store or plan that cannot be read never stops the
+        conversation: it runs with a notice instead of that part. The model changes nothing through this.
+        """
+        today = self._today()
+        nonce = nonce or secrets.token_hex(4)
+        try:
+            points = self.store.points(self.person, limit=500)
+        except Exception as exc:  # noqa: BLE001 - a broken store must not end the conversation
+            log.warning("focus: points for the conversation failed (%s)", type(exc).__name__)
+            return steward.render_talk(today, message, block=[], nonce=nonce,
+                                       notices=[f"The open points could not be read ({type(exc).__name__}). "
+                                                "Say so and do not make points up."])
+        if not any(p.status == "open" for p in points):
+            return None
+        notices: list[str] = []
+        day, plan_blocks, proposals, questions = None, [], [], []
+        try:
+            av, hint = availability.load(self.store.path.parent)
+            plan = steward.plan_full(points, av, today)
+            day = (av.kind_on(today), av.minutes_on(today))
+            plan_blocks, proposals, questions = plan.days.get(today.isoformat(), []), plan.proposals, plan.questions
+            if hint:
+                notices.append("availability.json is invalid: the default working plan was used.")
+        except Exception as exc:  # noqa: BLE001 - the plan is optional
+            log.warning("focus: plan for the conversation failed (%s)", type(exc).__name__)
+            notices.append(f"The plan could not be calculated ({type(exc).__name__}).")
+        return steward.render_talk(today, message, block=steward.talk_block(points, today), day=day,
+                                   plan_blocks=plan_blocks, proposals=proposals, questions=questions,
+                                   notices=notices, nonce=nonce)
+
+    def points_empty_text(self) -> str:
+        return self.t["points_empty"]
 
     def _proposal_line(self, proposal: steward.Proposal) -> str:
         t, p = self.t, proposal.point
