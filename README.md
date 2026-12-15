@@ -254,7 +254,7 @@ Open points (steward, stage V0) are kept apart from the three focus items: no li
 (a latest date) or a condition (never evaluated by the program, it is only shown as a question), 5 minutes by
 default. They are listed overdue first, then by date, then by age; the morning brief shows the first three and
 the evening update counts them. Text from mail or imports can only park a suggestion; it never changes, closes
-or moves a point, and the assistant tool has no point operation yet. No model is involved.
+or moves a point, and the assistant tool has no point operation. No model is involved.
 
 The working plan (steward, stage V2) spreads the open points over the coming days, without a model. A day has a
 time budget by type (`frei` 60 min, `arbeit` 20 min, `wenig` 0 min; weekday defaults and the numbers can be changed
@@ -274,6 +274,20 @@ first block, the first proposals and open conditions (a day of type `wenig` stay
 points are overdue), and the evening update (`PA_RHYTHM_EVENING`, off by default) gets one line with tomorrow's block and
 the number of overdue points. While the evening slot is off and points are open, the morning brief says so at most once
 per week. A failing plan (broken `availability.json`, database error) leaves the brief and the evening update unchanged.
+
+Stage V4 adds the decision log and takes a suggested deadline over, still without a model:
+
+```
+/entscheiden [privat] [P3] <text>                       # log a decision in your own words, optionally about point 3
+/entscheidungen                                         # the newest ten, newest first
+/entscheidungen weitergeben E2 an <place>               # asks first; add "ja" to note it as passed on
+/punkt frist P3 20.12.                                  # set the deadline of an open point (today or later)
+```
+
+Only your own input writes here: the assistant tool, mail and imports cannot record a decision, set a deadline or mark
+anything as passed on. "Passed on" is a note in the log and sends nothing anywhere. A suggested day from `/punkte` or
+`/zeit` stays a suggestion; the line shows the command that takes it over. The audit log holds area, operation, actor and
+id only, never the text or the date.
 
 A waiting item stays on the list and still counts toward the limit of three. The focus view, the morning
 brief and the evening update show it with its date; once the date has passed it is marked as overdue.

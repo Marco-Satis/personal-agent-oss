@@ -349,8 +349,8 @@ outside service, and it runs unattended. Hence:
   highlights and carried-over items; it is never created without a vault, and private items are only
   counted. `/übertrag` carries at any time and writes the same note; the evening update keeps the items
   carried earlier that day in it. The assistant's focus tool offers the same operations (`wait`, `wait_clear`, `carry`; steward V1) under the same rules: own or shared items run without a prompt in a clean turn, other people's items and any turn with foreign context ask first, `until` is checked like the shortcut, and the audit line (actor `assistant`) holds ids and fixed words only. The web app displays the waiting state and has no write path for it.
-- Open points (steward V0): table `points` in the same database (schema version 4, with an empty table
-  `decisions` for later stages). A point has a deadline (ISO date) or a condition, never both, and minutes
+- Open points (steward V0): table `points` in the same database (schema version 4, with the table
+  `decisions` for the decision log). A point has a deadline (ISO date) or a condition, never both, and minutes
   (default 5). `/punkt`, `/punkte` run without a model. Overdue points come first, then by date, then by age.
   Only the person's own input (source `person`, or the assistant acting for them) changes a point; text from
   mail or imports can only create a "parked" suggestion that the person accepts. A condition is shown as a
@@ -370,6 +370,15 @@ outside service, and it runs unattended. Hence:
   never depend on the steward. A `wenig` day stays silent unless points are overdue; the evening line is planned from
   the next day on. A marker file `steward_hints.json` limits the "evening summary is off" hint to once per ISO week.
   Point texts are only displayed; text inside them never changes points, deadlines or the plan.
+- Decision log and deadline takeover (steward V4): `/entscheiden [privat] [P<n>] <text>` writes a row of `decisions`
+  (migration 5 adds `owner` and `visibility`; a decision about a private point is private), `/entscheidungen` lists the
+  newest ten. `/entscheidungen weitergeben E<n> an <place>` answers with a question; only with a trailing "ja" does it
+  note the place and the time, once. It sends nothing and uses no existing delivery path: passing on is the person's own
+  act, the log only remembers it. `/punkt frist P<n> <date>` sets the deadline of an open point (not past, not a point
+  with a condition); the proposals of `steward.plan` stay proposals and show the command that applies them. All of it
+  requires the person's own channel (`PERSON_SOURCES`): the assistant's focus tool has no such operation (`tool_command`
+  answers "unknown op"), and mail or import text, a helper or the web source are refused in the service and again in the
+  store. The audit log gets areas `decision` (`log`, `forward`) and `point` (`due`) with ids only.
 
 ### 3d. Tasks and helpers
 
