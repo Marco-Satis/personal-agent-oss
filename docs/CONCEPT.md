@@ -583,6 +583,22 @@ their own type. Only four raster image types are shown inline, everything else i
 `Content-Disposition`. Ranges are refused (416) in this stage. Abuse limits: 25 MB per file, 4 concurrent transfers,
 120 reads per minute and session, and a bulk-read notice (audit plus push, no names) above 300 files in 10 minutes.
 
+### 3f-4. File area: ordering
+
+Ordering works on catalog ids and the same descriptor-relative, no-follow access as reading. Labels live in the
+catalog; rename and move are one `renameat2` with `RENAME_NOREPLACE` between two checked directory descriptors (a
+link-then-unlink fallback for files and a check-then-rename under the write lock for folders where the kernel call
+is missing), so a name taken in the last instant is refused instead of overwritten. A folder cannot move into itself,
+nesting stays within 12 levels, copies are plain files created with `O_EXCL`, synced and checked against the unchanged
+source; the only unlink in the whole flow removes a copy this call created and could not finish. Every change on an
+existing entry needs a strict `If-Match` (one quoted ETag), is judged on the disk first, and runs under one write lock
+(a thread lock plus a `flock` on `.nightporch/lock`), so of two renames to one name exactly one wins. The journal
+(`.nightporch/journal.jsonl`, 0600, opened only through descriptors, at most 400 lines) records identity, size and
+mtime; undo is limited to rename, move and labels within the newest 50 changes, runs only if the entry is unchanged
+and the old name is free, and is refused otherwise instead of touching anything. Audit lines carry the operation word,
+the actor and the id, never a name. Residual risk, as in the design: a foreign process of the same account can still
+race the final rename; the descriptors and the no-replace flag keep that to a refused change, not an overwrite.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

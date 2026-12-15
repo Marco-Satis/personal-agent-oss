@@ -1246,6 +1246,23 @@ ETag (`If-None-Match` gives 304) and a `Content-Disposition` with a safe ASCII f
 same time (otherwise 503 with `Retry-After`), reads (list, search, content) are limited to 120 per minute and
 session (429), and more than 300 files in 10 minutes give one audit line and one notice without any file name.
 
+### Organising files in the file area
+
+Signed-in owner sessions can order the file area (module `files`; other roles get 403): `POST /api/files/<id>/labels`
+(`{"labels": [...]}`), `/rename` (`{"name": ...}`), `/move` (`{"parent": "<folder id>"}`, empty or missing means the
+root), `/copy` (`{"parent": ..., "name": optional}`; plain files up to 50 MB, within a 5 GB quota and with 1 GB of free
+disk kept back), `POST /api/files/folders` (`{"parent": ..., "name": ...}`), `GET /api/files/journal` and
+`POST /api/files/journal/<number>/undo`. Nothing is ever deleted or overwritten: a name that is taken, also as a
+look-alike in case or Unicode form, is answered with 409 and a free suggestion such as `report (2).txt`. Changes to an
+existing entry must carry its version as `If-Match: "<etag>"` (missing 428, malformed 400, outdated 412 with the current
+ETag). Names follow the same rules as everywhere else in the file area, ids are never paths, and the target is opened
+through the checked descriptors (no symlink, hard link or mount boundary is followed). Every change adds one journal
+line under `.nightporch/` in the root (invisible in listings) and one audit line with the operation, the actor and
+the entry id, never a name. Rename, move and label changes can be undone for the newest 50 changes, once each, and only
+while the entry is still exactly what the journal recorded and the old name is free (otherwise 409); copy and new
+folders are journaled but come back only through the trash that follows with D5. The routes use the normal CSRF check
+and the write rate limit.
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status
