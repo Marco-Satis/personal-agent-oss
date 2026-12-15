@@ -781,3 +781,20 @@ def test_unknown_names_are_not_reflected_in_the_denial(env):
     verdict, _, _ = env.run({"action": "Mias-Geheimnis"})
     assert "Mias" not in verdict.message
     assert "Mias" not in audit_text(env)
+
+
+def test_a_credential_split_by_zero_width_characters_is_never_delivered(env):
+    leak = "pass" + "word = " + "abcdef0123456789abcdef"
+    split = leak[:12] + "​" + leak[12:20] + "‌" + leak[20:]
+    env.put("a.txt", f"Zugang\n{split}\n")
+    verdict, result, is_error = env.run({"action": "read_text", "id": env.entry("a.txt")["id"]})
+    assert verdict.allow and is_error and "credential" in result and "abcdef0123456789abcdef" not in result
+    assert filetool.secret_hit(split) and filetool.secret_hit(leak) and not filetool.secret_hit("Zugang ​ ok")
+
+
+def test_a_long_name_on_the_card_keeps_its_ending():
+    name = "a" * 80 + ".exe"
+    quoted = filetool._quoted(name)
+    assert quoted.endswith('.exe"') and "…" in quoted and len(quoted) <= filetool.CARD_NAME_CHARS + 2
+    assert filetool._quoted("kurz.txt") == '"kurz.txt"'
+    assert filetool._quoted("b" * 80).startswith('"bbb') and "…" in filetool._quoted("b" * 80)

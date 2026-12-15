@@ -281,7 +281,12 @@ def _shown(name: str) -> str:
 def _quoted(name: str) -> str:
     """A name on an approval card: cut, unsafe characters visible, in quotes."""
     cut = files.show_name(name)
-    cut = cut if len(cut) <= CARD_NAME_CHARS else cut[:CARD_NAME_CHARS - 1] + "…"
+    if len(cut) > CARD_NAME_CHARS:
+        # cut in the middle: the ending (".exe") must stay visible on the card (audit F-07)
+        dot = cut.rfind(".")
+        ext_len = len(cut) - dot if 0 <= dot and len(cut) - dot <= 12 else 0
+        tail = min(max(ext_len + 4, 8), CARD_NAME_CHARS // 2)
+        cut = cut[:CARD_NAME_CHARS - 1 - tail] + "…" + cut[-tail:]
     return json.dumps(cut, ensure_ascii=False)
 
 
