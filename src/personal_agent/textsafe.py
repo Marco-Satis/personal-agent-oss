@@ -44,8 +44,9 @@ def is_invisible(ch: str) -> bool:
 
 
 def is_unsafe(ch: str) -> bool:
-    """Invisible or a control character (category Cc, which includes newline and tab)."""
-    return unicodedata.category(ch) == "Cc" or is_invisible(ch)
+    """Invisible, a control character (category Cc, which includes newline and tab) or a Unicode line or
+    paragraph separator (Zl, Zp: U+2028, U+2029; they break lines like a newline)."""
+    return unicodedata.category(ch) in ("Cc", "Zl", "Zp") or is_invisible(ch)
 
 
 def strip_invisible(text: str, keep: str = "") -> str:
