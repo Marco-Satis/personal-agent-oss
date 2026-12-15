@@ -646,6 +646,33 @@ timer. Residual risk: a foreign process of the same account could still replace 
 the `lstat` and the removal; the inode check narrows this to a refused removal of a different object only in the
 common case, it does not close it.
 
+### 3f-7. File area: the assistant's tool
+
+The assistant reaches the file area through one MCP tool, `mcp__pa__files`, offered only to the main session of the
+terminal chat (`enable_files` refuses every other label), only with `PA_APPROVAL_FILES=1` in that session's config and
+only when module `files` is on and a root is active. The approval broker is the enforcement point: `_decide_files`
+parses the request (`filetool.parse`: fixed action enum, ids, names, etags and small numbers, no path, no URL, no
+unknown field; an unknown or malformed request is denied at level 3 with a fixed text) and then applies the table:
+reads, `show` and a checking `plan` are level 1; ordering, `create_text`, trash and restore are level 2 with one
+card (header with root and count, one line per step, names quoted and cut); every change is level 3 once the turn
+delivered content.
+
+Content is the risk, so it is handled as foreign text end to end. `read_text` marks the turn at the permission step
+(a broker-side flag in `FilesTurn`, reset by `begin_turn`), delivers at most 32 KB per call and 96 KB / 5 calls per
+turn, accepts strict UTF-8 text only, runs the credential patterns before delivery and wraps the text in a frame with
+a random id, escaped, without invisible characters and with the fixed warning sentence. Each approval carries whether
+it was given at level 2; a change approved before a read of the same turn is refused when it runs ("ask again"). An
+approval is one-shot, bound to the announced input by digest, and dies with the turn. The form limits keep the input
+below the broker's shrink limits, so the digest check cannot be fooled by truncation.
+
+Changes run through `Organizer` with the trigger `assistant` (journal, trash index and audit), the same code as the
+app, so strict `If-Match`, no overwrite, no deletion and the trash window stay as they are. There is no purge, no
+root change and no copy out. The tool has no code path to Codex, Gemini, NVIDIA, Ollama, ntfy, mail or the call
+channel; the approval notice has no parameter for the input. Audit lines, notices, logs and error texts carry ids and
+fixed words only. The broker counts the files whose text was delivered; the chat shows that number as a marker line
+(the web view renders it in package D7). Cost: the tool adds no model call; a turn costs what the model's tool calls
+cost, and the per-turn read, call, refusal and plan-size limits bound it.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:
