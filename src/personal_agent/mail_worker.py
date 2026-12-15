@@ -48,6 +48,12 @@ authenticator app) against a secret
 only that user can read, with a lock after five wrong codes. Run as the person's user it answers
 send_disabled.
 
+`search` stays read only as well: its guard allows exactly LIST of the whole tree, EXAMINE of one quoted plain
+folder name, UID SEARCH in two fixed shapes (OR FROM "x" SUBJECT "x", or TEXT "x", with x 3-80 plain ASCII
+characters, no quote, no backslash) and UID FETCH of the UIDs found with BODY.PEEK of FROM, SUBJECT and DATE
+only. It looks into every folder (trash and spam too), shows no body and no UID, and in the hardened setup
+runs at most once a minute (a lock file in the worker's own state folder).
+
 Errors are fixed codes. Exceptions are reported by type name only: the text of an
 imaplib or ssl exception can contain server text or host names. imaplib's
 command log (which would hold the LOGIN line) is disabled.
@@ -138,7 +144,8 @@ MAX_PAREN_DEPTH = 16
 READ_MODE = frozenset({"CAPABILITY", "LOGIN", "STATUS", "EXAMINE", "UID", "NOOP", "LOGOUT"})
 APPEND_MODE = READ_MODE | {"LIST", "APPEND"}
 SORT_MODE = READ_MODE | {"LIST", "CREATE", "SUBSCRIBE", "SELECT"}
-MODES = {"read": READ_MODE, "append": APPEND_MODE, "sort": SORT_MODE}
+SEARCH_MODE = (READ_MODE - {"STATUS"}) | {"LIST"}  # LIST of the whole tree, EXAMINE, UID SEARCH/FETCH: see _check_search
+MODES = {"read": READ_MODE, "append": APPEND_MODE, "sort": SORT_MODE, "search": SEARCH_MODE}
 READ_UID = ("SEARCH", "FETCH")
 SORT_UID = ("FETCH", "MOVE", "STORE")  # no SEARCH: the sort session only works on UIDs it was given
 SORT_FETCH = "(UID FLAGS)"
@@ -158,9 +165,27 @@ ERROR_CODES = frozenset((
     "append_disabled", "drafts_folder_missing", "mismatch", "http_status", "redirect_refused", "not_calendar",
     "internal", "bad_request", "sort_disabled", "no_move", "stale", "sort_folder_missing", "sort_folder_special",
     "sort_folder_changed", "send_disabled", "no_starttls", "rejected", "uncertain", "no_auth", "not_a_reply",
-    "pin_required", "pin_wrong", "pin_used", "pin_locked",
+    "pin_required", "pin_wrong", "pin_used", "pin_locked", "rate_limited", "search_disabled",
 ))
-COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send", "verify")
+COMMANDS = ("describe", "check", "scan", "bodies", "draft", "sort", "unsort", "backlog", "review", "send", "verify",
+            "search")
+
+# The server-side search (read only): one connection per account, LIST of all folders, EXAMINE + UID SEARCH per
+# folder, headers of the newest hits with PEEK. The search text is checked here and again by the guard.
+SEARCH_MIN, SEARCH_MAX = 3, 80       # characters of the search text (printable ASCII, no quote, no backslash)
+SEARCH_PER_FOLDER = 25               # hits kept per account and folder (the newest)
+SEARCH_PER_ACCOUNT = 100             # headers fetched per account (shared fairly between its folders)
+SEARCH_TOTAL = 100                   # hits one answer carries (shared fairly between accounts and folders)
+SEARCH_FOLDERS = 40                  # folders searched per account (INBOX, trash and spam first)
+SEARCH_ACCOUNT_S = 60.0              # time one account may take
+SEARCH_GAP_S = 60.0                  # at least this long between two searches (hardened setup, kept in the state dir)
+SEARCH_STATE_FILE = "search-state"   # the time of the last search start (milliseconds)
+SEARCH_MODES = ("from_subject", "text")
+SEARCH_FETCH = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"
+_SEARCH_PLAIN = r"[\x20\x21\x23-\x5b\x5d-\x7e]"  # printable ASCII without the double quote and the backslash
+_SEARCH_TEXT_RE = re.compile(_SEARCH_PLAIN + r"{3,80}")
+_SEARCH_QUOTED_RE = re.compile('"' + _SEARCH_PLAIN + '{3,80}"')
+_SEARCH_FOLDER_RE = re.compile(_SEARCH_PLAIN + r"{1,100}")
 # server features `check --connect` reports after login (sorting needs MOVE, or UIDPLUS as a fallback)
 FEATURES = frozenset(("MOVE", "UIDPLUS", "IDLE", "SPECIAL-USE", "CONDSTORE"))
 MAX_DRAFT_CHARS = 20_000
@@ -323,6 +348,65 @@ def make_code_record(secret: bytes) -> str:
     return "totp-sha1$6$30$" + base64.b32encode(secret).decode("ascii")
 
 
+def open_private_state(state_dir: Path, name: str, failure: str) -> int:
+    """A file of the worker's state directory (0700, ours) opened read-write, or WorkerFailure(failure)."""
+    try:
+        info = os.lstat(state_dir)
+    except OSError:
+        raise WorkerFailure(failure) from None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077
+            or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+        raise WorkerFailure(failure)
+    try:
+        fd = os.open(state_dir / name, _STATE_FLAGS, 0o600)
+    except OSError:
+        raise WorkerFailure(failure) from None
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise WorkerFailure(failure) from None
+    if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        os.close(fd)
+        raise WorkerFailure(failure)
+    return fd
+
+
+class SearchGate:
+    """At most one search per SEARCH_GAP_S (hardened setup): the time of the last start lives in the worker's own
+    state directory, so a process of the person's user cannot reset it. A search that is refused records
+    nothing; a state directory that cannot be used refuses the search (search_disabled)."""
+
+    def __init__(self, state_dir: Path, gap_s: float = SEARCH_GAP_S, clock: Callable[[], float] = time.time) -> None:
+        self.state_dir = Path(state_dir)
+        self.gap_s = gap_s
+        self.clock = clock
+
+    def take(self) -> None:
+        """Returns when a search may start now (and notes the time); raises rate_limited or search_disabled."""
+        if fcntl is None:
+            raise WorkerFailure("search_disabled")
+        fd = open_private_state(self.state_dir, SEARCH_STATE_FILE, "search_disabled")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)  # parallel workers take the gap one after the other
+            try:
+                text = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+            except OSError:
+                raise WorkerFailure("search_disabled") from None
+            last = int(text) / 1000.0 if text.isdigit() and len(text) < 16 else None  # a broken note counts as none
+            now = self.clock()
+            if last is not None and 0 <= now - last < self.gap_s:
+                raise WorkerFailure("rate_limited")
+            try:
+                os.ftruncate(fd, 0)
+                os.pwrite(fd, f"{int(now * 1000)}\n".encode("ascii"), 0)
+                os.fsync(fd)
+            except OSError:
+                raise WorkerFailure("search_disabled") from None
+        finally:
+            os.close(fd)
+
+
 class SendCode:
     """The person's send code from an authenticator app (TOTP), checked by this process before any connection.
 
@@ -396,26 +480,7 @@ class SendCode:
         return base64.b32decode(match.group(1))
 
     def _open_state(self) -> int:
-        try:
-            info = os.lstat(self.state_dir)
-        except OSError:
-            raise WorkerFailure("send_disabled") from None
-        if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077
-                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
-            raise WorkerFailure("send_disabled")
-        try:
-            fd = os.open(self.state_dir / CODE_FAILS_FILE, _STATE_FLAGS, 0o600)
-        except OSError:
-            raise WorkerFailure("send_disabled") from None
-        try:
-            info = os.fstat(fd)
-        except OSError:
-            os.close(fd)
-            raise WorkerFailure("send_disabled") from None
-        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
-            os.close(fd)
-            raise WorkerFailure("send_disabled")
-        return fd
+        return open_private_state(self.state_dir, CODE_FAILS_FILE, "send_disabled")
 
     def _read_state(self, fd: int) -> tuple[list[float], int]:
         """(times of the wrong codes, last accepted step). A broken file locks (pin_locked)."""
@@ -588,6 +653,39 @@ def check_command(allowed: frozenset[str], name: str, args: tuple, uid_subs: tup
             raise ProtocolGuard("FETCH without PEEK")
 
 
+def check_search_command(name: str, texts: list[str]) -> None:
+    """The search session may send exactly these commands (after check_command): LIST of the whole tree,
+    EXAMINE of one plain quoted folder name, UID SEARCH in the two fixed forms with one quoted plain search text,
+    UID FETCH of plain UIDs with the three header fields and PEEK. Anything else raises ProtocolGuard; nothing
+    is sent. The same text rules as the worker's input check apply again here (no quote, no backslash, no
+    control character), so the text cannot end its string and add a search key or a command."""
+    if name in ("CAPABILITY", "LOGIN", "NOOP", "LOGOUT"):
+        return
+    if name == "LIST":
+        if texts != ['""', '"*"']:
+            raise ProtocolGuard("LIST beyond the whole tree")
+    elif name == "EXAMINE":
+        if len(texts) != 1 or not re.fullmatch('"' + _SEARCH_PLAIN + '{1,100}"', texts[0]):
+            raise ProtocolGuard("EXAMINE of another name")
+    elif name == "UID":
+        sub = texts[0].upper() if texts else ""
+        rest = texts[1:]
+        if sub == "SEARCH":
+            by_sender = (len(rest) == 5 and rest[0].upper() == "OR" and rest[1].upper() == "FROM"
+                         and rest[3].upper() == "SUBJECT" and _SEARCH_QUOTED_RE.fullmatch(rest[2])
+                         and rest[4] == rest[2])
+            by_text = len(rest) == 2 and rest[0].upper() == "TEXT" and _SEARCH_QUOTED_RE.fullmatch(rest[1])
+            if not (by_sender or by_text):
+                raise ProtocolGuard("UID SEARCH beyond the two fixed forms")
+        elif sub == "FETCH":
+            if len(rest) != 2 or not _UID_SET_RE.fullmatch(rest[0]) or rest[1] != SEARCH_FETCH:
+                raise ProtocolGuard("UID FETCH beyond the search headers")
+        else:
+            raise ProtocolGuard(f"UID {sub}")
+    else:
+        raise ProtocolGuard(name)
+
+
 class GuardedIMAP(imaplib.IMAP4_SSL):
     """imaplib over implicit TLS with a command allowlist and byte caps."""
 
@@ -599,6 +697,7 @@ class GuardedIMAP(imaplib.IMAP4_SSL):
         self._pa_allowed = MODES[mode]
         self._pa_uid = SORT_UID if mode == "sort" else READ_UID
         self._pa_later = quote_mailbox(sort_folder) if sort_folder else None
+        self._pa_search = mode == "search"
         self._pa_selected: tuple[str, bool] | None = None  # (quoted mailbox, writable) as last asked for
         self._pa_budget = MAX_SESSION_BYTES
         super().__init__(host, port, ssl_context=context, timeout=timeout_s)
@@ -607,6 +706,8 @@ class GuardedIMAP(imaplib.IMAP4_SSL):
         check_command(self._pa_allowed, name, args, self._pa_uid)
         if self._pa_later is not None:
             self._check_sort(str(name).upper(), _texts(args))
+        if self._pa_search:
+            check_search_command(str(name).upper(), _texts(args))
         return super()._command(name, *args)
 
     def select(self, mailbox="INBOX", readonly=False):  # noqa: ANN001, D102 - imaplib's signature
@@ -1066,14 +1167,15 @@ def scan_folder(imap: GuardedIMAP, folder: str, deadline: Deadline, days: int, m
     return result
 
 
-def fetch_records(imap: GuardedIMAP, uids: list[int], deadline: Deadline) -> tuple[list[dict], int]:
+def fetch_records(imap: GuardedIMAP, uids: list[int], deadline: Deadline,
+                  items: str = SCAN_ITEMS) -> tuple[list[dict], int]:
     """(records, skipped) for the given UIDs of the selected folder, headers only with PEEK."""
     records: list[dict] = []
     skipped = 0
     for start in range(0, len(uids), FETCH_BATCH):
         batch = uids[start:start + FETCH_BATCH]
         imap.set_timeout(deadline.op_timeout())
-        typ, data = imap.uid("FETCH", ",".join(str(u) for u in batch), SCAN_ITEMS)
+        typ, data = imap.uid("FETCH", ",".join(str(u) for u in batch), items)
         if typ != "OK":
             raise WorkerFailure("protocol")
         found, conflicts = collect_fetch(data, set(batch))
@@ -1108,6 +1210,207 @@ def scan_account(account: MailAccount, deadline: Deadline, days: int, max_per_fo
     finally:
         close_quietly(imap)
     return result
+
+
+# --- the server-side search over all folders (read only) --------------------------------------
+
+
+_LIST_RE = re.compile(rb'\(([^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (.*)', re.DOTALL)
+_TRASH_LIKE_NAMES = frozenset(("trash", "spam", "junk", "papierkorb", "bulk", "bulk mail", "deleted items",
+                                   "deleted messages"))
+
+
+def search_text(value: object) -> str:
+    """The search text as it must arrive: 3 to 80 printable ASCII characters, no double quote, no backslash, no
+    control character (so it cannot end its quoted string), not only blanks. Anything else is bad_request."""
+    if type(value) is not str or not _SEARCH_TEXT_RE.fullmatch(value) or len(value.strip()) < SEARCH_MIN:
+        raise WorkerFailure("bad_request")
+    return value
+
+
+def _utf7_decode(wire: str) -> str:
+    """A folder name from IMAP's modified UTF-7 (RFC 3501 5.1.3), for showing it to the person."""
+    def piece(match: re.Match) -> str:
+        chunk = match.group(1)
+        if not chunk:
+            return "&"
+        try:
+            return base64.b64decode(chunk.replace(",", "/") + "=" * (-len(chunk) % 4)).decode("utf-16-be")
+        except (ValueError, UnicodeDecodeError):
+            return "?"
+
+    return re.sub(r"&([A-Za-z0-9+,]*)-", piece, wire)
+
+
+def list_folders(imap: GuardedIMAP, deadline: Deadline) -> tuple[list[tuple[str, frozenset[str]]], int]:
+    """([(wire name, lower-case attributes)], unreadable) for every selectable folder of the account, INBOX and
+    the trash and junk folders first. A name that is not plain (a quote, a backslash, a literal) is counted in
+    `unreadable` and never examined."""
+    imap.set_timeout(deadline.op_timeout())
+    typ, data = imap.list('""', '"*"')
+    if typ != "OK":
+        raise WorkerFailure("protocol")
+    folders: list[tuple[str, frozenset[str]]] = []
+    unreadable = 0
+    seen: set[str] = set()
+    for element in data or ():
+        if element is None or (isinstance(element, bytes) and not element.strip()):
+            continue
+        match = _LIST_RE.fullmatch(element.strip()) if isinstance(element, bytes) else None
+        if match is None:
+            unreadable += 1  # a name sent as a literal, or something that is not a LIST line
+            continue
+        attrs = frozenset(a.lower() for a in match.group(1).decode("ascii", "replace").split())
+        if attrs & {"\\noselect", "\\nonexistent"}:
+            continue
+        raw = match.group(2).strip()
+        if len(raw) >= 2 and raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = raw[1:-1]
+        name = raw.decode("ascii", "replace")
+        if not _SEARCH_FOLDER_RE.fullmatch(name):
+            unreadable += 1
+            continue
+        if name not in seen:
+            seen.add(name)
+            folders.append((name, attrs))
+
+    def rank(item: tuple[str, frozenset[str]]) -> int:
+        name, attrs = item
+        last = re.split(r"[/.]", name)[-1].lower()
+        if name.upper() == "INBOX":
+            return 0
+        return 1 if attrs & {"\\trash", "\\junk"} or last in _TRASH_LIKE_NAMES else 2
+
+    folders.sort(key=rank)  # stable: the server's order within a rank
+    return folders, unreadable
+
+
+def _round_robin(groups: list[list], limit: int) -> list:
+    """Up to `limit` items, one from each group in turn (each group newest first): no group starves another."""
+    out: list = []
+    depth = 0
+    while len(out) < limit and any(depth < len(group) for group in groups):
+        for group in groups:
+            if depth < len(group) and len(out) < limit:
+                out.append(group[depth])
+        depth += 1
+    return out
+
+
+def _hit(account: str, folder: str, record: dict) -> dict:
+    return {"account": account, "folder": folder, "date": record["date"], "from_name": record["from_name"],
+            "from_addr": record["from_addr"], "subject": record["subject"]}
+
+
+def search_account(account: MailAccount, query: str, mode: str, deadline: Deadline,
+                   forbidden_roots: tuple[str, ...]) -> tuple[dict, list[list[dict]]]:
+    """(result, hit groups) for one account: one connection, every folder examined and searched on the server
+    (UIDs only), then the headers of the newest hits of each folder (a fair share per folder) with PEEK. The
+    groups hold one list of hits per folder, newest first. After an error the hits found so far are kept."""
+    result: dict = {"name": account.name, "error": None, "folders": 0, "folders_total": 0, "unreadable": 0,
+                    "found": 0, "skipped": 0, "limits": []}
+    groups: list[list[dict]] = []
+    limits: set[str] = set()
+    imap = None
+    try:
+        context = tls_context(read_ca_file(account.ca_file, forbidden_roots))
+        imap = connect(account, context, deadline, "search")
+        listed, result["unreadable"] = list_folders(imap, deadline)
+        result["folders_total"] = len(listed)
+        if len(listed) > SEARCH_FOLDERS:
+            limits.add("folders")
+        quoted = f'"{query}"'
+        criteria = (("SEARCH", "OR", "FROM", quoted, "SUBJECT", quoted) if mode == "from_subject"
+                    else ("SEARCH", "TEXT", quoted))
+        reserve = deadline.remaining() * 0.3  # the headers need time too: the search of folders stops before that
+        found: list[tuple[str, list[int]]] = []
+        for wire, _attrs in listed[:SEARCH_FOLDERS]:
+            if deadline.remaining() < reserve:
+                limits.add("time")
+                break
+            imap.set_timeout(deadline.op_timeout())
+            typ, _ = imap.select(f'"{wire}"', readonly=True)  # EXAMINE: never SELECT
+            if typ != "OK":
+                result["unreadable"] += 1
+                continue
+            imap.set_timeout(deadline.op_timeout())
+            typ, data = imap.uid(*criteria)
+            if typ != "OK":
+                result["unreadable"] += 1
+                continue
+            try:
+                uids = parse_search(data)
+            except FetchSyntax:
+                result["unreadable"] += 1
+                continue
+            result["folders"] += 1
+            result["found"] += len(uids)
+            if len(uids) > SEARCH_PER_FOLDER:
+                limits.add("per_folder")
+            if uids:
+                found.append((wire, uids[-SEARCH_PER_FOLDER:][::-1]))  # the newest UIDs first
+        if sum(len(uids) for _, uids in found) > SEARCH_PER_ACCOUNT:
+            limits.add("per_account")
+        picked: dict[int, list[int]] = {}
+        for index, uid in _round_robin([[(i, u) for u in uids] for i, (_, uids) in enumerate(found)],
+                                       SEARCH_PER_ACCOUNT):
+            picked.setdefault(index, []).append(uid)
+        for index in sorted(picked):
+            wire = found[index][0]
+            imap.set_timeout(deadline.op_timeout())
+            typ, _ = imap.select(f'"{wire}"', readonly=True)
+            if typ != "OK":
+                result["unreadable"] += 1
+                continue
+            records, skipped = fetch_records(imap, sorted(picked[index]), deadline, SEARCH_FETCH)
+            result["skipped"] += skipped
+            folder = clean_line(_utf7_decode(wire), 60)
+            hits = [_hit(account.name, folder, r) for r in records]
+            hits.sort(key=lambda h: -(h["date"] or 0.0))
+            groups.append(hits)
+    except Exception as exc:  # noqa: BLE001 - mapped to a fixed code; the hits found so far stay
+        result["error"] = error_code(exc)
+        if isinstance(exc, WorkerFailure) and exc.reason:
+            result["reason"] = exc.reason
+    finally:
+        close_quietly(imap)
+    result["limits"] = sorted(limits)
+    return result, groups
+
+
+def _search(request: dict, config: ConnectorConfig, deadline: Deadline, gate: "SearchGate | None") -> dict:
+    """Mail matching a text in FROM or SUBJECT (mode text: anywhere in the message) over all folders of the named
+    accounts, trash and spam included. Read only: the answer holds account, folder, date, sender and subject of at
+    most SEARCH_TOTAL mails, never a body or a UID. Every cut is named in `limits`."""
+    roots = _forbidden_roots(request)
+    query = search_text(request.get("query"))
+    mode = request.get("mode", "from_subject")
+    if mode not in SEARCH_MODES:
+        raise WorkerFailure("bad_request")
+    accounts = _selected(request, config)
+    if not accounts:
+        return {"ok": True, "errors": [], "accounts": [], "hits": [], "limits": []}
+    if gate is not None:
+        gate.take()  # one search per minute: refused searches record nothing and open no connection
+    results: list[dict] = []
+    groups: list[list[dict]] = []
+    for index, account in enumerate(accounts):
+        if deadline.expired():
+            results.append({"name": account.name, "error": "timeout", "folders": 0, "folders_total": 0,
+                            "unreadable": 0, "found": 0, "skipped": 0, "limits": []})
+            continue
+        share = min(SEARCH_ACCOUNT_S, max(MIN_ACCOUNT_SHARE_S, deadline.remaining() / (len(accounts) - index)))
+        result, account_groups = search_account(account, query, mode, deadline.share(share), roots)
+        results.append(result)
+        groups.extend(account_groups)
+    hits = _round_robin(groups, SEARCH_TOTAL)
+    hits.sort(key=lambda h: -(h["date"] or 0.0))
+    limits = {cut for r in results for cut in r["limits"]}
+    if sum(len(g) for g in groups) > SEARCH_TOTAL:
+        limits.add("total")
+    errors = [{"account": r["name"], "code": r["error"], **({"reason": r["reason"]} if r.get("reason") else {})}
+              for r in results if r["error"]]
+    return {"ok": not errors, "errors": errors, "accounts": results, "hits": hits, "limits": sorted(limits)}
 
 
 def _bodies_for_account(account: MailAccount, items: list[dict], deadline: Deadline, body_chars: int,
@@ -1867,9 +2170,10 @@ def _verify(request: dict, send_pin: SendCode | None) -> dict:
 
 
 def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | None = None,
-           clock=time.monotonic, send_pin: SendCode | None = None) -> dict:
-    """One request -> one response dict (protocol, ok, errors, ...). send_pin is set only in the hardened
-    setup; without it `send` answers send_disabled."""
+           clock=time.monotonic, send_pin: SendCode | None = None, search_gate: SearchGate | None = None) -> dict:
+    """One request -> one response dict (protocol, ok, errors, ...). send_pin and search_gate are set only in the
+    hardened setup; without send_pin `send` answers send_disabled, without search_gate the one-search-a-minute
+    limit is the caller's (the worker of the default setup keeps no state)."""
     try:
         if not isinstance(request, dict) or request.get("protocol") != PROTOCOL:
             raise WorkerFailure("bad_request")
@@ -1900,6 +2204,8 @@ def handle(request: dict, config: ConnectorConfig, now: float, *, today: date | 
             body = _backlog(request, config, deadline, today or date.today())
         elif command == "review":
             body = _review(request, config, deadline, today or date.today())
+        elif command == "search":
+            body = _search(request, config, deadline, search_gate)
         else:
             body = _bodies(request, config, deadline)
     except WorkerFailure as exc:
@@ -1952,7 +2258,8 @@ def main(argv: list[str] | None = None) -> int:
                 response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": "config", "detail": str(exc)}]}
             else:
                 send_pin = SendCode(paths.send_code_file, paths.state_dir) if system else None
-                response = handle(request, config, time.monotonic(), send_pin=send_pin)
+                search_gate = SearchGate(paths.state_dir) if system else None
+                response = handle(request, config, time.monotonic(), send_pin=send_pin, search_gate=search_gate)
     except WorkerFailure as exc:
         response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": exc.code}]}
     except BaseException as exc:  # noqa: BLE001 - type name only

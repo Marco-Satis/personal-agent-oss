@@ -15,7 +15,10 @@ UID that disagree), no_imap4rev1, drafts (LIST and APPEND are served: appended m
 land in `appended` and in their folder; without this mode both are violations), sort
 (MOVE and UIDPLUS after login; SELECT, LIST, CREATE, UID MOVE and UID STORE are served and
 recorded in `writes`; COPYUID comes untagged, or tagged with copyuid_tagged, or not at all
-with no_copyuid; special makes LIST call every folder \\Trash).
+with no_copyuid; special makes LIST call every folder \\Trash), search (the server-side search of the
+worker: LIST "" "*" lists every folder with its `attrs` plus the raw lines of `extra_list`, EXAMINE of a
+\\Noselect folder is refused, and UID SEARCH answers `OR FROM "x" SUBJECT "x"` and `TEXT "x"` by a case-blind
+substring of the From/Subject header or of the whole message; STATUS, SELECT and every other form stay violations).
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ class Folder:
     wire: str              # the mailbox name as sent on the wire (modified UTF-7)
     uidvalidity: int = 1700000000
     messages: list = field(default_factory=list)
+    attrs: str = "\\HasNoChildren"  # the attributes search mode lists the folder with (\\Noselect: not examinable)
 
     @property
     def uidnext(self) -> int:
@@ -144,6 +148,7 @@ class FakeIMAP:
         self.violations: list[str] = []
         self.appended: list[tuple[str, str, bytes]] = []  # (folder, flags, raw)
         self.writes: list[str] = []  # sort mode: every served SELECT/CREATE/MOVE/STORE
+        self.extra_list: list[str] = []  # search mode: raw LIST lines after the folders (hostile or odd names)
         self.logins = 0
         self.context: ssl.SSLContext | None = None
         if certfile:
@@ -263,6 +268,16 @@ class FakeIMAP:
             return self._drafts(conn, tag, command, rest, state)
         elif command in ("SELECT", "CREATE", "LIST", "SUBSCRIBE") and "sort" in self.modes and state["auth"]:
             return self._sort_command(conn, tag, command, rest, state)
+        elif command == "LIST" and "search" in self.modes and state["auth"]:
+            if _split_args(rest) != ['""', '"*"']:
+                self.violations.append(f"LIST {rest}")
+                self._no(conn, tag, "only the whole tree")
+                return True
+            for folder in self.folders.values():
+                self._send(conn, f'* LIST ({folder.attrs}) "/" "{folder.wire}"\r\n'.encode())
+            for line in self.extra_list:
+                self._send(conn, line.encode() + b"\r\n")
+            self._ok(conn, tag)
         elif command in FORBIDDEN_COMMANDS:
             self.violations.append(command)
             self._no(conn, tag, "not allowed in this fake")
@@ -280,7 +295,7 @@ class FakeIMAP:
             self._ok(conn, tag)
         elif command == "EXAMINE":
             folder = self.folders.get(_unquote(_split_args(rest)[0]))
-            if folder is None:
+            if folder is None or ("search" in self.modes and "\\Noselect" in folder.attrs):
                 self._no(conn, tag, "no such mailbox")
                 return True
             state["selected"], state["writable"] = folder, False
@@ -337,6 +352,8 @@ class FakeIMAP:
                 edge = datetime(int(year), MONTHS.index(mon) + 1, int(day)).date()
                 after = parts[0].upper() == "SINCE"
                 chosen = [m.uid for m in folder.messages if (self._date(m) >= edge) == after]
+            elif "search" in self.modes and parts and parts[0].upper() in ("OR", "TEXT"):
+                chosen = self._matching(folder, _split_args(args))
             self._send(conn, ("* SEARCH" + "".join(f" {u}" for u in chosen) + "\r\n").encode())
             self._ok(conn, tag)
             return True
@@ -377,6 +394,16 @@ class FakeIMAP:
                                                       b"RFC822.SIZE %d" % (len(msg.raw) + 1)]))
         self._ok(conn, tag)
         return True
+
+    @staticmethod
+    def _matching(folder: Folder, parts: list[str]) -> list[int]:
+        """UIDs for `OR FROM "x" SUBJECT "x"` (From/Subject header) or `TEXT "x"` (the whole message)."""
+        if parts[0].upper() == "TEXT":
+            needle, scope = _unquote(parts[1]).lower(), None
+        else:
+            needle, scope = _unquote(parts[2]).lower(), ["from", "subject"]
+        return [m.uid for m in folder.messages
+                if needle in (m.raw if scope is None else header_fields(m.raw, scope)).decode("utf-8", "replace").lower()]
 
     def _sort_command(self, conn: socket.socket, tag: str, command: str, rest: str, state: dict) -> bool:
         args = [_unquote(a) for a in _split_args(rest)]

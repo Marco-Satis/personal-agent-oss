@@ -204,6 +204,13 @@ TRUST_WORDS = ("trust", "vertrauen")
 SEARCH_WORDS = ("search", "suche")
 SEARCH_MIN, SEARCH_MAX = 2, 64  # characters of a search text
 SEARCH_HITS = 30
+# the server-side search over all folders (worker command `search`): plain printable ASCII, no quote, no backslash
+SERVER_SEARCH_MIN, SERVER_SEARCH_MAX = 3, 80
+SERVER_SEARCH_RE = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]{3,80}")
+SERVER_SEARCH_MODES = ("from_subject", "text")
+SERVER_SEARCH_GAP_S = 60.0   # at most one server-side search per minute (the worker keeps the same gap)
+SERVER_SEARCH_CALL_S = 170.0  # the worker's own limit is 180 s; its per-account budget is 60 s
+SERVER_SEARCH_HITS = 100
 DRAFTS_DIR = ("outputs", "drafts")  # vault folder the assistant writes reply drafts to: <id>.md
 MAX_DRAFT_FILE = 20_000
 
@@ -475,6 +482,18 @@ class MessageMeta:
 
 
 @dataclass(frozen=True)
+class SearchHit:
+    """One hit of the server-side search: where it lies and the cleaned headers. No id, no body: a hit cannot be
+    opened with mail show (it is not in the cache), it only tells the owner where the mail is."""
+    account: str
+    folder: str
+    date: float | None
+    from_name: str
+    from_addr: str | None
+    subject: str
+
+
+@dataclass(frozen=True)
 class FolderView:
     name: str
     uidvalidity: int | None
@@ -568,7 +587,7 @@ def _folder_name(value: object) -> str | None:
 
 def _empty() -> dict:
     return {"version": CACHE_VERSION, "checked_at": None, "accounts": {},
-            "limits": {"spawns": [], "scans": {}, "paused": {}}}
+            "limits": {"spawns": [], "scans": {}, "paused": {}, "search_at": None}}
 
 
 def config_stamp(path: Path | None) -> str | None:
@@ -632,6 +651,7 @@ def validate_cache(data: object) -> dict:
             if isinstance(name, str) and NAME_RE.fullmatch(name) and isinstance(stamp, str) \
                     and _STAMP_RE.fullmatch(stamp):
                 result["limits"]["paused"][name] = stamp
+        result["limits"]["search_at"] = _number(limits.get("search_at"))
     return result
 
 
@@ -704,13 +724,15 @@ class MailCache:
         checked = self._read()["checked_at"]
         return None if checked is None else max(0.0, self.clock() - checked)
 
-    def reserve(self, origin: str, scan_accounts: list[str] | None = None) -> tuple[bool, list[str]]:
+    def reserve(self, origin: str, scan_accounts: list[str] | None = None, *,
+                search_gap: bool = False) -> tuple[bool, list[str]]:
         """Count one worker start (and, for a scan, one scan per account) against the limits.
 
         Returns (allowed, accounts that may be scanned now). Not allowed: more than
         SPAWNS_PER_HOUR starts in the last hour (TELEGRAM_SPAWNS_PER_HOUR from Telegram,
         MCP_SPAWNS_PER_HOUR from a Claude session, POLL_SPAWNS_PER_HOUR from the mail check), or every
-        named account was scanned less than SCAN_GAP_S ago."""
+        named account was scanned less than SCAN_GAP_S ago, or (search_gap: a server-side search) the last
+        search started less than SERVER_SEARCH_GAP_S ago. A refused reservation records nothing."""
         origin = origin if origin in SUB_LIMITS else "console"
         now = self.clock()
         with self._locked():
@@ -720,6 +742,11 @@ class MailCache:
             if len(spawns) >= SPAWNS_PER_HOUR or (
                     origin in SUB_LIMITS and sum(1 for s in spawns if s[1] == origin) >= SUB_LIMITS[origin]):
                 return False, []
+            if search_gap:
+                last = limits.get("search_at")
+                if last is not None and 0 <= now - last < SERVER_SEARCH_GAP_S:
+                    return False, []
+                limits["search_at"] = now
             allowed: list[str] = []
             if scan_accounts is not None:
                 scans = limits["scans"]
@@ -753,6 +780,22 @@ class MailCache:
                     paused[name] = stamp
                 elif result.get("error") is None:
                     paused.pop(name, None)
+            if paused != before:
+                self._save(data)
+
+    def record_refusals(self, results: list[dict], stamp: str | None) -> None:
+        """Pause an account after a refused login. Unlike record_logins this never lifts a pause: a search
+        reads nothing that proves the account works again, and it is never run for a paused account anyway."""
+        if stamp is None:
+            return
+        with self._locked():
+            data = self._read()
+            paused = data["limits"]["paused"]
+            before = dict(paused)
+            for result in results[:MAX_ACCOUNTS]:
+                name = result.get("name") if isinstance(result, dict) else None
+                if isinstance(name, str) and NAME_RE.fullmatch(name) and result.get("error") in PAUSE_CODES:
+                    paused[name] = stamp
             if paused != before:
                 self._save(data)
 
@@ -1459,6 +1502,117 @@ class MailService:
         else:
             lines.append("mail show <id>")
         return "\n".join(lines), False
+
+    def search_all(self, query: str, mode: str = "from_subject",
+                   origin: str = "mcp") -> tuple[list[SearchHit], list[str], bool]:
+        """Search every folder of every account on the server (trash and spam included), read only.
+
+        Returns (hits newest first, notes, searched). searched is False when nothing was asked of the server
+        (refused input, limits, paused accounts only, worker unavailable); the notes say why. Every cut is a note.
+        Paused accounts are skipped and stay paused; a refused login here pauses the account. The search text is
+        never logged."""
+        if not isinstance(query, str) or not SERVER_SEARCH_RE.fullmatch(query) or not query.strip() \
+                or len(query.strip()) < SERVER_SEARCH_MIN or mode not in SERVER_SEARCH_MODES:
+            return [], [f"search text: {SERVER_SEARCH_MIN}-{SERVER_SEARCH_MAX} plain ASCII characters, "
+                        "no quotes or backslashes"], False
+        if self.problem or self.worker is None:
+            return [], [f"search not possible: {self.problem or 'mail worker unavailable'}"], False
+        accounts = self.described()
+        if accounts is None:
+            return [], ["search not possible: the account names are unavailable (mail worker)"], False
+        paused = self._paused_now()
+        if paused is None:
+            return [], ["search not possible: the mail cache cannot be read"], False
+        labels = {name: address or name for name, address in accounts}
+        notes: list[str] = []
+        names: list[str] = []
+        for name, _ in accounts:
+            if name in paused:
+                notes.append(f"{clean_line(labels[name], 254)}: paused (login refused earlier), not searched")
+            else:
+                names.append(name)
+        if not names:
+            return [], notes or ["no mail account is configured"], False
+        try:
+            allowed, _ = self.cache.reserve(origin, search_gap=True)
+        except (OSError, TimeoutError) as exc:
+            return [], [*notes, f"search not possible: cache {type(exc).__name__}"], False
+        if not allowed:
+            return [], [*notes, "search limit reached: one search per minute, and the hourly mail worker limit; "
+                                "try again in a minute"], False
+        try:
+            response = self.worker.call("search", {"query": query, "mode": mode, "accounts": names,
+                                                   "forbidden_roots": self.forbidden_roots()},
+                                        timeout_s=SERVER_SEARCH_CALL_S)
+        except WorkerError as exc:
+            return [], [*notes, f"search failed ({exc.code})"], False
+        top = [e for e in response.get("errors") or [] if isinstance(e, dict) and "account" not in e]
+        if top:
+            code = _code(top[0].get("code"))
+            hint = {"rate_limited": "the mail worker allows one search per minute; try again in a minute",
+                    "search_disabled": "the mail worker cannot keep its search state; nothing was searched",
+                    "bad_request": "the mail worker refused the search text"}.get(code or "", code or "protocol")
+            return [], [*notes, f"search refused ({hint})"], False
+        results = [r for r in response.get("accounts") or [] if isinstance(r, dict)][:MAX_ACCOUNTS]
+        known = set(names)
+        try:
+            self.cache.record_refusals([r for r in results if r.get("name") in known],
+                                       config_stamp(self.config.mail_config))
+        except (OSError, TimeoutError):
+            pass
+        hits: list[SearchHit] = []
+        raw_hits = response.get("hits")
+        for raw in raw_hits[:SERVER_SEARCH_HITS] if isinstance(raw_hits, list) else ():
+            hit = self._search_hit(raw, known)
+            if hit is not None:
+                hits.append(hit)
+        hits.sort(key=lambda h: -(h.date or 0.0))
+        cuts = {
+            "folders": "only the first 40 folders of an account were searched",
+            "per_folder": "a folder shows its 25 newest matches only",
+            "per_account": "an account shows at most 100 matches",
+            "total": "only 100 matches are shown",
+            "time": "time ran out before every folder was searched",
+        }
+        found = unreadable = skipped = 0
+        for result in results:
+            name = result.get("name")
+            if name not in known:
+                continue
+            label = clean_line(labels[name], 254)
+            code = _code(result.get("error"))
+            if code:
+                text = PAUSED_TEXT if code in PAUSE_CODES else code
+                notes.append(f"{label}: not searched completely ({text}){_reason(result.get('reason'))}")
+            found += _count(result.get("found")) or 0
+            unreadable += _count(result.get("unreadable")) or 0
+            skipped += _count(result.get("skipped")) or 0
+        limits = response.get("limits")
+        cut = [cuts[c] for c in sorted(limits if isinstance(limits, list) else []) if isinstance(c, str) and c in cuts]
+        if cut:
+            notes.append(f"truncated: {'; '.join(cut)}. {found} matched on the servers, {len(hits)} shown; "
+                         "narrow the text to see the rest")
+        if unreadable:
+            notes.append(f"{unreadable} folder(s) could not be searched")
+        if skipped:
+            notes.append(f"{skipped} match(es) had unreadable headers and are not shown")
+        log.info("mail search: %d accounts, %d hits, %d cuts", len(names), len(hits), len(cut))
+        return hits, notes, True
+
+    @staticmethod
+    def _search_hit(raw: object, known: set[str]) -> SearchHit | None:
+        """One hit of the worker re-validated and re-cleaned: the answer is third-party text."""
+        if not isinstance(raw, dict) or raw.get("account") not in known:
+            return None
+        folder = raw.get("folder")
+        if not isinstance(folder, str) or not folder.strip():
+            return None
+        name = raw.get("from_name")
+        subject = raw.get("subject")
+        return SearchHit(account=raw["account"], folder=clean_line(folder, 60), date=_number(raw.get("date")),
+                         from_name=clean_line(name if isinstance(name, str) else "", 60),
+                         from_addr=_address(raw.get("from_addr")),
+                         subject=clean_line(subject if isinstance(subject, str) else "", 200))
 
     def sort_plan(self, view: CacheView) -> list[tuple[MessageMeta, str]]:
         """(mail, action) for every cached INBOX mail of the last PA_MAIL_SORT_DAYS days: what
