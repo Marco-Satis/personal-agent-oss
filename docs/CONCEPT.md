@@ -572,6 +572,17 @@ Deadlines are optional. A `jetzt`, `naechstes` or `spaeter` entry is a string or
 other text (a condition, shown as it is). Entries without a date show "Frist offen". Dates and conditions are cut and
 cleaned like every other text and rendered as plain text; the page never computes with them (no overdue logic, no sorting).
 
+### 3f-3. File area: delivery
+
+Content leaves the file area only through `GET /api/files/<id>/raw` and `/download`, for a signed-in owner session.
+The id comes from the catalog, never from a path; the server re-checks the file with the same descriptor-relative,
+no-follow access as the listing and answers 409 if it changed. The content type comes from a fixed table plus a
+magic-byte check, never from the stored or requested name; active types (HTML, SVG, XML, scripts) are never given
+their own type. Only four raster image types are shown inline, everything else is an attachment. Responses carry
+`nosniff`, a sandboxing CSP, same-origin resource policy, `private, no-cache` with an ETag and a header-injection-safe
+`Content-Disposition`. Ranges are refused (416) in this stage. Abuse limits: 25 MB per file, 4 concurrent transfers,
+120 reads per minute and session, and a bulk-read notice (audit plus push, no names) above 300 files in 10 minutes.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

@@ -1232,6 +1232,20 @@ personal-agent feedback list            # newest 20 notes, oldest first
 personal-agent feedback list --last 100 --json
 ```
 
+### Delivering files from the file area
+
+`GET /api/files/<id>/raw` and `GET /api/files/<id>/download` hand out the content of one catalogued file to a
+signed-in owner session (no session gives 401, other roles 403, an unknown id, a folder or a vanished, locked or
+replaced file 404, a file that changed since the last listing 409 until the listing is refreshed). The type is never
+taken from the name alone: a small table maps the extension to a type and the first bytes must match (a page saved
+as `.png` is delivered as an opaque download). `raw` shows only PNG, JPEG, GIF and WebP inline; everything else, and
+every `download`, is an attachment. Each answer carries `nosniff`, a restrictive CSP (`default-src 'none'; sandbox;
+frame-ancestors 'none'`), `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: private, no-cache` with an
+ETag (`If-None-Match` gives 304) and a `Content-Disposition` with a safe ASCII fallback plus the UTF-8 name
+(RFC 6266 and 5987). Range requests answer 416, files over 25 MB answer 413. At most 4 files are delivered at the
+same time (otherwise 503 with `Retry-After`), reads (list, search, content) are limited to 120 per minute and
+session (429), and more than 300 files in 10 minutes give one audit line and one notice without any file name.
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status
