@@ -72,6 +72,7 @@ def test_route_table_is_exactly_design_gate_g6():
         ("GET", "/api/passkeys"), ("POST", "/api/passkeys/begin"), ("POST", "/api/passkeys/finish"),
         ("DELETE", "/api/passkeys"),
         ("GET", "/api/totp"), ("POST", "/api/totp"), ("DELETE", "/api/totp"),
+        ("GET", "/api/files"), ("GET", "/api/files/search"),
         ("GET", "/api/events"), ("GET", "/app/*"),
         ("GET", "/approve/<id>"), ("POST", "/approve/<id>"), ("POST", "/twilio/voice"), ("POST", "/twilio/gather"),
         ("POST", "/chat"), ("GET", "/chat/<id>"),

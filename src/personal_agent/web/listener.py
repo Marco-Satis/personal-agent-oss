@@ -41,6 +41,8 @@ from .auth import (
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
+from ..filecatalog import ID_RE as FILE_ID_RE, FileService
+from ..files import InvalidName, LimitError, NotFound as FileNotFound, RootError, StaleError
 from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
@@ -159,6 +161,17 @@ class WebState:
         self.pending_passkey = Pending()         # passkey challenges: one use, 5 minutes
         self.events = live.EventHub()
         self.push: PushSender  # set by make_web_server (needs the configuration)
+        self.files_home = Path.home()  # the home folder the file root must lie in (tests set their own)
+        self._files: FileService | None = None
+        self._files_lock = threading.Lock()
+
+    def file_service(self, config) -> FileService:  # noqa: ANN001 - Config
+        """The one file service of this listener (catalog in the state folder), built on first use."""
+        with self._files_lock:
+            if self._files is None:
+                protected = [p for p in (config.state_dir, config.vault_dir, config.claude_config_dir) if p]
+                self._files = FileService(config.state_dir, self.files_home, protected=protected)
+            return self._files
 
 
 def static_file(dist: Path, rest: str) -> Path | None:
@@ -730,6 +743,15 @@ class WebHandler(Handler):
         if sensitive and not self.web.sessions.confirmed(self.session_token):
             self._json(403, {"error": "confirm required"})
             return
+        new_root = None
+        if changes.get("PA_FILES_ROOT") is not None:  # the root is the border of the file management: check first
+            service = self.web.file_service(self.agent.config)
+            current = service.active(layers.merged_environ(self.agent.config.state_dir).get("PA_FILES_ROOT"))
+            try:
+                new_root = service.validate_root(changes["PA_FILES_ROOT"], [current.root] if current else [])
+            except RootError as exc:  # fixed messages, never the path
+                self._json(400, {"error": f"root rejected: {exc}"})
+                return
         try:
             new_revision = layers.save_settings(self.agent.config.state_dir, changes, revision)
         except layers.RevisionConflict as exc:
@@ -738,6 +760,11 @@ class WebHandler(Handler):
         except layers.SettingsError as exc:
             self._json(400, {"error": str(exc)})
             return
+        if new_root is not None:
+            try:
+                self.web.file_service(self.agent.config).commit_root(new_root)
+            except RootError as exc:
+                log.warning("file root could not be stored: %s", exc)  # the next request registers it again
         for key in sorted(changes):  # who changed which key, never the value (B9 W3)
             try:
                 record_change(self.agent.config.state_dir, person=self.user or "?", actor="person", area="settings",
@@ -750,6 +777,63 @@ class WebHandler(Handler):
         # the running loops still read the start configuration: every change applies with the next start
         self._json(200, {"revision": new_revision, "applies": "after restart",
                          "restart_keys": sorted(set(changes) & layers.RESTART_KEYS)})
+
+    # --- file management (D1b): ids and names only, no content, no paths ---
+
+    def _files_context(self) -> tuple[FileService, object] | None:
+        """(service, root record or None) or None after an answer was sent (module off, no right)."""
+        config = self.agent.config
+        if "files" not in config.modules:
+            self._json(404, {"error": "not found"})
+            return None
+        if not allowed(self._role(), "files.view", own=False):  # D1b: no per-person root list yet, owners only
+            self._json(403, {"error": "forbidden"})
+            return None
+        service = self.web.file_service(config)
+        return service, service.active(layers.merged_environ(config.state_dir).get("PA_FILES_ROOT"))
+
+    def _files_answer(self, service: FileService, rec: object, call) -> None:  # noqa: ANN001
+        empty = {"root": None, "entries": [], "total": 0, "next_offset": None, "complete": True, "truncated": False}
+        if rec is None:
+            self._json(200, empty)
+            return
+        try:
+            result = call()
+        except FileNotFound:
+            self._json(404, {"error": "not found"})
+        except StaleError:
+            self._json(409, {"error": "changed, reload the folder"})
+        except RootError:
+            self._json(409, {"error": "the file root is not available"})
+        except InvalidName:
+            self._json(400, {"error": "invalid request"})
+        except LimitError:
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+        else:
+            self._json(200, {"root": service.public_root(rec), **result})
+
+    def _web_files_list(self, params: dict, query: str, body: bytes) -> None:
+        context = self._files_context()
+        if context is None:
+            return
+        service, rec = context
+        args = urllib.parse.parse_qs(query, max_num_fields=10)
+        parent = args.get("parent", [""])[0]
+        if parent and not FILE_ID_RE.fullmatch(parent):
+            self._json(404, {"error": "not found"})
+            return
+        self._files_answer(service, rec, lambda: service.list_dir(
+            rec, parent, args.get("offset", ["0"])[0], args.get("limit", ["200"])[0]))
+
+    def _web_files_search(self, params: dict, query: str, body: bytes) -> None:
+        context = self._files_context()
+        if context is None:
+            return
+        service, rec = context
+        args = urllib.parse.parse_qs(query, max_num_fields=10)
+        self._files_answer(service, rec, lambda: service.search(
+            rec, args.get("q", [""])[0], args.get("label", [""])[0], args.get("offset", ["0"])[0],
+            args.get("limit", ["200"])[0]))
 
     # --- passkeys (L1-4) ---
 

@@ -19,6 +19,13 @@ TABLE = {
     "revenue_goal.view": (True, True, True, True),  # Marco 16.11.: employees may see it
     "settings.edit":     (True, False, False, False),
     "people.manage":     (True, False, False, False),
+    # file management (design MB622 3.8); "own" rows (office/employee on their own root) are in the test below
+    "files.view":        (True, False, False, False),
+    "files.organize":    (True, True, False, False),
+    "files.upload":      (True, True, False, False),
+    "files.trash":       (True, False, False, False),
+    "files.purge":       (True, False, False, False),
+    "files.roots_edit":  (True, False, False, False),
 }
 
 
@@ -44,7 +51,16 @@ def test_unknown_roles_and_actions_are_denied():
 
 def test_sensitive_actions_need_a_passkey():
     assert {a for a in PERMISSIONS if needs_passkey(a)} == {"approve.level3", "payee.trust", "settings.edit",
-                                                            "people.manage"}
+                                                            "people.manage", "files.purge", "files.roots_edit"}
+
+
+def test_files_rights_on_their_own_root_and_never_for_devices():
+    for action in ("files.view", "files.organize", "files.upload"):
+        assert not allowed(M, action) and allowed(M, action, own=True)  # employee: only a root they are listed for
+        assert not allowed(G, action, own=True)  # a tablet never gets files
+    assert allowed(B, "files.view", own=True) and not allowed(B, "files.view")
+    for action in ("files.trash", "files.purge", "files.roots_edit"):
+        assert not allowed(B, action, own=True) and not allowed(M, action, own=True)
 
 
 def test_four_eyes_with_two_owners():

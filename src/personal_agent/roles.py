@@ -43,9 +43,17 @@ PERMISSIONS: dict[str, dict[Role, object]] = {
     "payee.trust":           {Role.OWNER: True},
     "settings.edit":         {Role.OWNER: True},
     "people.manage":         {Role.OWNER: True},
+    # file management (MB622, design 3.8): "own" = a root the person is listed for (D1b: no list yet, so owners only)
+    "files.view":            {Role.OWNER: True, Role.OFFICE: OWN_ONLY, Role.EMPLOYEE: OWN_ONLY},
+    "files.organize":        {Role.OWNER: True, Role.OFFICE: True, Role.EMPLOYEE: OWN_ONLY},
+    "files.upload":          {Role.OWNER: True, Role.OFFICE: True, Role.EMPLOYEE: OWN_ONLY},
+    "files.trash":           {Role.OWNER: True},
+    "files.purge":           {Role.OWNER: True},
+    "files.roots_edit":      {Role.OWNER: True},
 }
 
-PASSKEY_ACTIONS = frozenset({"approve.level3", "payee.trust", "settings.edit", "people.manage"})
+PASSKEY_ACTIONS = frozenset({"approve.level3", "payee.trust", "settings.edit", "people.manage", "files.purge",
+                             "files.roots_edit"})
 
 
 def allowed(role: Role | str, action: str, *, own: bool = False) -> bool:

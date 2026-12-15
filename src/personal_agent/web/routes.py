@@ -88,6 +88,8 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/api/totp", "session", "totp"),
     Route("POST", "/api/totp", "confirm", "totp_add"),
     Route("DELETE", "/api/totp", "confirm", "totp_delete"),
+    Route("GET", "/api/files", "session", "files_list"),            # D1b: a folder of the file root, ids and names only
+    Route("GET", "/api/files/search", "session", "files_search"),
     Route("GET", "/api/events", "session", "events"),
     Route("GET", "/app/*", "static", "app"),
     Route("GET", "/approve/<id>", "own", "approve_page"),

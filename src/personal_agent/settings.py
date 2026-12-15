@@ -47,6 +47,9 @@ GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ("voice", ("PA_VOICE_MAX_S",), False),
     ("modules", ("PA_MODULES",), True),
     ("costs", ("PA_SPEND_CAP_DAY_USD", "PA_SPEND_CAP_MONTH_USD", "PA_QUOTA_STOP", "PA_TASK_QUOTA_STOP"), True),
+    # the file root is the security border of the file management: a fresh factor, and the listener checks the
+    # path with files.register_root before it is saved (MB622, D1b)
+    ("roots", ("PA_FILES_ROOT",), True),
 )
 EDITABLE: dict[str, tuple[str, bool]] = {key: (group, confirm) for group, keys, confirm in GROUPS for key in keys}
 RESTART_KEYS = frozenset({"PA_MODULES"})  # the Telegram token joins these with the credentials (L1-6)

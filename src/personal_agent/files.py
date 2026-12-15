@@ -342,6 +342,9 @@ class Entry:
     mtime: float
     etag: str
     parts: tuple[str, ...] = field(default=(), repr=False)   # relative path, for the catalog; never sent out
+    dev: int = field(default=0, repr=False)                  # device, inode and exact mtime: catalog only
+    ino: int = field(default=0, repr=False)
+    mtime_ns: int = field(default=0, repr=False)
 
     def public(self) -> dict:
         """What may leave the process: no path, no inode."""
@@ -385,7 +388,8 @@ def _entry_from_stat(key: bytes, name: str, parts: tuple[str, ...], info: os.sta
     fid = file_id(key, info.st_dev, info.st_ino)
     size = 0 if kind == "dir" else info.st_size
     return Entry(fid, name, kind, size, info.st_mtime,
-                 make_etag(fid, info.st_ino, info.st_mtime_ns, size), parts)
+                 make_etag(fid, info.st_ino, info.st_mtime_ns, size), parts,
+                 info.st_dev, info.st_ino, info.st_mtime_ns)
 
 
 def _usable(info: os.stat_result, root: Root) -> bool:
@@ -397,16 +401,13 @@ def _usable(info: os.stat_result, root: Root) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
-def list_dir(root: Root, rel: str | Sequence[str], key: bytes, *, offset: int = 0,
-             limit: int = PAGE_ENTRIES) -> Page:
-    """Visible entries of a folder, folders first, then by name; one page of at most PAGE_ENTRIES.
+def read_dir(root: Root, rel: str | Sequence[str], key: bytes) -> tuple[list[Entry], bool]:
+    """All visible entries of a folder (folders first, then by name) and whether it was cut at MAX_DIR_ENTRIES.
 
     Locked, hidden, linked (symlink, hard link), foreign-device and special entries are left out
-    as if they did not exist. The folder is read at most up to MAX_DIR_ENTRIES.
+    as if they did not exist. Used by list_dir (paging) and by the catalog (D1b).
     """
     parts = safe_parts(rel)
-    limit = max(1, min(int(limit), PAGE_ENTRIES))
-    offset = max(0, int(offset))
     root_fd = open_root(root)
     try:
         dir_fd = _open_dir_parts(root_fd, root, parts)
@@ -436,6 +437,15 @@ def list_dir(root: Root, rel: str | Sequence[str], key: bytes, *, offset: int = 
     finally:
         os.close(dir_fd)
     found.sort(key=lambda e: (e.kind != "dir", e.name.casefold(), e.name))
+    return found, truncated
+
+
+def list_dir(root: Root, rel: str | Sequence[str], key: bytes, *, offset: int = 0,
+             limit: int = PAGE_ENTRIES) -> Page:
+    """One page (at most PAGE_ENTRIES) of read_dir."""
+    limit = max(1, min(int(limit), PAGE_ENTRIES))
+    offset = max(0, int(offset))
+    found, truncated = read_dir(root, rel, key)
     page = found[offset:offset + limit]
     more = offset + limit < len(found)
     return Page(tuple(page), len(found), truncated, offset + limit if more else None)
