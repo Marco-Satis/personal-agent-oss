@@ -763,8 +763,8 @@ without one keeps its name.
 | `mail` | counts per folder, mails per category (call back from a phone service, deadline/legal, invoice/payment, complaint, request, confidential, newsletter), the latest mails, and mailbox problems |
 | `mail refresh` | checks the server now (rate-limited) |
 | `mail search <text>` | mails whose sender name, address or subject contains the text, in all accounts, within the checked window (`PA_MAIL_DAYS`, up to 60 days) |
-| `mail show <id>` | one mail as plain text, marked as data, with warning signals and a **payment check**: every IBAN is shown masked and compared with the bank accounts this sender used before (new or changed account = check by phone before paying) |
-| `mail trust <id> [<last 4>]` | confirm the bank account in this mail after you checked it; with several, name the one by its last 4 characters |
+| `mail show <id>` | one mail as plain text, marked as data, with warning signals and a **payment check**: every IBAN is shown masked and compared with the bank accounts you confirmed for this sender (a first account stays "new" until you confirm it, another one is "changed": check by phone before paying) |
+| `mail trust <id> [<last 4>]` | confirm the bank account in this mail after you checked it; only then it counts as known. With several, name the one by its last 4 characters |
 | `mail draft <id>` | puts the reply in `outputs/drafts/<id>.md` (the assistant writes it there, with your approval) into the account's drafts folder; you send it from your mail program, or with `mail send <id>` (off by default) |
 
 Over remote channels (Telegram, ntfy, the phone shortcut) `PA_MAIL_TELEGRAM` limits what is shown: `off`,

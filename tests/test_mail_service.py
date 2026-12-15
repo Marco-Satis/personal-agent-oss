@@ -110,14 +110,27 @@ def test_ibans_are_found_validated_and_masked():
 def test_payee_store_new_known_changed_and_trust(tmp_path):
     store = PayeeStore(tmp_path)
     assert [c.status for c in store.check("bill@shop.example", [IBAN_A])] == ["new"]
-    assert [c.status for c in store.check("bill@shop.example", [IBAN_A])] == ["known"]
+    assert [c.status for c in store.check("bill@shop.example", [IBAN_A])] == ["new"]  # still unconfirmed (T-10)
     assert [c.status for c in store.check("bill@shop.example", [IBAN_B])] == ["changed"]
     assert [c.status for c in store.check("bill@shop.example", [IBAN_B])] == ["changed"]  # every time
     assert store.trust("bill@shop.example", [IBAN_B]) == 1
     assert [c.status for c in store.check("bill@shop.example", [IBAN_B])] == ["known"]
+    assert [c.status for c in store.check("bill@shop.example", [IBAN_A])] == ["changed"]  # the noted first one is gone
     raw = (tmp_path / "payees.json").read_text()
     assert IBAN_A not in raw and "shop.example" not in raw  # only salted hashes
     assert oct(os.stat(tmp_path / "payees.json").st_mode)[-3:] == "600"
+
+
+def test_the_first_iban_of_a_new_sender_stays_unconfirmed_until_trust(tmp_path):
+    """T-10 / M-H1: opening a mail again, or from another process, never turns the first IBAN into a known one."""
+    sender = "bill@shop.example"
+    for _ in range(3):
+        assert [c.status for c in PayeeStore(tmp_path).check(sender, [IBAN_A])] == ["new"]
+    assert [c.status for c in PayeeStore(tmp_path).check(sender, [IBAN_A, IBAN_B])] == ["new", "changed"]
+    assert [c.status for c in PayeeStore(tmp_path).check("other@shop.example", [IBAN_A])] == ["new"]  # per sender
+    assert PayeeStore(tmp_path).trust(sender, [IBAN_A]) == 1
+    assert [c.status for c in PayeeStore(tmp_path).check(sender, [IBAN_A, IBAN_B])] == ["known", "changed"]
+    assert PayeeStore(tmp_path).trust(sender, [IBAN_A]) == 0  # confirming twice adds nothing
 
 
 def test_payee_lines_language():
@@ -175,9 +188,26 @@ def test_show_flags_a_changed_bank_account(config):
     ref = first_ref(svc)
     first, _ = svc.command(parse_mail_command(f"mail show {ref}"))
     assert "Payment check: IBAN DE89 **** 3000: NEW" in first and IBAN_A not in first.split("---")[0]
+    again, _ = svc.command(parse_mail_command(f"mail show {ref}"))  # opened a second time: still unconfirmed (T-10)
+    assert "Payment check: IBAN DE89 **** 3000: NEW" in again and "known for this sender" not in again
     worker.body = body(f"Neue Bankverbindung: {IBAN_B}")
     second, _ = svc.command(parse_mail_command(f"mail show {ref}"))
     assert "CHANGED" in second
+
+
+def test_first_iban_becomes_known_only_after_mail_trust(config):
+    worker = StubWorker(scan=scan_response([record(1, "Rechnung", sender="bill@shop.example")]),
+                        body=body(f"IBAN: {IBAN_A}"))
+    svc = service(config, worker)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    for _ in range(2):
+        shown, _ = svc.command(parse_mail_command(f"mail show {ref}"))
+        assert "NEW" in shown and "known for this sender" not in shown
+    text, error = svc.command(parse_mail_command(f"mail trust {ref}"))
+    assert not error and "1 bank account" in text
+    shown, _ = svc.command(parse_mail_command(f"mail show {ref}"))
+    assert "known for this sender" in shown and "NEW" not in shown.split("---")[0]
 
 
 def test_trust_confirms_the_bank_account(config):

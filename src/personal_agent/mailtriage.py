@@ -10,9 +10,11 @@ for an overview). The order matters: a "Mahnung" is a deadline before it is a pa
 The payment guard looks at a mail body that the person opened (`mail show`). It finds
 IBANs (ISO 13616 check digits), shows them masked, and compares them with the IBANs
 seen before from the same sender address, stored only as salted hashes in
-state_dir/payees.json. The first IBAN of a sender is remembered and flagged as new; any
-other IBAN from that sender later is flagged as changed, every time, until the person
-confirms it with `mail trust <id>` (`mail trust <id> <last 4>` when a mail has several). A changed bank account is the classic invoice fraud.
+state_dir/payees.json. The first IBAN of a sender is only noted and flagged as new, every time
+it shows up, until the person confirms it with `mail trust <id>` (`mail trust <id> <last 4>`
+when a mail has several): opening a mail once does not make a bank account known (audit
+T-10). Once an account is confirmed, any other IBAN from that sender is flagged as changed,
+every time, until it is confirmed too. A changed bank account is the classic invoice fraud.
 """
 
 from __future__ import annotations
@@ -214,7 +216,9 @@ def mask_iban(iban: str) -> str:
 @dataclass(frozen=True)
 class PayeeCheck:
     iban: str          # masked
-    status: str        # "known", "new" (first IBAN seen from this sender), "changed", "no_sender"
+    # "known" (confirmed by the person), "new" (first IBAN seen from this sender, still unconfirmed),
+    # "changed" (another IBAN than the confirmed one, or than the first one seen), "no_sender"
+    status: str
 
 
 class PayeeStore:
@@ -248,26 +252,31 @@ class PayeeStore:
         return hmac.new(bytes.fromhex(salt), value.encode(), hashlib.sha256).hexdigest()[:32]
 
     def check(self, sender: str | None, ibans: list[str]) -> list[PayeeCheck]:
-        """Classify each IBAN for this sender; the first IBAN of a new sender is remembered."""
+        """Classify each IBAN for this sender. Only `trust` makes an IBAN known: the first IBAN of a
+        new sender is noted (entry["first"]) and stays "new" until confirmed; a different one is "changed"."""
         if not ibans:
             return []
         if not sender:
             return [PayeeCheck(mask_iban(i), "no_sender") for i in ibans]
         data = self._load()
         key = self._digest(data["salt"], sender.lower())
-        entry = data["senders"].get(key)
+        entry = data["senders"].setdefault(key, {"ibans": [], "seen": self.clock()})
+        trusted = set(entry.get("ibans", []))  # confirmed with `mail trust` (entries of older versions too)
+        first = entry.get("first") if isinstance(entry.get("first"), str) else None
         out: list[PayeeCheck] = []
-        if entry is None:
-            entry = {"ibans": [self._digest(data["salt"], ibans[0])], "seen": self.clock()}
-            data["senders"][key] = entry
-            out.append(PayeeCheck(mask_iban(ibans[0]), "new"))
-            rest = ibans[1:]
-        else:
-            rest = ibans
-        known = set(entry.get("ibans", []))
-        for iban in rest:
-            status = "known" if self._digest(data["salt"], iban) in known else "changed"
+        for iban in ibans:
+            digest = self._digest(data["salt"], iban)
+            if digest in trusted:
+                status = "known"
+            elif trusted:  # an account was confirmed and this is another one
+                status = "changed"
+            elif first is None or first == digest:  # nothing confirmed yet: the first one seen stays new
+                first, status = digest, "new"
+            else:
+                status = "changed"
             out.append(PayeeCheck(mask_iban(iban), status))
+        if first and not trusted:
+            entry["first"] = first
         entry["seen"] = self.clock()
         self._save(data)
         return out
@@ -286,17 +295,19 @@ class PayeeStore:
                 entry["ibans"].append(digest)
                 added += 1
         entry["ibans"] = entry["ibans"][-10:]
+        entry.pop("first", None)  # a confirmed account replaces the noted first one: it is "changed" from now on
         entry["seen"] = self.clock()
         self._save(data)
         return added
 
 
 PAYEE_TEXTS = {
-    "en": {"known": "known for this sender", "new": "NEW: first bank account from this sender, check before paying",
+    "en": {"known": "known for this sender",
+           "new": "NEW: first bank account from this sender, not confirmed yet; check before paying, then mail trust",
            "changed": "CHANGED: this sender used a different bank account before; call them before paying",
            "no_sender": "sender address unknown; check before paying"},
     "de": {"known": "bekannt für diesen Absender",
-           "new": "NEU: erste Bankverbindung dieses Absenders, vor Zahlung prüfen",
+           "new": "NEU: erste Bankverbindung dieses Absenders, noch nicht bestätigt; vor Zahlung prüfen, dann mail trust",
            "changed": "GEÄNDERT: dieser Absender hatte bisher eine andere Bankverbindung; vor Zahlung anrufen",
            "no_sender": "Absenderadresse unbekannt; vor Zahlung prüfen"},
 }
