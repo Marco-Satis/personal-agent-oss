@@ -360,6 +360,10 @@ class Catalog:
         with self._db() as conn:
             conn.execute("UPDATE files SET labels=? WHERE id=? AND root=?", (text, fid, rec.root_id))
 
+    def set_mime(self, rec: RootRecord, fid: str, mime: str) -> None:
+        with self._db() as conn:
+            conn.execute("UPDATE files SET mime=? WHERE id=? AND root=?", (mime, fid, rec.root_id))
+
     def update_from(self, rec: RootRecord, fid: str, entry: files.Entry) -> None:
         with self._db() as conn:
             conn.execute("UPDATE files SET size=?, mtime=? WHERE id=? AND root=?",
@@ -513,6 +517,35 @@ class FileService:
             self._refresh_parent(rec, row["parent"])
             raise StaleError("the file changed")
         return _public(row) | {"parent": row["parent"]}
+
+    def read(self, rec: RootRecord, fid: str, cap: int = files.MAX_READ_BYTES) -> tuple[bytes, dict]:
+        """(content, metadata) of one file id for delivery (D2), read through the checked descriptor.
+
+        NotFound for an unknown id, a folder, a locked or vanished file; LimitError over `cap`;
+        StaleError (after refreshing the row) when inode, size or mtime differ from the catalog row,
+        also when the size moved while reading.
+        """
+        found = self.catalog.row(rec, fid)
+        if found is None or found[0]["kind"] != "file":
+            raise NotFound()
+        row, parts = found
+        try:
+            data, entry = files.read_file(rec.root, parts, rec.key, cap)
+        except NotFound:
+            self._refresh_parent(rec, row["parent"])
+            raise
+        if (entry.dev, entry.ino) != (row["dev"], row["ino"]) \
+                or (entry.size, entry.mtime_ns) != (row["size"], row["mtime"]) or len(data) != entry.size:
+            self._refresh_parent(rec, row["parent"])
+            raise StaleError("the file changed")
+        return data, _public(row) | {"parent": row["parent"]}
+
+    def note_mime(self, rec: RootRecord, fid: str, mime: str) -> None:
+        """Remember the type the delivery decided on (derived data; never trusted for a later decision)."""
+        try:
+            self.catalog.set_mime(rec, fid, mime)
+        except FilesError:
+            pass
 
     def _refresh_parent(self, rec: RootRecord, parent: str) -> None:
         try:

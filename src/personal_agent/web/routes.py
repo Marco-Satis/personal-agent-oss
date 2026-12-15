@@ -92,6 +92,8 @@ ROUTES: tuple[Route, ...] = (
     Route("DELETE", "/api/totp", "confirm", "totp_delete"),
     Route("GET", "/api/files", "session", "files_list"),            # D1b: a folder of the file root, ids and names only
     Route("GET", "/api/files/search", "session", "files_search"),
+    Route("GET", "/api/files/<id>/raw", "session", "files_raw"),          # D2: content, inline only for safe raster images
+    Route("GET", "/api/files/<id>/download", "session", "files_download"),  # D2: content, always an attachment
     Route("GET", "/api/events", "session", "events"),
     Route("GET", "/app/*", "static", "app"),
     Route("GET", "/approve/<id>", "own", "approve_page"),

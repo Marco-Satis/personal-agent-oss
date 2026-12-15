@@ -54,6 +54,10 @@ from .. import settings as layers
 from .. import watch
 from ..roles import allowed, may_see_approval
 from . import events as live
+from .filesend import (
+    BULK_FILES, BULK_WINDOW_S, CACHE_CONTROL, FILE_CSP, FILE_READS_PER_MINUTE, BulkWatch, TransferGate,
+    classify, content_disposition, etag_header, etag_matches,
+)
 from .push import PushError, PushSender, Subscriptions, VapidKeys, check_subscription
 from .routes import resolve
 from .webauthn import ALGORITHMS, WebAuthnError, b64url, unb64url, verify_assertion, verify_registration
@@ -164,6 +168,9 @@ class WebState:
         self.pending_passkey = Pending()         # passkey challenges: one use, 5 minutes
         self.events = live.EventHub()
         self.push: PushSender  # set by make_web_server (needs the configuration)
+        self.file_rate = RateLimit(general=FILE_READS_PER_MINUTE)  # file reads per session (D2)
+        self.transfers = TransferGate()   # content deliveries at once (D2)
+        self.file_bulk = BulkWatch()      # a session that reads far too many files (D2)
         self.files_home = Path.home()  # the home folder the file root must lie in (tests set their own)
         self._files: FileService | None = None
         self._files_lock = threading.Lock()
@@ -921,10 +928,14 @@ class WebHandler(Handler):
     # --- file management (D1b): ids and names only, no content, no paths ---
 
     def _files_context(self) -> tuple[FileService, object] | None:
-        """(service, root record or None) or None after an answer was sent (module off, no right)."""
+        """(service, root record or None) or None after an answer was sent (module off, no right, rate limit)."""
         config = self.agent.config
         if "files" not in config.modules:
             self._json(404, {"error": "not found"})
+            return None
+        wait = self.web.file_rate.hit(self.session_token or "")  # every file read counts, refused ones too (D2)
+        if wait:
+            self._rate_limited(wait)
             return None
         if not allowed(self._role(), "files.view", own=False):  # D1b: no per-person root list yet, owners only
             self._json(403, {"error": "forbidden"})
@@ -974,6 +985,93 @@ class WebHandler(Handler):
         self._files_answer(service, rec, lambda: service.search(
             rec, args.get("q", [""])[0], args.get("label", [""])[0], args.get("offset", ["0"])[0],
             args.get("limit", ["200"])[0]))
+
+    # --- file content (D2): raw (inline only for safe raster images) and download (always an attachment) ---
+
+    def _web_files_raw(self, params: dict, query: str, body: bytes) -> None:
+        self._serve_file(params, inline_allowed=True)
+
+    def _web_files_download(self, params: dict, query: str, body: bytes) -> None:
+        self._serve_file(params, inline_allowed=False)
+
+    def _serve_file(self, params: dict, inline_allowed: bool) -> None:
+        context = self._files_context()
+        if context is None:
+            return
+        service, rec = context
+        fid = params.get("id", "")
+        if rec is None or not FILE_ID_RE.fullmatch(fid):  # unknown, foreign and locked ids all look the same
+            self._json(404, {"error": "not found"})
+            return
+        if self.headers.get("Range") is not None:  # one whole answer only (ranges come with audio and video)
+            self._json(416, {"error": "ranges are not supported"})
+            return
+        if not self.web.transfers.try_enter():  # only a few deliveries at once: the listener has 32 threads
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+            return
+        try:
+            self._deliver_file(service, rec, fid, inline_allowed)
+        finally:
+            self.web.transfers.leave()
+
+    def _deliver_file(self, service: FileService, rec: object, fid: str, inline_allowed: bool) -> None:
+        try:
+            wanted = self.headers.get("If-None-Match")
+            if wanted:  # a revalidation: judged on the disk (fstat), nothing is read
+                meta = service.resolve(rec, fid)
+                if meta["kind"] != "file":
+                    raise FileNotFound()
+                if etag_matches(wanted, meta["etag"]):
+                    self.send_response(304)
+                    self.send_header("ETag", etag_header(meta["etag"]))
+                    self.send_header("Cache-Control", CACHE_CONTROL)
+                    self.end_headers()
+                    return
+            data, meta = service.read(rec, fid)
+        except FileNotFound:
+            self._json(404, {"error": "not found"})
+            return
+        except StaleError:
+            self._json(409, {"error": "changed, reload the folder"})
+            return
+        except RootError:
+            self._json(409, {"error": "the file root is not available"})
+            return
+        except LimitError:
+            self._json(413, {"error": "the file is too large"})
+            return
+        if self.web.file_bulk.note(self.session_token or ""):
+            self._bulk_read_notice()
+        content_type, inline = classify(meta["name"], data)
+        service.note_mime(rec, fid, content_type)
+        disposition = "inline" if inline and inline_allowed else "attachment"
+        self.send_response(200)
+        for name, value in (
+            ("Content-Type", content_type),
+            ("Content-Length", str(len(data))),
+            ("Content-Disposition", content_disposition(disposition, meta["name"])),
+            ("ETag", etag_header(meta["etag"])),
+            ("Cache-Control", CACHE_CONTROL),
+            ("Content-Security-Policy", FILE_CSP),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ):
+            self.send_header(name, value)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except OSError as exc:  # the browser went away: nothing to answer any more
+            log.info("file delivery cut off: %s", type(exc).__name__)
+
+    def _bulk_read_notice(self) -> None:
+        """One audit line and one notice when a session reads more than BULK_FILES files in BULK_WINDOW_S (no names)."""
+        try:
+            record_change(self.agent.config.state_dir, person=self.user or "?", actor="person", area="files",
+                          op="bulk_read")
+        except OSError as exc:
+            log.warning("files audit failed: %s", type(exc).__name__)
+        self._notice(f"web: {self.user} read more than {BULK_FILES} files within {BULK_WINDOW_S // 60} minutes "
+                     f"from {self._address()}", key=f"files-bulk:{self.user}")
 
     # --- passkeys (L1-4) ---
 
