@@ -127,43 +127,50 @@ class Organizer:
             self.service._refresh_parent(rec, parent)
 
     @staticmethod
-    def _base(op: str, person: str, row, st, name: str, **extra: object) -> dict:  # noqa: ANN001
-        return {"op": op, "actor": "person", "person": person, "id": row["id"], "kind": row["kind"],
+    def _base(op: str, person: str, row, st, name: str, by: str = "person", **extra: object) -> dict:  # noqa: ANN001
+        return {"op": op, "actor": by, "person": person, "id": row["id"], "kind": row["kind"],
                 "dev": st.st_dev, "ino": st.st_ino, "size": 0 if row["kind"] == "dir" else st.st_size,
                 "mtime_ns": st.st_mtime_ns, "name": name, **extra}
 
     # --- labels ---
 
-    def label(self, rec: RootRecord, fid: str, labels: object, if_match: str, person: str) -> dict:
+    def label(self, rec: RootRecord, fid: str, labels: object, if_match: str, person: str,
+              by: str = "person") -> dict:
         clean = clean_labels(labels)
+        _check_by(by)
         with self._exclusive(rec) as journal:
             row, parts = self._object(rec, fid, if_match)
             old = _labels(row)
             self.catalog.set_labels(rec, fid, clean)
             entry = files.info(rec.root, parts, rec.key)
-            seq = self._record(journal, self._base("label", person, row, _St(entry), row["name"],
+            seq = self._record(journal, self._base("label", person, row, _St(entry), row["name"], by,
                                                    labels_old=old, labels_new=clean))
         return self._view(rec, fid, seq=seq, journaled=seq is not None)
 
     # --- rename and move ---
 
-    def rename(self, rec: RootRecord, fid: str, name: object, if_match: str, person: str) -> dict:
+    def rename(self, rec: RootRecord, fid: str, name: object, if_match: str, person: str,
+               by: str = "person") -> dict:
         if not isinstance(name, str):
             raise InvalidName("the name must be text")
+        _check_by(by)
         with self._exclusive(rec) as journal:
             row, parts = self._object(rec, fid, if_match)
-            return self._relocate(rec, journal, "rename", row, parts, row["parent"], parts[:-1], name, person)
+            return self._relocate(rec, journal, "rename", row, parts, row["parent"], parts[:-1], name, person, by)
 
-    def move(self, rec: RootRecord, fid: str, parent: object, if_match: str, person: str) -> dict:
+    def move(self, rec: RootRecord, fid: str, parent: object, if_match: str, person: str,
+             by: str = "person") -> dict:
+        _check_by(by)
         with self._exclusive(rec) as journal:
             row, parts = self._object(rec, fid, if_match)
             parent_id, parent_parts = self._folder(rec, parent)
             if parent_id == row["parent"]:
                 raise InvalidName("the entry is already in this folder")
-            return self._relocate(rec, journal, "move", row, parts, parent_id, parent_parts, row["name"], person)
+            return self._relocate(rec, journal, "move", row, parts, parent_id, parent_parts, row["name"], person, by)
 
     def _relocate(self, rec: RootRecord, journal: JournalFile, op: str, row, parts: tuple[str, ...],  # noqa: ANN001
-                  new_parent: str, new_parent_parts: tuple[str, ...], new_name: str, person: str) -> dict:
+                  new_parent: str, new_parent_parts: tuple[str, ...], new_name: str, person: str,
+                  by: str = "person") -> dict:
         fid = row["id"]
         old_parent = files.info(rec.root, parts[:-1], rec.key)
         height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
@@ -175,21 +182,22 @@ class Organizer:
             log.warning("the catalog could not follow a change; the next scan repairs it")
             self._sync(rec, row["parent"], new_parent)
         seq = self._record(journal, self._base(
-            op, person, row, st, final, old=list(parts), new=list(new_parent_parts) + [final],
+            op, person, row, st, final, by, old=list(parts), new=list(new_parent_parts) + [final],
             old_parent=[old_parent.dev, old_parent.ino], frm=parts[-1]))
         return self._view(rec, fid, seq=seq, journaled=seq is not None)
 
     # --- new folder and copy ---
 
-    def mkdir(self, rec: RootRecord, parent: object, name: object, person: str) -> dict:
+    def mkdir(self, rec: RootRecord, parent: object, name: object, person: str, by: str = "person") -> dict:
         if not isinstance(name, str):
             raise InvalidName("the name must be text")
+        _check_by(by)
         with self._exclusive(rec) as journal:
             parent_id, parent_parts = self._folder(rec, parent)
             st, shown = files.make_dir(rec.root, parent_parts, name)
             fid = self._register(rec, parent_id, shown, st)
             found = self.catalog.row(rec, fid)
-            seq = self._record(journal, self._base("mkdir", person, found[0], st, shown, created=True,
+            seq = self._record(journal, self._base("mkdir", person, found[0], st, shown, by, created=True,
                                                    new=list(parent_parts) + [shown]))
         return self._view(rec, fid, seq=seq, journaled=seq is not None)
 
@@ -229,13 +237,14 @@ class Organizer:
         return fileupload.preflight(rec.root, parent_parts, checked, length, room=room)
 
     def upload(self, rec: RootRecord, parent: object, name: object, length: int, read, person: str, *,  # noqa: ANN001
-               magic, limit: int | None = None, extra_waiting=None) -> dict:  # noqa: ANN001
+               magic, limit: int | None = None, extra_waiting=None, by: str = "person") -> dict:  # noqa: ANN001
         """Store one received stream as a new file below a folder; returns the new entry (no overwrite, ever).
 
         The slow part (reading the body) runs outside the lock, so ordering is not blocked; the folder
         and the limits are judged again inside the lock before the file gets its name. The journal line
         `upload` can be undone: that moves the new file into the trash.
         """
+        _check_by(by)
         checked = self.upload_check(rec, parent, name, length, limit)
         incoming = fileupload.receive(rec.root, read, length, checked, magic=magic, limit=limit,
                                       extra_waiting=extra_waiting)
@@ -246,7 +255,7 @@ class Organizer:
                 st, shown = fileupload.commit(rec.root, incoming, parent_parts, checked, room=room)
                 fid = self._register(rec, parent_id, shown, st)
                 found = self.catalog.row(rec, fid)
-                seq = self._record(journal, self._base("upload", person, found[0], st, shown, created=True,
+                seq = self._record(journal, self._base("upload", person, found[0], st, shown, by, created=True,
                                                        new=list(parent_parts) + [shown]))
         finally:
             incoming.close()
@@ -338,7 +347,7 @@ class Organizer:
                     break
 
     def restore(self, rec: RootRecord, number: object, person: str, parent: object = ORIGIN,
-                name: object = None) -> dict:
+                name: object = None, by: str = "person") -> dict:
         """Bring a trash entry back (never over another entry).
 
         Without `parent` it goes to its origin folder (OriginMissing when that is gone); with `parent`
@@ -349,6 +358,7 @@ class Organizer:
             raise NotFound()
         if name is not None and not isinstance(name, str):
             raise InvalidName("the name must be text")
+        _check_by(by)
         with self._exclusive(rec) as journal:
             store = filetrash.Store(rec.root, journal)
             item = next((i for i in store.items() if i["n"] == number), None)
@@ -363,7 +373,7 @@ class Organizer:
                 except FilesError:
                     log.warning("the catalog could not read a restored folder; the next scan repairs it")
             found = self.catalog.row(rec, new_id)
-            seq = self._record(journal, {"op": "restore", "actor": "person", "person": person, "id": new_id,
+            seq = self._record(journal, {"op": "restore", "actor": by, "person": person, "id": new_id,
                                          "kind": done["kind"], "name": shown, "trash": number,
                                          "parent": found[0]["parent"] if found else parent_id})
         return self._view(rec, new_id, seq=seq, journaled=seq is not None, nr=number)
@@ -510,6 +520,12 @@ class Organizer:
         except FilesError:
             self._sync(rec, row["parent"], parent_id)
         return self._view(rec, fid)
+
+
+def _check_by(by: str) -> None:
+    """Who triggered a change: the person, or the assistant acting for them (journal and audit say so)."""
+    if by not in ("person", "assistant"):
+        raise InvalidName("the trigger is not valid")
 
 
 class _St:

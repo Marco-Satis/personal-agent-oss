@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 from . import approval_server
 from .approval_server import (
     ENV_DELEGATE,
+    ENV_FILES,
     ENV_FOCUS,
     ENV_SOCKET,
     ENV_TIMEOUT,
@@ -67,7 +68,7 @@ from .approval_server import (
     input_digest,
 )
 from .audit import record_approval
-from .bridge import DELEGATE_TOOL, FOCUS_TOOL
+from .bridge import DELEGATE_TOOL, FILES_TOOL, FOCUS_TOOL
 from .status import clean_text
 from .textsafe import strip_invisible, strip_leading
 from .timeaware import record_event
@@ -75,6 +76,7 @@ from .vault import CAPTURE_DIRS, TASK_ID_RE, Vault, valid_domain
 
 if TYPE_CHECKING:
     from .console import ChatConsole
+    from .filetool import FilesTool, FilesTurn
     from .focus import FocusService
 
 try:
@@ -106,6 +108,7 @@ SKILL_CONTEXT = "plugin skill in this turn"
 HELPER_OUTPUT_CONTEXT = "helper output read in this turn"
 CAPTURE_CONTEXT = "captured notes read in this turn"
 HELPER_TASK_CONTEXT = "helper task"
+FILES_CONTENT_CONTEXT = "file content read in this turn"
 CONTEXT_HINT = "this request may come from note text or a plugin skill"
 SCOPE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 # Helper-written data: reading it marks the main turn, and the main session never writes task results.
@@ -213,6 +216,9 @@ def classify(tool_name: object, tool_input: object, workdir: Path | None = None)
         return Level.DANGER
     if tool_name == FOCUS_TOOL:
         # Our own tool for the focus lists; the broker decides per call (see _decide_focus).
+        return Level.WRITE
+    if tool_name == FILES_TOOL:
+        # Our own tool for the file area; the broker decides per action (see _decide_files).
         return Level.WRITE
     if tool_name == DELEGATE_TOOL:
         # Our own tool; it only queues a task. The broker raises it to level 3 when the
@@ -652,7 +658,7 @@ class ConsoleChannel:
 
 
 def build_mcp_config(socket_path: Path, token: str, timeout_s: int, delegate: bool = False,
-                     focus: bool = False) -> dict:
+                     focus: bool = False, files: bool = False) -> dict:
     """MCP config for Claude Code. The child runs isolated from an absolute path.
 
     -I ignores PYTHON* variables, the cwd and the user site; -S also skips the `site`
@@ -664,6 +670,8 @@ def build_mcp_config(socket_path: Path, token: str, timeout_s: int, delegate: bo
         env[ENV_DELEGATE] = "1"
     if focus:
         env[ENV_FOCUS] = "1"
+    if files:
+        env[ENV_FILES] = "1"
     return {
         "mcpServers": {
             SERVER_NAME: {
@@ -770,6 +778,8 @@ class _Handler(socketserver.StreamRequestHandler):
             return broker.delegate(scope, frame)
         if op == "focus":
             return broker.focus(scope, frame)
+        if op == "files":
+            return broker.files(scope, frame)
         if op != "approve":
             return Verdict(False, "invalid request")
         tool_name = frame.get("tool_name")
@@ -829,6 +839,7 @@ class ApprovalScope:
     _approved_delegations: list = field(default_factory=list, repr=False)
     _delegations: int = field(default=0, repr=False)
     _approved_focus: list = field(default_factory=list, repr=False)
+    _approved_files: list = field(default_factory=list, repr=False)  # (input digest, approved as level 3)
 
     def begin_turn(self) -> None:
         assert self.broker is not None
@@ -925,6 +936,8 @@ class ApprovalBroker:
         self.closing = threading.Event()
         self.on_delegate: Callable[[str, str | None], str] | None = None  # TaskService.delegate
         self.focus_service: "FocusService | None" = None  # set by enable_focus (module "focus")
+        self.files_tool: "FilesTool | None" = None  # set by enable_files (module "files", chat only)
+        self.files_turn: "FilesTurn | None" = None  # what the main turn read; reset by begin_turn
         self.events_dir: Path | None = None  # state dir for timeaware events (helper approvals)
         self.audit_dir: Path | None = None  # state dir for the audit log (audit.py)
         self._cond = threading.Condition()
@@ -990,11 +1003,30 @@ class ApprovalBroker:
         if self._server is not None and self._dir is not None:
             self._write_main_config()
 
+    def enable_files(self, tool: "FilesTool") -> None:
+        """Offer the file tool to the main session of the terminal chat (never Telegram, ntfy or devices).
+
+        Call before the main session starts; afterwards the MCP config is rewritten.
+        """
+        from .filetool import FilesTurn
+
+        if self._main.label != "chat":
+            raise RuntimeError("the file tool is available in the terminal chat only")
+        self.files_tool = tool
+        self.files_turn = FilesTurn()
+        if self._server is not None and self._dir is not None:
+            self._write_main_config()
+
+    def files_content_read(self) -> int:
+        """How many distinct files delivered text in the running main turn (the server's count, not the model's)."""
+        turn = self.files_turn
+        return turn.count() if turn is not None else 0
+
     def _write_main_config(self) -> None:
         """Write (or atomically replace) mcp.json for the main scope."""
         assert self._dir is not None
         config = build_mcp_config(self._dir / "s", self._main.token, self.timeout_s, delegate=self._main.delegation,
-                                  focus=self.focus_service is not None)
+                                  focus=self.focus_service is not None, files=self.files_tool is not None)
         target = self._dir / "mcp.json"
         if not target.exists():
             write_private(target, json.dumps(config))
@@ -1032,7 +1064,10 @@ class ApprovalBroker:
             scope._turn_context = None
             scope._approved_delegations.clear()
             scope._approved_focus.clear()
+            scope._approved_files.clear()
             scope._delegations = 0
+            if scope is self._main and self.files_turn is not None:
+                self.files_turn.reset()
             scope.turn_active.set()
             self._cond.notify_all()
 
@@ -1042,6 +1077,7 @@ class ApprovalBroker:
             scope._tool_uses.clear()
             scope._approved_delegations.clear()
             scope._approved_focus.clear()
+            scope._approved_files.clear()
             scope._delegations = 0
             self._cond.notify_all()
 
@@ -1338,6 +1374,8 @@ class ApprovalBroker:
             return self._decide_delegate(scope, announced, tool_use_id, deadline, rid)
         if tool_name == FOCUS_TOOL:
             return self._decide_focus(scope, announced, tool_use_id, deadline, rid)
+        if tool_name == FILES_TOOL:
+            return self._decide_files(scope, announced, tool_use_id, deadline, rid)
         append_summary = None
         if tool_name in WRITE_TOOLS:
             if scope.kind != "main":
@@ -1591,6 +1629,94 @@ class ApprovalBroker:
         text, is_error = service.command(command, source=AGENT_SOURCE)
         log.info("focus %s %s -> %s", scope.name, command.kind, "error" if is_error else "ok")
         return Verdict(not is_error, text[:4000])  # our own texts; item texts were cleaned on entry
+
+    # --- the file area (main terminal chat only, package D6a) ---
+
+    def _decide_files(self, scope: ApprovalScope, announced: dict, tool_use_id: str | None,
+                      deadline: float, rid: str) -> tuple[Verdict, Level | None, str]:
+        """The permission request for the file tool (MB627, table 3.7).
+
+        Level 1 (no prompt): roots, list, info, search, show, read_text, a plan that only checks.
+        Level 2: label, rename, move, mkdir, create_text, trash, restore, an applying plan (one card).
+        Level 3 instead of 2 once file content was read in this turn (the text may hold instructions) or
+        the turn carries other foreign-text context. An unknown action or a request that is not well-formed
+        is denied without asking, at level 3. Only fixed words go into the verdict: it is audited.
+        """
+        from . import filetool
+
+        tool, turn = self.files_tool, self.files_turn
+        if scope.kind != "main" or tool is None or turn is None:
+            return Verdict(False, "file tools are off"), None, rid
+        op, problem = filetool.parse(announced)
+        if op is None:
+            return Verdict(False, problem or "invalid files request"), Level.DANGER, rid
+        digest = input_digest(announced)
+        if not filetool.is_change(op):
+            if op.kind == "read_text":
+                if not tool.content_allowed():
+                    return Verdict(False, filetool.CONTENT_OFF), Level.READ, rid
+                if not turn.start_read():  # counts the call and marks the turn: changes now need level 3
+                    return Verdict(False, "read limit for this turn reached"), Level.READ, rid
+                self._set_turn_context(scope, FILES_CONTENT_CONTEXT)
+            verdict, level = Verdict(True, "reading the file area"), Level.READ
+            with self._cond:
+                if not scope.turn_active.is_set():
+                    return Verdict(False, "no active turn"), level, rid
+                scope._approved_files.append((digest, False))
+            return verdict, level, rid
+        rec = tool.active()
+        if rec is None:
+            return Verdict(False, "the file area is not available"), None, rid
+        lines, problem = tool.prepare(rec, op)
+        if lines is None:
+            return Verdict(False, problem), None, rid
+        with self._cond:
+            context = scope._turn_context
+        elevated = turn.seen or bool(context)
+        level = Level.DANGER if elevated else Level.WRITE
+        header = f'files in "{tool.root_label(rec)}": {len(lines)} change{"s" if len(lines) != 1 else ""}'
+        if turn.seen:
+            header += "; file content was read in this turn, so this needs your typed confirmation"
+        summary = "\n".join([header, *lines])
+        if len(summary) > filetool.CARD_MAX_CHARS:
+            return Verdict(False, "this change is too large to review; split it"), None, rid
+        request = self._request(scope, FILES_TOOL, level, summary, tool_use_id, None)
+        verdict = self._ask(scope, request, deadline)
+        if verdict.allow:
+            with self._cond:
+                if not scope.turn_active.is_set():
+                    return Verdict(False, "no active turn"), level, request.request_id
+                scope._approved_files.append((digest, elevated))
+        return verdict, level, request.request_id
+
+    def files(self, scope: ApprovalScope, frame: dict) -> Verdict:
+        """The file tool call itself: only with a one-shot approval of exactly this input."""
+        from . import filetool
+
+        tool_input, sha = frame.get("input"), frame.get("input_sha256")
+        tool, turn = self.files_tool, self.files_turn
+        if not isinstance(tool_input, dict) or not isinstance(sha, str):
+            return Verdict(False, "invalid request")
+        if scope.kind != "main" or tool is None or turn is None:
+            return Verdict(False, "file tools are off")
+        if self.closing.is_set() or not self._live(scope):
+            return Verdict(False, "no active turn")
+        digest = input_digest(tool_input)
+        with self._cond:
+            entry = next((e for e in scope._approved_files if hmac.compare_digest(e[0], digest)), None)
+            if not hmac.compare_digest(digest, sha) or entry is None:
+                return Verdict(False, "this file request was not approved")
+            scope._approved_files.remove(entry)  # one-shot
+            context = scope._turn_context
+        op, problem = filetool.parse(tool_input)
+        if op is None:
+            return Verdict(False, problem or "invalid files request")
+        if filetool.is_change(op) and not entry[1] and (turn.seen or context):
+            # approved as level 2, but text was read since: the typed confirmation is needed now
+            return Verdict(False, "file content was read since the approval; ask again")
+        ok, text = tool.run(op, turn, self.audit_dir)
+        log.info("files %s %s -> %s", scope.name, op.kind, "ok" if ok else "refused")
+        return Verdict(ok, text)
 
     # --- socket lifecycle ---
 

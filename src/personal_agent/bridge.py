@@ -57,6 +57,8 @@ SKILL_TOOL = "Skill"
 DELEGATE_TOOL = "mcp__pa__delegate_task"
 # The main assistant's tool for the focus lists (approval_server.FOCUS_TOOL_NAME), module "focus".
 FOCUS_TOOL = "mcp__pa__focus"
+# The main assistant's tool for the file management (approval_server.FILES_TOOL_NAME), module "files".
+FILES_TOOL = "mcp__pa__files"
 # Spike with Claude Code 2.1.302: plugin hooks run arbitrary commands even under
 # --restricted and --strict-mcp-config, with the session environment and the config
 # dir. "disableAllHooks" turns them off and keeps skills working (verified), and
@@ -79,7 +81,7 @@ HARDENED_SETTINGS = json.dumps(
         "disableAllHooks": True,
         "crossSessionInbound": "refuse",
         "permissions": {
-            "ask": [SKILL_TOOL, DELEGATE_TOOL, FOCUS_TOOL],
+            "ask": [SKILL_TOOL, DELEGATE_TOOL, FOCUS_TOOL, FILES_TOOL],
             "deny": ["SendMessage", "ListAgents", "Task", "Agent"],
         },
     },

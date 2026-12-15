@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import os
@@ -345,8 +346,10 @@ def _cmd_chat(config: Config, args: argparse.Namespace) -> int:
                 continue
             broker.begin_turn()
             error: BridgeError | None = None
+            files_read = 0
             try:
                 reply = router.handle(text, on_event=on_event)
+                files_read = broker.files_content_read()  # the broker's count of delivered file texts
             except BridgeError as exc:
                 error = exc
             finally:
@@ -356,6 +359,8 @@ def _cmd_chat(config: Config, args: argparse.Namespace) -> int:
             if error is not None:
                 say(f"[error] {error}")
                 continue
+            if files_read:
+                reply = dataclasses.replace(reply, files_read=files_read)
             for out_line in reply_lines(reply, config_dir):
                 say(out_line)
     except KeyboardInterrupt:

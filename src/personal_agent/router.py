@@ -108,6 +108,7 @@ class Reply:
     result: "TurnResult | None" = None
     context_count: int = 0
     safety: bool = False  # refused by a safety tripwire, not by the quota
+    files_read: int = 0   # files whose content the file tool delivered in this turn (the broker counts, not the model)
 
 
 class SafetyStop(Exception):
