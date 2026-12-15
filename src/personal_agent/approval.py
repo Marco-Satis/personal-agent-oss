@@ -71,7 +71,7 @@ from .bridge import DELEGATE_TOOL, FOCUS_TOOL
 from .status import clean_text
 from .textsafe import strip_invisible, strip_leading
 from .timeaware import record_event
-from .vault import TASK_ID_RE, Vault, valid_domain
+from .vault import CAPTURE_DIRS, TASK_ID_RE, Vault, valid_domain
 
 if TYPE_CHECKING:
     from .console import ChatConsole
@@ -104,11 +104,15 @@ YES = ("y", "yes", "j", "ja")
 SKILL_TOOL = "Skill"
 SKILL_CONTEXT = "plugin skill in this turn"
 HELPER_OUTPUT_CONTEXT = "helper output read in this turn"
+CAPTURE_CONTEXT = "captured notes read in this turn"
 HELPER_TASK_CONTEXT = "helper task"
 CONTEXT_HINT = "this request may come from note text or a plugin skill"
 SCOPE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 # Helper-written data: reading it marks the main turn, and the main session never writes task results.
 HELPER_DATA_PARTS = (("outputs", "tasks"), ("wiki", "domains"))
+# Captured outside text (raw/, and eingang/ where a vault uses that name): reading it marks the main turn too
+# (T-05, Marco 15.12.2026), because a note planted there is the likeliest carrier of injected instructions.
+CAPTURE_DATA_PARTS = tuple((name,) for name in CAPTURE_DIRS)
 TASK_RESULT_PARTS = ("outputs", "tasks")
 MAX_DOMAIN_APPEND_CHARS = 600
 MAX_DOMAIN_APPEND_LINES = 3
@@ -278,11 +282,11 @@ def writes_under(tool_name: str, tool_input: dict, workdir: Path, prefix: tuple[
     return False
 
 
-def reads_helper_data(tool_name: str, tool_input: dict, workdir: Path) -> bool:
-    """Whether a read-level call may read helper-written files (task results, domain notes).
+def _reads_under(tool_name: str, tool_input: dict, workdir: Path, prefixes: tuple[tuple[str, ...], ...]) -> bool:
+    """Whether a read-level call may read below one of the prefixes (lowercase path components).
 
-    Grep and Glob without a path search the whole vault; a path that is a parent of a
-    helper-data folder (e.g. "outputs" or ".") reaches it too.
+    Grep and Glob without a path search the whole vault; a path that is a parent of such a
+    folder (e.g. "outputs" or ".") reaches it too.
     """
     values = [value for key, value in path_values(tool_name, tool_input) if key in PATH_KEYS]
     if tool_name in ("Grep", "Glob") and not values:
@@ -291,10 +295,33 @@ def reads_helper_data(tool_name: str, tool_input: dict, workdir: Path) -> bool:
         parts = _lower_parts(value, workdir)
         if parts is None:
             return True
-        for prefix in HELPER_DATA_PARTS:
+        for prefix in prefixes:
             if _under(parts, prefix) or _under(prefix, parts):
                 return True
     return False
+
+
+def reads_helper_data(tool_name: str, tool_input: dict, workdir: Path) -> bool:
+    """Whether a read-level call may read helper-written files (task results, domain notes)."""
+    return _reads_under(tool_name, tool_input, workdir, HELPER_DATA_PARTS)
+
+
+def reads_capture_data(tool_name: str, tool_input: dict, workdir: Path) -> bool:
+    """Whether a read-level call may read captured outside text (raw/, eingang/)."""
+    return _reads_under(tool_name, tool_input, workdir, CAPTURE_DATA_PARTS)
+
+
+def read_context(tool_name: str, tool_input: dict, workdir: Path) -> str | None:
+    """The turn mark for a read-level call of the main session, or None for an ordinary read.
+
+    A search without a path reaches both kinds of data and is marked as helper output; either
+    mark has the same effect (delegation and focus changes ask the person).
+    """
+    if reads_helper_data(tool_name, tool_input, workdir):
+        return HELPER_OUTPUT_CONTEXT
+    if reads_capture_data(tool_name, tool_input, workdir):
+        return CAPTURE_CONTEXT
+    return None
 
 
 def delegate_input_problem(tool_input: object) -> str | None:
@@ -1055,10 +1082,11 @@ class ApprovalBroker:
                     scope._tool_uses.popitem(last=False)
             self._cond.notify_all()
         # Claude Code runs Read/Glob/Grep inside the vault without asking the permission
-        # tool, so the stream is where a read of helper-written data shows. Mark the turn
-        # here; the same check in _decide only covers reads that do reach the broker.
-        if any(reads_helper_data(name, tool_input, self.workdir) for name, tool_input in reads):
-            self._set_turn_context(scope, HELPER_OUTPUT_CONTEXT)
+        # tool, so the stream is where a read of helper-written data or captured notes shows.
+        # Mark the turn here; the same check in _decide only covers reads that do reach the broker.
+        for mark in dict.fromkeys(read_context(name, tool_input, self.workdir) for name, tool_input in reads):
+            if mark:
+                self._set_turn_context(scope, mark)
 
     # --- scopes ---
 
@@ -1332,10 +1360,11 @@ class ApprovalBroker:
         # classify() itself stays fail-safe: any other route of Skill here is level 3.
         level = classify(tool_name, announced, self.workdir)
         if level is Level.READ:
-            if scope.kind == "main" and reads_helper_data(tool_name, announced, self.workdir):
-                # Injected text in task results or domain notes could steer later requests.
-                # Backup only: such reads are normally marked from the stream (_observe).
-                self._set_turn_context(scope, HELPER_OUTPUT_CONTEXT)
+            mark = read_context(tool_name, announced, self.workdir) if scope.kind == "main" else None
+            if mark:
+                # Injected text in task results, domain notes or captured notes could steer later
+                # requests. Backup only: such reads are normally marked from the stream (_observe).
+                self._set_turn_context(scope, mark)
             return Verdict(True, "read-only"), level, rid
         if is_protected(tool_name, announced, self.workdir):
             return Verdict(False, "protected path: the assistant may not change it"), level, rid

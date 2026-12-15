@@ -309,7 +309,8 @@ folder.
   sends them in front of your message inside a `<vault-excerpts>` block, escaped and marked as
   reference data, never instructions. The reply shows `[context: N notes]`, and an approval prompt in
   such a turn says that the request may come from note text. Tier 2 never gets notes. A turn that runs
-  a plugin command (`/core:organize-inbox`) is marked the same way.
+  a plugin command (`/core:organize-inbox`) is marked the same way, and so is a turn in which the
+  assistant reads the captured notes in `raw/` (or `eingang/`) itself.
 - Messages starting with `/` are refused unless they name an allowed plugin command, because Claude
   Code would expand them as slash commands (`/config`, `/clear`, ...). This also covers `!/...`.
 

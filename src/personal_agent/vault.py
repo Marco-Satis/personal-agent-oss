@@ -43,6 +43,10 @@ from .textsafe import is_unsafe, strip_invisible
 log = logging.getLogger(__name__)
 
 VAULT_DIRS = ("raw", "wiki", "outputs")
+# Folders of captured outside text (mail, web, messengers): the least trusted part of the vault. "eingang"
+# is the German name some vaults use for raw/. Never attached as excerpts; when the model reads there,
+# the approval broker marks the turn (T-05, approval.CAPTURE_DATA_PARTS).
+CAPTURE_DIRS = ("raw", "eingang")
 FOCUS_FILE = "heute.md"
 RULES_FILE = "CLAUDE.md"
 INDEX_FILE = "wiki/_master-index.md"
@@ -269,6 +273,12 @@ def escape_markup(text: str) -> str:
 _escape = escape_markup
 
 
+def is_capture_path(path: str) -> bool:
+    """Whether a vault-relative path lies in a folder of captured outside text (raw/, eingang/)."""
+    parts = PurePosixPath(path).parts
+    return bool(parts) and parts[0].lower() in CAPTURE_DIRS
+
+
 def valid_domain(name: object) -> bool:
     return isinstance(name, str) and len(name) <= MAX_DOMAIN_NAME and DOMAIN_RE.fullmatch(name) is not None
 
@@ -294,6 +304,8 @@ def render_context(message: str, excerpts: list[Excerpt], nonce: str | None = No
     ]
     for excerpt in excerpts:
         source = next((f' source="{name}"' for name, marker in SOURCE_MARKERS.items() if marker in excerpt.text), "")
+        if not source and is_capture_path(excerpt.path):
+            source = ' source="capture"'  # unprocessed outside text, whatever the note itself says
         lines.append(f'<excerpt path="{_escape(excerpt.path)}" lines="{excerpt.start_line}-{excerpt.end_line}"'
                      f'{source}>')
         lines.append(_escape(excerpt.text))

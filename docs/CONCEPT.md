@@ -386,8 +386,9 @@ background and the result lands in the vault. Decisions:
   the request, then the helper's answer with invisible characters removed and every heading of it
   (ATX with up to three spaces of indentation, setext underlines, raw HTML `<h1>`-`<h6>`) shown as plain
   text, so it cannot fake the header block. The board stores its sha256; `task show` flags a file changed
-  since. The main session may never write `outputs/tasks/`, and a main turn that read task results or
-  domain notes (or searched the whole vault) marks its later approval prompts like note context. Claude
+  since. The main session may never write `outputs/tasks/`, and a main turn that read task results,
+  domain notes or the captured notes in `raw/` (`eingang/` where a vault uses that name), or searched
+  the whole vault, marks its later approval prompts like note context. Claude
   Code runs in-vault Read/Glob/Grep without asking the permission tool, so the mark is set from the
   tool calls announced in the stream; the same check on permission requests is only a backup. Domain
   notes are never attached to chat messages or to the brief.

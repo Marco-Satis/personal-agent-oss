@@ -434,7 +434,8 @@ def test_reading_helper_data_marks_the_main_turn(broker, tool, data):
 
 def test_ordinary_reads_do_not_mark_the_turn(broker):
     assert ask(broker, None, "Read", {"file_path": "wiki/garden.md"}).allow
-    assert ask(broker, None, "Grep", {"pattern": "x", "path": "raw"}).allow
+    assert ask(broker, None, "Grep", {"pattern": "x", "path": "wiki/garden.md"}).allow
+    assert ask(broker, None, "Read", {"file_path": "heute.md"}).allow
     assert ask(broker, None, "Write", {"file_path": "n.md", "content": "x"}).allow
     assert broker.channel.calls[-1].request.context is None
 
