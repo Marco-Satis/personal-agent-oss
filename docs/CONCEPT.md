@@ -356,6 +356,14 @@ outside service, and it runs unattended. Hence:
   mail or imports can only create a "parked" suggestion that the person accepts. A condition is shown as a
   question and never evaluated. The audit log gets area `point`, the operation and the id, never the text.
   `GET /api/focus` carries the open points as data; a screen for them follows.
+- Working plan (steward V2): `steward.plan` is a pure function (no I/O, no model) from open points, an
+  availability and a fixed `today` to days with blocks of at most three points, oldest first. Budget per day by
+  type (`frei` 60, `arbeit` 20, `wenig` 0 minutes, changeable), at most two tasks of 30 minutes or more per day,
+  points of 5 minutes or less bundled; order overdue, deadline, age. A deadline is a latest date; a point that
+  does not fit before it becomes a proposal object that only the person can act on, nothing is shifted
+  silently. A point with a condition is never planned, it becomes a question. The availability lives in
+  `state_dir/availability.json` (private, size capped, atomic writes, strict validation; broken means default
+  plus a hint). `/zeit` shows or changes it; the audit log gets area `availability`, fixed words only.
 
 ### 3d. Tasks and helpers
 

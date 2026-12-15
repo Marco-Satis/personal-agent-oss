@@ -39,7 +39,7 @@ from typing import Callable
 
 import logging
 
-from . import audit
+from . import audit, availability, steward
 from .roles import Role, allowed
 from .textsafe import strip_invisible
 
@@ -735,6 +735,7 @@ class FocusCommand:
     until: str = ""     # "wait", "point_add": the raw date text, checked by the service (it knows today)
     condition: str = ""  # "point_add": the condition text ("wenn ...")
     minutes: int = 0     # "point_add": 0 = the default
+    end: str = ""       # "zeit_set"/"zeit_clear": the raw end date of a range ("until" holds the start)
 
 
 LIST_WORDS = {
@@ -762,6 +763,10 @@ WAIT_WORDS = ("wartet", "waiting")
 CARRY_WORDS = ("übertrag", "uebertrag", "carry")
 _WAIT_ON = re.compile(r"#?(\d{1,9})\s+(.+)", re.S)
 _WAIT_UNTIL = re.compile(r"(?:^|\s+)(?:bis|until)(?:\s+|$)", re.I)
+ZEIT_WORDS = ("zeit", "availability")
+ZEIT_CLEAR_WORDS = ("löschen", "loeschen", "clear", "delete")
+_ZEIT_RANGE = re.compile(r"(\S+)\s+(?:bis|until|-|–)\s+(\S+)", re.I)
+_ZEIT_DOT_RANGE = re.compile(r"(\d{1,2}\.\d{1,2}\.(?:\d{4})?)\s*[-–]\s*(\d{1,2}\.\d{1,2}\.(?:\d{4})?)")
 POINTS_WORDS = ("punkte", "points")
 POINT_WORDS = ("punkt", "point")
 _POINT_MINUTES = re.compile(r"\s+(\d{1,3})\s*min$", re.I)
@@ -803,6 +808,30 @@ def _parse_point(rest: str) -> FocusCommand:
     return FocusCommand("point_add", arg=rest, private=private, until=until, condition=condition, minutes=minutes)
 
 
+def _zeit_span(text: str) -> tuple[str, str] | None:
+    """(start, end) raw date texts of "<date>", "<date> bis <date>" or "TT.MM.-TT.MM."; end "" for a single date."""
+    text = text.strip()
+    found = _ZEIT_RANGE.fullmatch(text) or _ZEIT_DOT_RANGE.fullmatch(text)
+    if found:
+        return found.group(1), found.group(2)
+    return (text, "") if text and " " not in text else None
+
+
+def _parse_zeit(rest: str) -> FocusCommand:
+    """"/zeit", "/zeit <date|range> frei|arbeit|wenig", "/zeit löschen <date|range>"."""
+    if not rest:
+        return FocusCommand("zeit_show")
+    head, _, tail = rest.partition(" ")
+    if head.lower() in ZEIT_CLEAR_WORDS:
+        span = _zeit_span(tail)
+        return FocusCommand("zeit_clear", until=span[0], end=span[1]) if span else FocusCommand("zeit_usage")
+    dates, _, kind = rest.rpartition(" ")
+    span = _zeit_span(dates)
+    if not span or kind.lower() not in steward.KINDS:
+        return FocusCommand("zeit_usage")
+    return FocusCommand("zeit_set", arg=kind.lower(), until=span[0], end=span[1])
+
+
 def parse_focus_command(text: str) -> FocusCommand | None:
     """The tier-1 focus command in text, or None.
 
@@ -834,6 +863,8 @@ def parse_focus_command(text: str) -> FocusCommand | None:
         if not match or match.group(2).lower() not in QUADRANTS:
             return FocusCommand("matrix_usage")
         return FocusCommand("matrix", arg=match.group(2).lower(), item_id=int(match.group(1)))
+    if word in ZEIT_WORDS:
+        return _parse_zeit(rest)
     if word in POINTS_WORDS:
         return FocusCommand("point_show") if not rest else FocusCommand("point_usage")
     if word in POINT_WORDS:
@@ -981,12 +1012,26 @@ TEXTS = {
         "note_title": "Day note {day}", "note_done": "Done", "note_highlights": "Highlights",
         "note_carried": "Carried to tomorrow", "note_private": "(+{n} private, not listed)",
         "point_usage": "usage: /punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min] · "
-                       "/punkt erledigt|verwerfen <n> · /punkte",
+                       "/punkt erledigt|verwerfen <n> · /punkte · /zeit",
         "points_title": "Open points", "points_empty": "(no open points)",
         "point_added": "P{id} added", "point_done": "P{id} done: {text}", "point_dropped": "P{id} dropped: {text}",
         "point_until": "until {date}", "point_when": "when {condition}", "point_min": "{n} min",
         "brief_points": "Open points ({n}): {items}", "brief_points_more": "+{n} more",
         "evening_points": "Open points: {n}, overdue: {late}",
+        "zeit_usage": "usage: /zeit · /zeit <date>|<date> bis <date> frei|arbeit|wenig · /zeit löschen <date>",
+        "zeit_title": "Plan for the next 7 days", "zeit_block": "block {n}",
+        "zeit_invalid": "availability.json is not valid, the default plan applies (set exceptions again with /zeit)",
+        "zeit_nothing_new": "nothing new", "zeit_not_saved": "availability not saved",
+        "zeit_set": "{span}: {kind} ({minutes} min)", "zeit_cleared": "{span}: {n} exception(s) removed",
+        "zeit_clear_none": "{span}: no exception to remove",
+        "kind_frei": "free", "kind_arbeit": "work", "kind_wenig": "little time", "kind_default": "standard",
+        "weekdays": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+        "proposal_title": "Proposal (you decide)",
+        "proposal_capacity": "P{id}: deadline {due} is not enough, suggested: {day}",
+        "proposal_overdue": "P{id}: overdue (deadline {due}), earliest free day: {day}",
+        "proposal_none": "P{id}: deadline {due}, no free day in {days} days",
+        "proposal_too_big": "P{id}: {n} min fit into no day, please split it",
+        "question": "P{id}: has this happened - {condition}? ({text})",
     },
     "de": {
         "focus": "Fokus", "inbox": "Inbox", "later": "Später", "shopping": "Einkaufsliste", "joy": "Freudeinsel",
@@ -1019,13 +1064,27 @@ TEXTS = {
         "note_title": "Tagesnotiz {day}", "note_done": "Erledigt", "note_highlights": "Highlights",
         "note_carried": "Auf morgen übertragen", "note_private": "(+{n} privat, nicht aufgeführt)",
         "point_usage": "So geht es: /punkt [privat] <Text> [bis <Datum>|wenn <Bedingung>] [<n> min] · "
-                       "/punkt erledigt|verwerfen <n> · /punkte",
+                       "/punkt erledigt|verwerfen <n> · /punkte · /zeit",
         "points_title": "Offene Punkte", "points_empty": "(keine offenen Punkte)",
         "point_added": "P{id} eingetragen", "point_done": "P{id} erledigt: {text}",
         "point_dropped": "P{id} verworfen: {text}",
         "point_until": "bis {date}", "point_when": "wenn {condition}", "point_min": "{n} min",
         "brief_points": "Offene Punkte ({n}): {items}", "brief_points_more": "+{n} weitere",
         "evening_points": "Offene Punkte: {n}, überfällig: {late}",
+        "zeit_usage": "So geht es: /zeit · /zeit <Datum>|<Datum> bis <Datum> frei|arbeit|wenig · /zeit löschen <Datum>",
+        "zeit_title": "Plan der nächsten 7 Tage", "zeit_block": "Block {n}",
+        "zeit_invalid": "availability.json ist ungültig, es gilt der Standardplan (Ausnahmen neu setzen mit /zeit)",
+        "zeit_nothing_new": "nichts Neues", "zeit_not_saved": "Arbeitsplan nicht gespeichert",
+        "zeit_set": "{span}: {kind} ({minutes} min)", "zeit_cleared": "{span}: {n} Ausnahme(n) entfernt",
+        "zeit_clear_none": "{span}: keine Ausnahme zu entfernen",
+        "kind_frei": "frei", "kind_arbeit": "Arbeit", "kind_wenig": "wenig Zeit", "kind_default": "Standard",
+        "weekdays": ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"),
+        "proposal_title": "Vorschlag (du entscheidest)",
+        "proposal_capacity": "P{id}: Frist {due} reicht nicht, Vorschlag: {day}",
+        "proposal_overdue": "P{id}: überfällig (Frist {due}), frühester freier Tag: {day}",
+        "proposal_none": "P{id}: Frist {due}, kein freier Tag in {days} Tagen",
+        "proposal_too_big": "P{id}: {n} min passen in keinen Tag, bitte aufteilen",
+        "question": "P{id}: ist das eingetreten - {condition}? ({text})",
     },
 }
 
@@ -1053,7 +1112,8 @@ class FocusService:
         another person's list needs the person's approval. Unknown or invisible items count
         as not own, so the asking path gives the usual "no item" answer.
         """
-        if cmd.kind in ("show", "usage", "wait_usage", "carry_usage", "point_show", "point_usage"):
+        if cmd.kind in ("show", "usage", "wait_usage", "carry_usage", "point_show", "point_usage",
+                        "zeit_show", "zeit_usage", "zeit_set", "zeit_clear"):
             return True
         if cmd.kind in ("add", "review", "good_day", "carry"):
             return True  # never names another owner; reviews are the person's own; carry-over takes own and shared
@@ -1079,8 +1139,11 @@ class FocusService:
         try:
             audit.record_change(self.store.path.parent, person=self.person.id,
                                 actor="assistant" if source == AGENT_SOURCE else "person",
-                                area="point" if (target or "").startswith("point:") else "focus",
-                                op=op.removeprefix("point_"), target=target or None, now=self.store.clock())
+                                area="availability" if target == "availability"
+                                else "point" if (target or "").startswith("point:") else "focus",
+                                op=op.removeprefix("point_").removeprefix("zeit_"),
+                                target=None if target == "availability" else (target or None),
+                                now=self.store.clock())
         except OSError as exc:
             log.warning("audit log write failed for a focus change: %s", type(exc).__name__)  # T-28
 
@@ -1097,6 +1160,8 @@ class FocusService:
             return t[cmd.kind], None
         if cmd.kind.startswith("point_"):
             return self._run_point(cmd, source)
+        if cmd.kind.startswith("zeit_"):
+            return self._run_zeit(cmd)
         if cmd.kind == "wait":
             until = parse_until(cmd.until, self._today()) if cmd.until else None
             item = store.set_waiting(person, cmd.item_id, cmd.arg, until)
@@ -1162,6 +1227,75 @@ class FocusService:
         point = store.drop_point(person, cmd.item_id, src)
         return t["point_dropped"].format(id=point.id, text=point.text), f"point:{point.id}"
 
+    def _run_zeit(self, cmd: FocusCommand) -> tuple[str, str | None]:
+        """"/zeit": the plan of the next 7 days; set or delete an exception of the availability (the person's input only)."""
+        t, state_dir = self.t, self.store.path.parent
+        if cmd.kind == "zeit_usage":
+            return t["zeit_usage"], None
+        if cmd.kind == "zeit_show":
+            return self._zeit_text(), None
+        today = self._today()
+        start = parse_until(cmd.until, today)
+        end = parse_until(cmd.end, today) if cmd.end else start
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if last < first:
+            raise FocusError(t["zeit_usage"])
+        span = self._date_text(start) + (f"–{self._date_text(end)}" if end != start else "")
+        try:
+            if cmd.kind == "zeit_set":
+                new = availability.update(state_dir, lambda av: steward.with_exception(av, first, last, cmd.arg))
+                return t["zeit_set"].format(span=span, kind=t["kind_" + cmd.arg],
+                                            minutes=new.minutes_on(first)), "availability"
+            removed = [0]
+
+            def drop(av: steward.Availability) -> steward.Availability:
+                new_av, removed[0] = steward.without_exception(av, first, last)
+                return new_av
+            current, _ = availability.load(state_dir)
+            if steward.without_exception(current, first, last)[1] == 0:
+                return t["zeit_clear_none"].format(span=span), None
+            availability.update(state_dir, drop)
+            return t["zeit_cleared"].format(span=span, n=removed[0]), "availability"
+        except ValueError as exc:
+            raise FocusError(str(exc)) from None
+        except OSError:
+            raise FocusError(t["zeit_not_saved"]) from None
+
+    def _plan(self) -> tuple[steward.Plan, steward.Availability, str | None]:
+        av, hint = availability.load(self.store.path.parent)
+        points = self.store.points(self.person, limit=500)
+        return steward.plan_full(points, av, self._today()), av, hint
+
+    def _proposal_line(self, proposal: steward.Proposal) -> str:
+        t, p = self.t, proposal.point
+        due = self._date_text(proposal.due) if proposal.due else ""
+        if proposal.reason == "too_big":
+            return t["proposal_too_big"].format(id=p.id, n=p.minutes)
+        if proposal.suggested is None:
+            return t["proposal_none"].format(id=p.id, due=due, days=steward.HORIZON_DAYS)
+        key = "proposal_overdue" if proposal.reason == "overdue" else "proposal_capacity"
+        return t[key].format(id=p.id, due=due, day=self._date_text(proposal.suggested))
+
+    def _zeit_text(self) -> str:
+        t, today = self.t, self._today()
+        plan, av, hint = self._plan()
+        lines = [t["zeit_title"]]
+        if hint:
+            lines.append(f"  ⚠ {t['zeit_invalid']}")
+        for offset in range(7):
+            day = today + timedelta(days=offset)
+            kind = av.kind_on(day)
+            minutes = av.minutes_on(day)
+            head = (f"  {t['weekdays'][day.weekday()]} {self._date_text(day.isoformat())} · "
+                    f"{t['kind_' + kind] if kind else t['kind_default']} · {minutes} min")
+            lines.append(head + (f" · {t['zeit_nothing_new']}" if minutes == 0 else ""))
+            for number, block in enumerate(plan.days.get(day.isoformat(), []), 1):
+                text = " · ".join(f"P{p.id} {p.text} ({p.minutes} min)" for p in block.points)
+                lines.append(f"    {t['zeit_block'].format(n=number)}: {text}")
+        lines += [f"  ? {t['proposal_title']}: {self._proposal_line(p)}" for p in plan.proposals]
+        lines += [f"  ? {t['question'].format(id=p.id, condition=p.condition, text=p.text)}" for p in plan.questions]
+        return "\n".join(lines)
+
     def _point_text(self, point: Point) -> str:
         t = self.t
         parts = [f"P{point.id} {point.text}"]
@@ -1178,6 +1312,10 @@ class FocusService:
         lines = [self.t["points_title"]]
         lines += [f"  · {self._point_text(p)}" + (" 🔒" if p.visibility == "private" else "") for p in points] \
             or [f"  {self.t['points_empty']}"]
+        try:  # the deadline proposals are only shown; a failing plan never breaks the list
+            lines += [f"  ? {self.t['proposal_title']}: {self._proposal_line(p)}" for p in self._plan()[0].proposals]
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            pass
         return "\n".join(lines)
 
     def points_brief_line(self) -> str:

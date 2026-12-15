@@ -256,6 +256,19 @@ default. They are listed overdue first, then by date, then by age; the morning b
 the evening update counts them. Text from mail or imports can only park a suggestion; it never changes, closes
 or moves a point, and the assistant tool has no point operation yet. No model is involved.
 
+The working plan (steward, stage V2) spreads the open points over the coming days, without a model. A day has a
+time budget by type (`frei` 60 min, `arbeit` 20 min, `wenig` 0 min; weekday defaults and the numbers can be changed
+in `state_dir/availability.json`, 0600, strictly validated; a broken file means the default plan plus a hint).
+At most two tasks of 30 minutes or more per day, small points are bundled, a block holds at most three points,
+oldest first. A deadline is a latest date; what does not fit before it is never moved silently: `/zeit` and
+`/punkte` show a proposal ("deadline X is not enough, suggested: Y") and you decide.
+
+```
+/zeit                              # the plan of the next 7 days, proposals, open conditions as questions
+/zeit 24.12. bis 26.12. wenig      # an exception for a day or a range: frei | arbeit | wenig
+/zeit löschen 24.12. bis 26.12.    # remove exactly that exception
+```
+
 A waiting item stays on the list and still counts toward the limit of three. The focus view, the morning
 brief and the evening update show it with its date; once the date has passed it is marked as overdue.
 In the evening update the open focus items of today (or earlier) move to the next day, nothing is deleted,
