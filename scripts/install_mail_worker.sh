@@ -10,10 +10,20 @@
 #   sudo scripts/install_mail_worker.sh unlock        allow sending again after too many wrong send codes (else after 24 h)
 #   sudo scripts/install_mail_worker.sh check         show what is in place, change nothing
 #   sudo scripts/install_mail_worker.sh remove        stop the service, remove units and copy (keeps config and user)
+#   scripts/install_mail_worker.sh names              print every name and path this run would use (no root needed)
+#
+# A further instance on the same host (PA_INSTANCE=<name> for its serve) gets its own user, directories, socket
+# and units: put `--instance NAME` (or the variable PA_INSTANCE) before the command. Without it everything is as
+# before. The names come from the instance name only (pa-mail-NAME, /etc/personal-agent-NAME, ...), this script
+# never touches the units, files or user of another instance.
+#
+#   sudo scripts/install_mail_worker.sh --instance marina install
 #
 # Run `install` again after every update of the mail modules: the running worker is always the copy.
 set -eu
 umask 077
+LC_ALL=C
+export LC_ALL
 
 WORKER_USER=pa-mail
 OPT=/opt/personal-agent
@@ -30,11 +40,38 @@ MODULES="__init__.py mail_worker.py mailconfig.py mailparse.py textsafe.py"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$REPO/src/personal_agent"
 CALLER="${SUDO_USER:-}"
+LABEL=""
 
 die() {
     echo "install_mail_worker: $*" >&2
     exit 1
 }
+
+INSTANCE="${PA_INSTANCE:-}"
+if [ "${1:-}" = "--instance" ]; then
+    [ $# -ge 2 ] || die "usage: --instance NAME COMMAND"
+    INSTANCE="$2"
+    shift 2
+fi
+# The same rule as mailconfig.INSTANCE_RE: 1-24 of a-z 0-9 -, starts with a letter, no trailing hyphen.
+case "$INSTANCE" in
+    "") ;;
+    *[!a-z0-9-]*|[!a-z]*|*-) die "the instance name must be lowercase letters, digits and hyphens, start with a letter and not end with a hyphen" ;;
+    *) [ "${#INSTANCE}" -le 24 ] || die "the instance name has at most 24 characters" ;;
+esac
+if [ -n "$INSTANCE" ]; then
+    # Every name only appends -NAME to the fixed prefix (mailconfig.worker_paths derives the same).
+    WORKER_USER="$WORKER_USER-$INSTANCE"
+    OPT="$OPT-$INSTANCE"
+    PKG="$OPT/personal_agent"
+    ETC="$ETC-$INSTANCE"
+    STATE="$STATE-$INSTANCE"
+    SOCKET_UNIT="personal-agent-mail-$INSTANCE.socket"
+    SERVICE_UNIT="personal-agent-mail-$INSTANCE@.service"
+    SOCKET="/run/personal-agent-mail-$INSTANCE/worker.sock"
+    OLD_SUDOERS=  # the sudo rule of the first version belongs to the first instance only
+    LABEL=" ($INSTANCE)"
+fi
 
 need_root() {
     [ "$(id -u)" -eq 0 ] || die "run it with sudo"
@@ -65,7 +102,7 @@ write_units() {
     cat >"$UNITS/$SOCKET_UNIT.new" <<EOF
 # personal-agent: one mail worker per connection, only $CALLER may connect (written by install_mail_worker.sh)
 [Unit]
-Description=personal-agent mail worker socket
+Description=personal-agent mail worker socket$LABEL
 
 [Socket]
 ListenStream=$SOCKET
@@ -81,7 +118,7 @@ EOF
     cat >"$UNITS/$SERVICE_UNIT.new" <<EOF
 # personal-agent: the mail worker for one request, as $WORKER_USER (written by install_mail_worker.sh)
 [Unit]
-Description=personal-agent mail worker (one request)
+Description=personal-agent mail worker (one request)$LABEL
 CollectMode=inactive-or-failed
 
 [Service]
@@ -124,6 +161,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 EOF
+    if [ -n "$INSTANCE" ]; then  # the worker picks its own user, config and state from this (mail_worker.INSTANCE_ENV)
+        echo "Environment=PA_INSTANCE=$INSTANCE" >>"$UNITS/$SERVICE_UNIT.new"
+    fi
     chmod 0644 "$UNITS/$SOCKET_UNIT.new" "$UNITS/$SERVICE_UNIT.new"
     mv "$UNITS/$SOCKET_UNIT.new" "$UNITS/$SOCKET_UNIT"
     mv "$UNITS/$SERVICE_UNIT.new" "$UNITS/$SERVICE_UNIT"
@@ -238,12 +278,19 @@ cmd_remove() {
     echo "removed the worker service and $PKG; kept $ETC, $STATE and the user $WORKER_USER"
 }
 
+cmd_names() {
+    for name in INSTANCE WORKER_USER OPT PKG ETC STATE SOCKET SOCKET_UNIT SERVICE_UNIT; do
+        eval "printf '%s=%s\\n' $name \"\$$name\""
+    done
+}
+
 case "${1:-}" in
+    names) cmd_names ;;
     install) cmd_install ;;
     config) shift; cmd_config "$@" ;;
     set-code) cmd_set_code ;;
     unlock) cmd_unlock ;;
     check) cmd_check ;;
     remove) cmd_remove ;;
-    *) die "usage: sudo $0 install|config FILE|set-code|unlock|check|remove" ;;
+    *) die "usage: sudo $0 [--instance NAME] install|config FILE|set-code|unlock|check|remove|names" ;;
 esac

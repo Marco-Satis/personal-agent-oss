@@ -890,6 +890,43 @@ it at `/etc/personal-agent/pa_mail.json`. Run `install` again after every update
 always runs the copy. `remove` stops the service and deletes the units and the copy, and keeps `/etc`, the state
 folder and the user.
 
+#### Several instances on one host
+
+A further instance sets `PA_INSTANCE=<name>` (1-24 characters of `a-z`, `0-9` and `-`, starting with a letter,
+not ending with a hyphen; only from the process environment, never from the app or `settings.json`). The name
+selects every name of its own worker, and nothing else: the user `pa-mail-<name>`, `/etc/personal-agent-<name>`
+(config and send code), `/var/lib/personal-agent-mail-<name>`, `/opt/personal-agent-<name>` (the root-owned
+copy), the socket `/run/personal-agent-mail-<name>/worker.sock` and the units `personal-agent-mail-<name>.socket`
+and `personal-agent-mail-<name>@.service`. All of it comes from `mailconfig.worker_paths()`, and the install
+script derives the same names (a test compares them), so two instances never share a user, a file, a socket or a
+unit. Without `PA_INSTANCE` the names are the ones above, unchanged.
+
+```bash
+scripts/install_mail_worker.sh --instance marina names     # print the names, change nothing
+sudo scripts/install_mail_worker.sh --instance marina install
+sudo scripts/install_mail_worker.sh --instance marina config FILE
+sudo scripts/install_mail_worker.sh --instance marina set-code
+```
+
+The script never touches the units, files or user of another instance (`--instance` or the variable
+`PA_INSTANCE` goes before the command). Note that the socket and the send code belong to the user that ran
+`sudo`: two instances run by the same operating-system user can still connect to each other's worker socket (the
+config and the send code stay apart). Give a person who must be fully separate their own operating-system user.
+
+`deploy/systemd/*.in` are templates (placeholders only, no values) for the other services of one instance:
+`serve`, the watcher with its 5-minute timer, the daily backup and the weekly restore probe. Fill them in with
+`sed` and install them as user units named `personal-agent-<role>-<instance>`:
+
+```bash
+for f in deploy/systemd/*.in; do
+  sed -e 's|@INSTANCE@|marina|g' -e "s|@REPO@|$PWD|g" -e 's|@STATE_DIR@|/srv/pa/marina/state|g' \
+      -e 's|@ENV_FILE@|/srv/pa/marina/env|g' -e 's|@PORT@|8801|g' -e 's|@WEB_PORT@|8802|g' "$f" \
+      > ~/.config/systemd/user/"$(basename "${f%.in}" | sed 's/^personal-agent-\([a-z]*\)\./personal-agent-\1-marina./')"
+done
+```
+
+The ports must differ per instance, and `ENV_FILE` is a 0600 file that only you can read.
+
 ### Mail for your Claude sessions (MCP)
 
 `pa-mail` is a stdio MCP server for your own Claude Code sessions: `mail_list` and `mail_search` (the

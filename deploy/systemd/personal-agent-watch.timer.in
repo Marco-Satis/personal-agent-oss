@@ -1,0 +1,11 @@
+# Every 5 minutes, as the running installation does (README, "Watcher"). Placeholders: see personal-agent-serve.service.in.
+[Unit]
+Description=Personal Agent watcher every 5 minutes - instance @INSTANCE@
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=personal-agent-watch-@INSTANCE@.service
+
+[Install]
+WantedBy=timers.target

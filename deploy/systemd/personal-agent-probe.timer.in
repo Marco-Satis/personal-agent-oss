@@ -1,0 +1,11 @@
+# Sundays 04:20, as the running installation does. Placeholders: see personal-agent-serve.service.in.
+[Unit]
+Description=Personal Agent restore probe weekly - instance @INSTANCE@
+
+[Timer]
+OnCalendar=Sun *-*-* 04:20:00
+Persistent=yes
+Unit=personal-agent-probe-@INSTANCE@.service
+
+[Install]
+WantedBy=timers.target

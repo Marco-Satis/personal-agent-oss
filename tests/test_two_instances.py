@@ -437,15 +437,17 @@ def test_module_level_state_is_not_keyed_by_instance_but_holds_no_instance_data(
     assert one.state_dir != two.state_dir and _ENVIRON.get() is None
 
 
-def test_the_hardened_mail_worker_is_one_per_machine(tmp_path):
-    """Finding: with PA_MAIL_WORKER_SERVICE=on every instance gets the same system config, socket and worker state.
+def test_the_hardened_mail_worker_is_one_per_instance(tmp_path):
+    """Finding (MB630) closed by M1/B1: with PA_MAIL_WORKER_SERVICE=on a further instance names itself with
+    PA_INSTANCE and gets its own system config, socket, worker state and user (mailconfig.worker_paths)."""
+    from personal_agent.mailconfig import worker_paths
 
-    Two clients on one machine cannot both use it (their mail passwords would sit in one file, readable by one
-    worker user). A second instance uses the worker without the service (own user, no sending) or its own units."""
-    def env(name):
-        return {"PA_STATE_DIR": str(tmp_path / name), "PA_MODULES": "mail", "PA_MAIL_WORKER_SERVICE": "on"}
+    def env(name, instance):
+        return {"PA_STATE_DIR": str(tmp_path / name), "PA_MODULES": "mail", "PA_MAIL_WORKER_SERVICE": "on",
+                "PA_INSTANCE": instance}
 
-    a, b = Config.from_env(env("a")), Config.from_env(env("b"))
-    if a.mail_config == b.mail_config:
-        pytest.xfail(f"Befund: mail_worker_service teilt {a.mail_config}, Socket und Worker-State "
-                     "(mailconfig.SYSTEM_CONFIG/WORKER_SOCKET/WORKER_STATE_DIR fest verdrahtet)")
+    a, b = Config.from_env(env("a", "")), Config.from_env(env("b", "marina"))
+    assert a.mail_config != b.mail_config
+    pa, pb = worker_paths(a.instance), worker_paths(b.instance)
+    assert {pa.socket, pa.state_dir, pa.send_code_file} .isdisjoint({pb.socket, pb.state_dir, pb.send_code_file})
+    assert pa.user != pb.user

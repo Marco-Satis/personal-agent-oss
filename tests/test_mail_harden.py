@@ -50,6 +50,7 @@ from personal_agent.mailconfig import (
     file_problem,
     parse_connector_config,
 )
+from personal_agent.mailconfig import worker_paths as real_paths
 
 SECRET = b"12345678901234567890"  # the RFC 6238 test secret (appendix B, SHA-1)
 NOW = 1_700_000_000.0
@@ -399,7 +400,7 @@ def rendered_units(directory, uid="1001"):
     """The two unit files exactly as `install` writes them, with sample values."""
     text = SCRIPT.read_text()
     values = {"CALLER": "someone", "WORKER_USER": WORKER_USER, "SOCKET": str(WORKER_SOCKET), "PY": SYSTEM_PYTHON,
-              "PKG": str(INSTALLED_WORKER.parent), "STATE": str(WORKER_STATE_DIR), "1": uid}
+              "PKG": str(INSTALLED_WORKER.parent), "STATE": str(WORKER_STATE_DIR), "1": uid, "LABEL": ""}
     names = {"SOCKET_UNIT": "personal-agent-mail.socket", "SERVICE_UNIT": "personal-agent-mail@.service"}
     paths = []
     for var, body in re.findall(r'cat >"\$UNITS/\$(\w+)\.new" <<EOF\n(.*?)\nEOF\n', text, re.S):
@@ -631,24 +632,28 @@ def test_the_switch_is_off_by_default(base_config):
 def test_worker_problem_names_what_is_missing(base_config, tmp_path, monkeypatch):
     base_config.setenv("PA_MAIL_WORKER_SERVICE", "on")
     config = Config.from_env()
-    monkeypatch.setattr(mail_mod, "worker_uid", lambda: None)
+    monkeypatch.setattr(mail_mod, "worker_uid", lambda user=WORKER_USER: None)
     assert WORKER_USER in worker_problem(config)
-    monkeypatch.setattr(mail_mod, "worker_uid", lambda: os.getuid())
-    monkeypatch.setattr(mail_mod, "INSTALLED_WORKER", tmp_path / "missing.py")
+    monkeypatch.setattr(mail_mod, "worker_uid", lambda user=WORKER_USER: os.getuid())
+
+    def use(installed, sock):  # the worker paths of the first instance, pointed at test files
+        monkeypatch.setattr(mail_mod, "worker_paths", lambda instance="": dataclasses.replace(
+            real_paths(instance), installed_worker=installed, socket=sock))
+
+    use(tmp_path / "missing.py", WORKER_SOCKET)
     assert "install_mail_worker.sh" in worker_problem(config)
     installed = tmp_path / "mail_worker.py"
     installed.write_text("")
     conn = tmp_path / "pa_mail.json"
     conn.write_text("{}")
     conn.chmod(0o600)
-    monkeypatch.setattr(mail_mod, "INSTALLED_WORKER", installed)
-    monkeypatch.setattr(mail_mod, "WORKER_SOCKET", tmp_path / "missing.sock")
+    use(installed, tmp_path / "missing.sock")
     assert "not running" in worker_problem(dataclasses.replace(config, mail_config=conn))
     listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     short = Path(tempfile.mkdtemp(prefix="pa-", dir="/tmp"))
     try:
         listening.bind(str(short / "w.sock"))
-        monkeypatch.setattr(mail_mod, "WORKER_SOCKET", short / "w.sock")
+        use(installed, short / "w.sock")
         assert worker_problem(dataclasses.replace(config, mail_config=conn)) is None
     finally:
         listening.close()

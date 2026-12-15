@@ -595,6 +595,18 @@ servers. Discord keeps counts by default.
 - One state folder, one `serve`: the process holds an exclusive lock on `run/instance.lock` and requires
   `PA_STATE_DIR` to be set explicitly, so two instances never share accounts and sessions by accident.
   `backup restore --to <folder>` moves an instance by restoring an archive into a new or empty, unused folder.
+- Several instances on one host: `PA_INSTANCE` (process environment only, never editable in the app) names an
+  instance. A single function (`mailconfig.worker_paths`) derives its hardened mail worker's user, config, send
+  code, state, root-owned copy, socket and systemd units by appending `-<name>` to fixed prefixes, so the names
+  of two instances never collide and a name cannot carry a path separator. The install script derives the same
+  names and never touches the units of another instance; unit templates for `serve`, the watcher, the backup and
+  the restore probe live in `deploy/systemd/` (placeholders only). The people of one instance share one
+  operating-system user unless that user differs: a worker socket is protected by that user.
+- Connections are building blocks: the connections page is fed by a small registry (`connections.py`: kind,
+  permission, a read-only state function). Mail is the first entry; a new kind (calendar, an accounting connector)
+  is one `register(...)` call and appears on `/api/system` under `connections` without a change to the core.
+  A state function returns names, fixed state words and times only, and the registry has no write path:
+  a secret never passes through the web process.
 - Telegram needs no inbound port: `serve` polls `api.telegram.org` over outbound HTTPS (3g).
 
 ### 6. Secrets

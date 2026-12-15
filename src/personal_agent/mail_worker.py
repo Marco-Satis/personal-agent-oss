@@ -93,9 +93,6 @@ except ImportError:  # pragma: no cover - not Linux
 
 from personal_agent.mailconfig import (  # noqa: E402
     ADDRESS_RE,
-    SEND_CODE_FILE,
-    SYSTEM_CONFIG,
-    WORKER_STATE_DIR,
     WORKER_USER,
     ConnectorConfig,
     MailAccount,
@@ -104,6 +101,7 @@ from personal_agent.mailconfig import (  # noqa: E402
     load_connector_config,
     quote_astring,
     quote_mailbox,
+    worker_paths,
 )
 from personal_agent.mailparse import (  # noqa: E402
     MESSAGE_ID_RE,
@@ -448,17 +446,18 @@ class SendCode:
             raise WorkerFailure("send_disabled") from None
 
 
-def system_mode() -> bool:
+def system_mode(user: str = WORKER_USER) -> bool:
     """True when this process runs as the worker's own system user (the hardened setup, started by its service)."""
     try:
         import pwd
 
-        return pwd.getpwuid(os.getuid()).pw_name == WORKER_USER
+        return pwd.getpwuid(os.getuid()).pw_name == user
     except (ImportError, KeyError, AttributeError):
         return False
 
 
 PEER_UID_ENV = "PA_MAIL_PEER_UID"  # set by the service unit: the one user that may talk to the worker
+INSTANCE_ENV = "PA_INSTANCE"  # set by the unit of a further instance: selects its user, config and state
 
 
 def peer_problem(fd: int = 0) -> str | None:
@@ -1915,7 +1914,7 @@ def main(argv: list[str] | None = None) -> int:
 
     Run as the worker's own system user (the hardened setup: its service starts it with stdin and stdout on the
     connection), it answers only the agreed peer (exit 1 without a byte otherwise), reads the config from
-    SYSTEM_CONFIG, ignores PA_MAIL_CONFIG, and only then can `send` (with the send code).
+    the system config of its instance (PA_INSTANCE, set by the unit), ignores PA_MAIL_CONFIG, and only then can `send` (with the send code).
     `new-code` as the only argument sets up a new send code instead (the install script)."""
     args = argv or []
     if args == ["new-code"]:
@@ -1939,8 +1938,11 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, UnicodeDecodeError):
                 raise WorkerFailure("bad_request") from None
             arm_alarm(request)
-            system = system_mode()
-            path = str(SYSTEM_CONFIG) if system else os.environ.get("PA_MAIL_CONFIG", "")
+            # The unit (not the caller) sets PA_INSTANCE, and system mode also needs this process to run as that
+            # instance's own user: the variable cannot point a worker at the files of another instance.
+            paths = worker_paths(os.environ.get(INSTANCE_ENV, ""))
+            system = system_mode(paths.user)
+            path = str(paths.system_config) if system else os.environ.get("PA_MAIL_CONFIG", "")
             if not path or not os.path.isabs(path):
                 raise WorkerFailure("config")
             try:
@@ -1949,7 +1951,7 @@ def main(argv: list[str] | None = None) -> int:
                 # Key paths only (never a value): safe to show the person.
                 response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": "config", "detail": str(exc)}]}
             else:
-                send_pin = SendCode(SEND_CODE_FILE, WORKER_STATE_DIR) if system else None
+                send_pin = SendCode(paths.send_code_file, paths.state_dir) if system else None
                 response = handle(request, config, time.monotonic(), send_pin=send_pin)
     except WorkerFailure as exc:
         response = {"protocol": PROTOCOL, "ok": False, "errors": [{"code": exc.code}]}

@@ -49,11 +49,9 @@ from typing import TYPE_CHECKING, Callable, Iterator, Mapping
 
 from .mailconfig import (
     ADDRESS_RE,
-    INSTALLED_WORKER,
     NAME_RE,
-    WORKER_SOCKET,
-    WORKER_USER,
     file_problem,
+    worker_paths,
     worker_uid,
 )
 from .mailparse import SIGNAL_CODES, SIGNAL_TEXTS, clean_block, clean_line, display_subject, domain_of, \
@@ -421,19 +419,20 @@ def worker_problem(config: "Config") -> str | None:
         return "mail is not configured (PA_MAIL_CONFIG)"
     if not config.mail_worker_service:
         return file_problem(config.mail_config)
-    owner = worker_uid()
+    paths = worker_paths(config.instance)
+    owner = worker_uid(paths.user)
     if owner is None:
-        return f"the mail worker user {WORKER_USER} does not exist (see the hardened setup in the README)"
-    if not os.path.isfile(INSTALLED_WORKER) or not _is_socket(WORKER_SOCKET):
+        return f"the mail worker user {paths.user} does not exist (see the hardened setup in the README)"
+    if not os.path.isfile(paths.installed_worker) or not _is_socket(paths.socket):
         return "the mail worker service is not installed or not running (sudo scripts/install_mail_worker.sh install)"
-    return file_problem(config.mail_config, owner=owner)
+    return file_problem(config.mail_config, owner=owner, user=paths.user)
 
 
 def worker_client(config: "Config") -> WorkerClient:
     """The worker client for this configuration (through the worker service in the hardened setup)."""
     assert config.mail_config is not None
     return WorkerClient(config.mail_config, config.mail_timeout_s, run_dir=config.state_dir / "run",
-                        socket_path=WORKER_SOCKET if config.mail_worker_service else None)
+                        socket_path=worker_paths(config.instance).socket if config.mail_worker_service else None)
 
 
 def _kill_group(proc: subprocess.Popen) -> None:

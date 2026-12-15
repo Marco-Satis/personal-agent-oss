@@ -47,7 +47,7 @@ from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
 )
-from .. import roadmap
+from .. import connections, roadmap
 from .. import settings as layers
 from .. import watch
 from ..roles import allowed, may_see_approval
@@ -662,17 +662,7 @@ class WebHandler(Handler):
 
     def _mail_view(self) -> dict | None:
         """States of the mail connections (names, state words, times), or None for a role without mail.read."""
-        if not allowed(self._role(), "mail.read"):
-            return None
-        config = self.agent.config
-        service = self.web.mail_service(config) if "mail" in config.modules else None
-        if service is None:
-            return {"configured": False, "available": False, "poll": False, "accounts": []}
-        try:
-            return service.connection_view()
-        except Exception as exc:  # noqa: BLE001 - a broken mail state never takes the system page down
-            log.warning("mail state unavailable: %s", type(exc).__name__)
-            return {"configured": True, "available": False, "poll": False, "accounts": []}
+        return connections.view("mail", self.agent.config, self.web, lambda p: allowed(self._role(), p))
 
     def _web_mail_accounts(self, params: dict, query: str, body: bytes) -> None:
         """GET: the state of each mail connection. Adding or removing an account is deliberately not offered here:
@@ -685,8 +675,10 @@ class WebHandler(Handler):
 
     def _web_system(self, params: dict, query: str, body: bytes) -> None:
         config = self.agent.config
+        blocks = connections.collect(config, self.web, lambda p: allowed(self._role(), p))  # one block per kind
         self._json(200, {"modules": list(config.modules), "access_mode": config.access_mode, "language": config.language,
-                         "mail": self._mail_view(),  # states and times of the connections, never an address
+                         "mail": blocks.get("mail"),  # states and times of the connections, never an address
+                         "connections": blocks,
                          "approvals": self.agent.approvals is not None, "telegram": bool(config.telegram_token),
                          "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time,
                          "health": watch.status(config, now=time.time()),  # states and times only, no paths

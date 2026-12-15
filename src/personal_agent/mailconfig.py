@@ -50,12 +50,65 @@ FILE_PROBLEM = "the mail config file must be a regular 0600 file owned by you"
 # The hardened setup (PA_MAIL_WORKER_SERVICE=on): systemd starts the worker from a root-owned copy as its own
 # system user, once per connection to WORKER_SOCKET, so no process of the person's own user can read the
 # passwords or the send code, and the caller needs no sudo (serve keeps NoNewPrivileges).
-WORKER_USER = "pa-mail"
-SYSTEM_CONFIG = Path("/etc/personal-agent/pa_mail.json")  # owned by WORKER_USER, 0600, in a 0755 root directory
-SEND_CODE_FILE = Path("/etc/personal-agent/send-code")  # the send code's TOTP secret, owned by WORKER_USER, 0600
-WORKER_STATE_DIR = Path("/var/lib/personal-agent-mail")  # WORKER_USER, 0700: wrong send codes, last step
-INSTALLED_WORKER = Path("/opt/personal-agent/personal_agent/mail_worker.py")  # root-owned copy of the package
-WORKER_SOCKET = Path("/run/personal-agent-mail/worker.sock")  # the service's socket: the person's user only, 0600
+# One place derives every name and path of a worker from the instance name (PA_INSTANCE); the first instance
+# (empty name) keeps the names of the first install, so a running installation is unchanged. Names of another
+# instance only ever append "-<instance>" to a fixed prefix: the mapping is injective, so two instances never
+# share a user, a file, a socket or a unit, and the validated name cannot carry a path separator or "..".
+INSTANCE_RE = re.compile(r"[a-z](?:[a-z0-9-]{0,22}[a-z0-9])?")  # 1-24 chars; "pa-mail-" + 24 fits a 32 char login
+
+
+def check_instance(instance: str) -> str:
+    """The instance name if it is empty (the first instance) or well formed; ValueError otherwise."""
+    if instance and not INSTANCE_RE.fullmatch(instance):
+        raise ValueError("PA_INSTANCE must be 1-24 lowercase letters, digits or hyphens, start with a letter "
+                         "and not end with a hyphen")
+    return instance
+
+
+@dataclass(frozen=True)
+class WorkerPaths:
+    """Every name and path of one hardened mail worker (scripts/install_mail_worker.sh derives the same)."""
+
+    instance: str
+    user: str                  # system user of the worker
+    etc_dir: Path              # root-owned 0755 directory with the config and the send code
+    system_config: Path        # the connector file, owned by user, 0600
+    send_code_file: Path       # the send code's TOTP secret, owned by user, 0600
+    state_dir: Path            # user, 0700: wrong send codes, last step
+    opt_dir: Path              # root-owned copy of the package lives below
+    installed_worker: Path
+    socket: Path               # the service's socket: the person's user only, 0600
+    socket_unit: str
+    service_unit: str
+
+
+def worker_paths(instance: str = "") -> WorkerPaths:
+    """The names and paths of the worker of `instance` ("" = the first instance, the historic names)."""
+    suffix = f"-{check_instance(instance)}" if instance else ""
+    opt = Path(f"/opt/personal-agent{suffix}")
+    etc = Path(f"/etc/personal-agent{suffix}")
+    return WorkerPaths(
+        instance=instance,
+        user=f"pa-mail{suffix}",
+        etc_dir=etc,
+        system_config=etc / "pa_mail.json",
+        send_code_file=etc / "send-code",
+        state_dir=Path(f"/var/lib/personal-agent-mail{suffix}"),
+        opt_dir=opt,
+        installed_worker=opt / "personal_agent" / "mail_worker.py",
+        socket=Path(f"/run/personal-agent-mail{suffix}/worker.sock"),
+        socket_unit=f"personal-agent-mail{suffix}.socket",
+        service_unit=f"personal-agent-mail{suffix}@.service",
+    )
+
+
+_FIRST = worker_paths("")
+WORKER_USER = _FIRST.user
+SYSTEM_CONFIG = _FIRST.system_config
+SEND_CODE_FILE = _FIRST.send_code_file
+WORKER_STATE_DIR = _FIRST.state_dir
+INSTALLED_WORKER = _FIRST.installed_worker
+WORKER_SOCKET = _FIRST.socket
 SYSTEM_PYTHON = "/usr/bin/python3"
 
 _TOP_KEYS = frozenset(("version", "accounts", "calendars"))
@@ -120,7 +173,7 @@ class ConnectorConfig:
 # --- parent side: the directory entry only ------------------------------------------
 
 
-def file_problem(path: Path | None, owner: int | None = None) -> str | None:
+def file_problem(path: Path | None, owner: int | None = None, user: str = WORKER_USER) -> str | None:
     """Why the config file cannot be used, from lstat alone (the file is never opened). owner is the uid the
     file must belong to: this process's user by default, the worker's own user in the hardened setup."""
     if path is None:
@@ -135,7 +188,7 @@ def file_problem(path: Path | None, owner: int | None = None) -> str | None:
         return FILE_PROBLEM
     if owner is not None:
         if info.st_uid != owner:
-            return f"the mail config file must belong to the user {WORKER_USER}"
+            return f"the mail config file must belong to the user {user}"
     elif hasattr(os, "getuid") and info.st_uid != os.getuid():
         return FILE_PROBLEM
     if info.st_mode & 0o077:
@@ -405,17 +458,17 @@ __all__ = [
     "MAX_FOLDERS", "MailAccount", "MailConfigError", "NAME_RE", "file_problem", "imap_utf7",
     "load_connector_config", "normalise_calendar_url", "parse_connector_config", "quote_astring", "quote_mailbox",
     "INSTALLED_WORKER", "SEND_CODE_FILE", "SYSTEM_CONFIG", "SYSTEM_PYTHON", "WORKER_SOCKET", "WORKER_STATE_DIR",
-    "WORKER_USER", "worker_uid",
+    "WORKER_USER", "worker_uid", "INSTANCE_RE", "WorkerPaths", "check_instance", "worker_paths",
 ]
 
 
-def worker_uid() -> int | None:
+def worker_uid(user: str = WORKER_USER) -> int | None:
     """The uid of the worker's own system user, or None when it does not exist (or on a system without pwd)."""
     try:
         import pwd
     except ImportError:
         return None
     try:
-        return pwd.getpwnam(WORKER_USER).pw_uid
+        return pwd.getpwnam(user).pw_uid
     except KeyError:
         return None

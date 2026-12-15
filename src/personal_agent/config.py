@@ -404,6 +404,10 @@ class Config:
     # PA_MAIL_WORKER_SERVICE: reach the mail worker through its systemd service (its own system user, root-owned
     # copy, config in /etc/personal-agent, socket in /run/personal-agent-mail): the hardened setup; sending needs it
     mail_worker_service: bool = False
+    # PA_INSTANCE: name of this instance on a shared host ("" = the first instance). It only selects the names and
+    # paths of the hardened mail worker (mailconfig.worker_paths). Process environment only: settings.EDITABLE
+    # does not list it, so the app and settings.json can never change it.
+    instance: str = ""
     approval_code: bool = False
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
@@ -599,13 +603,18 @@ class Config:
         if mail_config is not None and not mail_config.is_absolute():
             raise ConfigError("PA_MAIL_CONFIG must be an absolute path")
         mail_worker_service = _env_bool("PA_MAIL_WORKER_SERVICE", False)
-        if mail_worker_service and "mail" in modules:
-            from .mailconfig import SYSTEM_CONFIG
+        from .mailconfig import check_instance, worker_paths
 
-            if mail_config is not None and mail_config != SYSTEM_CONFIG:
-                raise ConfigError(f"with PA_MAIL_WORKER_SERVICE=on the mail config is {SYSTEM_CONFIG}: "
+        try:
+            instance = check_instance(_env("PA_INSTANCE") or "")
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        if mail_worker_service and "mail" in modules:
+            system_config = worker_paths(instance).system_config
+            if mail_config is not None and mail_config != system_config:
+                raise ConfigError(f"with PA_MAIL_WORKER_SERVICE=on the mail config is {system_config}: "
                                   "set PA_MAIL_CONFIG to it or remove PA_MAIL_CONFIG")
-            mail_config = SYSTEM_CONFIG
+            mail_config = system_config
         # Level-3 approvals ask for the authenticator code (checked by the mail worker) instead of the PIN;
         # PA_APPROVAL_CODE=off is the way back to the PIN when the worker is broken.
         approval_code = (_env_bool("PA_APPROVAL_CODE", True) and mail_worker_service and mail_config is not None)
@@ -743,6 +752,7 @@ class Config:
             mail_sort=_env_bool("PA_MAIL_SORT", False),
             mail_send=_env_bool("PA_MAIL_SEND", False),
             mail_worker_service=mail_worker_service,
+            instance=instance,
             approval_code=approval_code,
             mail_sort_days=mail_sort_days,
             mail_poll_min=mail_poll_min,
