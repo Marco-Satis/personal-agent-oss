@@ -8,6 +8,7 @@ import inspect
 import os
 import re
 import stat
+import threading
 
 import pytest
 
@@ -49,6 +50,30 @@ def svc(home, state):
 @pytest.fixture
 def rec(svc, home):
     return svc.commit_root(svc.validate_root(str(home / "Nightporch-Dateien")))
+
+
+def test_two_first_requests_on_an_environment_root_agree_on_one_root(tmp_path):
+    # The root set in the environment is registered by the first request that sees it. Two requests at once
+    # (the file screen asks for the folder and the trash together) must end with ONE root id, or the ids the
+    # first answer handed out would be unknown a moment later (404 on a folder that is there).
+    for round_ in range(12):
+        home, state = tmp_path / f"h{round_}", tmp_path / f"s{round_}"
+        home.mkdir()
+        state.mkdir()
+        service = FileService(state, home)
+        path = str(home / "Nightporch-Dateien")
+        gate, got = threading.Barrier(6), []
+
+        def ask():
+            gate.wait()
+            got.append(service.active(path).root_id)
+
+        threads = [threading.Thread(target=ask) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(got) == 6 and len(set(got)) == 1
 
 
 def put(rec, rel, data=b"x"):

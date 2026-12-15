@@ -8,6 +8,7 @@
 //   PA_E2E_CHROME      path to the chrome binary
 //                      (default ~/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome)
 //   PA_E2E_SHOTS       optional folder for screenshots (never inside the repo; default: none)
+//   PA_E2E_ONLY        files = run only the file area scenarios (D7)
 //   PA_E2E_NO_SANDBOX  set to 1 where Chromium refuses to start with its sandbox (containers)
 // If one of them is missing the run prints "E2E SKIP: ..." and exits 0. A failure exits 1.
 //
@@ -95,10 +96,10 @@ function freePort() {
   });
 }
 
-async function startHost({ locked = false, password, points = 'none' }) {
+async function startHost({ locked = false, password, points = 'none', files = false }) {
   const stateDir = mkdtempSync(join(tmpdir(), 'pa-e2e-'));
   const port = await freePort();
-  const args = [join(here, 'server.py'), '--state-dir', stateDir, '--port', String(port), ...(locked ? ['--locked'] : []), '--points', points];
+  const args = [join(here, 'server.py'), '--state-dir', stateDir, '--port', String(port), ...(locked ? ['--locked'] : []), '--points', points, ...(files ? ['--files'] : [])];
   const child = spawn('python3', args, {
     cwd: repo,
     env: { ...process.env, PYTHONPATH: join(repo, 'src'), E2E_PASSWORD: password },
@@ -408,11 +409,15 @@ async function signUp(page, host, password) {
   const secret = (await page.locator('#secret').innerText()).replace(/\s+/g, '');
   await page.locator('#newpw').fill(password);
   await page.locator('#repeat').fill(password);
-  await page.locator('#code').fill(totp(secret, nowStep()));
+  const used = nowStep();
+  await page.locator('#code').fill(totp(secret, used));
   await page.getByRole('button', { name: 'Konto einrichten' }).click();
   await heading(page, 'Wiederherstellungscodes').waitFor(T);
   await page.getByRole('button', { name: 'Ich habe die Codes gespeichert' }).click();
   await heading(page, new RegExp(USER, 'i')).waitFor(T);
+  const authenticator = new Authenticator(secret);
+  authenticator.last = used;
+  return authenticator;
 }
 
 async function pointsFlow(browser, viewport, label, how, password) {
@@ -473,18 +478,218 @@ async function pointsFlow(browser, viewport, label, how, password) {
   }
 }
 
+// --- scenario 4: the file area (D7), per viewport, against a made-up root folder ---
+
+// a valid 1x1 PNG: the upload goes through the real server, which checks the magic bytes
+const TINY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const MARKUP_NAME = '<b>fett<b> <img src=x onerror=window.__pwned=1>.txt';
+
+async function filesFlow(browser, viewport, label, password) {
+  log(`scenario files @ ${label} (${viewport.width}x${viewport.height})`);
+  const host = await startHost({ password, files: true });
+  const { context, page, problems } = await openPage(browser, viewport);
+  const phone = viewport.width < 821;
+  const rows = page.locator('ul[aria-label="Inhalt des Ordners"] > li.fc');
+  const row = (name) => rows.filter({ has: page.locator('.name', { hasText: name }) });
+  const detailsOf = (name) => page.getByRole('button', { name: `Details zu ${name}` });
+  const detail = () => page.locator('dialog.sheet'); // the name in its title may change under a rename
+  const closeDetail = async (name) => {
+    await detail().getByRole('button', { name: 'Schließen', exact: true }).click();
+    await detail().waitFor({ state: 'detached', ...T });
+  };
+  try {
+    const authenticator = await signUp(page, host, password);
+
+    await step(page, 'Dateien opens with the made-up root, names stay text', async () => {
+      await page.getByRole('navigation', { name: 'Bereiche' }).getByRole('link', { name: 'Dateien' }).click();
+      await heading(page, 'Dateien').waitFor(T);
+      await rows.first().waitFor(T);
+      ok((await rows.count()) === 5, `five entries in the root (got ${await rows.count()})`);
+      await row('Fotos').waitFor(T);
+      await row('Notizen.txt').waitFor(T);
+      ok((await row(MARKUP_NAME).count()) === 1, 'the file name made of markup is listed as text');
+      ok((await page.locator('ul[aria-label="Inhalt des Ordners"] img[src="x"], ul[aria-label="Inhalt des Ordners"] b').count()) === 0, 'no element was created from a file name');
+      ok(!(await page.evaluate(() => '__pwned' in window)), 'the handler in the file name did not run');
+      await shot(page, `${label}-dateien-wurzel`);
+    });
+
+    await step(page, 'enter a folder, thumbnails load, breadcrumbs lead back', async () => {
+      await row('Fotos').locator('button.main').click();
+      await row('Strand.png').waitFor(T);
+      ok((await rows.count()) === 2, 'two pictures in Fotos');
+      await page.waitForFunction(() => [...document.querySelectorAll('li.fc img')].every((i) => i.complete && i.naturalWidth > 0), null, T);
+      const crumbs = page.getByRole('navigation', { name: 'Pfad' });
+      await crumbs.getByRole('link', { name: /Nightporch-Dateien/ }).waitFor(T);
+      await shot(page, `${label}-dateien-ordner`);
+    });
+
+    await step(page, 'picture viewer: opens, arrow keys turn the page, Escape closes', async () => {
+      await row('Strand.png').locator('button.main').click();
+      const viewer = page.getByRole('dialog', { name: 'Bildansicht' });
+      await viewer.waitFor(T);
+      await viewer.getByText(/^\d+ von 2$/).waitFor(T);
+      const first = (await viewer.getByRole('status').innerText()).trim();
+      await page.keyboard.press('ArrowRight');
+      await sleep(200);
+      const second = (await viewer.getByRole('status').innerText()).trim();
+      ok(first !== second, `the counter changed with ArrowRight (${first} -> ${second})`);
+      ok((await viewer.locator('img').first().getAttribute('alt')) !== '', 'the picture has an alt text (its file name)');
+      await shot(page, `${label}-dateien-bild`);
+      await page.keyboard.press('Escape');
+      await viewer.waitFor({ state: 'detached', ...T });
+    });
+
+    await step(page, 'rename inline, undo brings the old name back', async () => {
+      await detailsOf('Strand.png').click();
+      const d = detail();
+      await d.waitFor(T);
+      await d.getByRole('button', { name: 'Umbenennen', exact: true }).click();
+      await d.getByLabel('Neuer Name').fill('Meer.png');
+      await d.getByRole('button', { name: 'Umbenennen', exact: true }).last().click();
+      await d.getByText('Umbenannt in „Meer.png“.').waitFor(T);
+      await shot(page, `${label}-dateien-umbenannt`);
+      await d.getByRole('button', { name: 'Rückgängig' }).click();
+      await d.getByText('Rückgängig gemacht.').waitFor(T);
+      await page.locator('dialog.sheet').getByRole('button', { name: 'Schließen', exact: true }).click();
+      await page.locator('dialog.sheet').waitFor({ state: 'detached', ...T });
+      await row('Strand.png').waitFor(T);
+      ok((await row('Meer.png').count()) === 0, 'the old name is back, the new one is gone');
+    });
+
+    await step(page, 'a second tab sees changes of the first live (files.changed)', async () => {
+      const other = await context.newPage();
+      await other.goto(`${host.origin}/app/#/dateien`);
+      await heading(other, 'Dateien').waitFor(T);
+      await other.getByRole('button', { name: 'Neuer Ordner' }).click();
+      await other.getByRole('dialog', { name: 'Neuer Ordner' }).getByRole('textbox').fill('Live-Test');
+      await other.getByRole('dialog', { name: 'Neuer Ordner' }).getByRole('button', { name: 'Anlegen' }).click();
+      await other.getByText('Ordner „Live-Test“ angelegt.').waitFor(T);
+      await other.close();
+      // the first tab is in Fotos: go to the root and check the new folder appears without a reload
+      await page.getByRole('navigation', { name: 'Pfad' }).getByRole('link', { name: /Nightporch-Dateien/ }).click();
+      await row('Live-Test').waitFor(T);
+    });
+
+    await step(page, 'upload by the picker: progress ends as "Fertig", the file is listed', async () => {
+      await row('Fotos').locator('button.main').click();
+      await row('Strand.png').waitFor(T);
+      await page.locator('input[type=file]:not([accept])').setInputFiles({ name: 'Neu.png', mimeType: 'image/png', buffer: TINY_PNG });
+      await page.locator('section.queue').getByText('Fertig').first().waitFor(T);
+      await row('Neu.png').waitFor(T);
+      await shot(page, `${label}-dateien-upload`);
+    });
+
+    await step(page, 'to the trash with the way back, restore from the trash tab', async () => {
+      await detailsOf('Neu.png').click();
+      const d = detail();
+      await d.waitFor(T);
+      await d.getByRole('button', { name: 'In den Papierkorb' }).click(); // the sheet closes, the message is on the page
+      await page.getByText('„Neu.png“ liegt im Papierkorb.').waitFor(T);
+      await d.waitFor({ state: 'detached', ...T });
+      await row('Neu.png').waitFor({ state: 'detached', ...T });
+      await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: /Papierkorb/ }).click();
+      const item = page.locator('li.t-row', { hasText: 'Neu.png' });
+      await item.waitFor(T);
+      ok(/noch \d+ Tage/.test(await item.innerText()), 'the row says how many days are left');
+      await shot(page, `${label}-dateien-papierkorb`);
+      await item.getByRole('button', { name: 'Neu.png wiederherstellen' }).click();
+      await page.getByText('„Neu.png“ ist wiederhergestellt.').waitFor(T);
+      await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: 'Dateien' }).click();
+      await row('Neu.png').waitFor(T);
+    });
+
+    await step(page, 'selection (long press on phones, button on desktop), move to the trash in one go', async () => {
+      if (phone) {
+        const box = await row('Strand.png').locator('button.main').boundingBox();
+        await page.mouse.move(box.x + 40, box.y + 20);
+        await page.mouse.down();
+        await sleep(700);
+        await page.mouse.up();
+      } else {
+        await page.getByRole('button', { name: 'Auswählen' }).click();
+      }
+      const bar = page.getByRole('toolbar', { name: 'Auswahl bearbeiten' });
+      await bar.waitFor(T);
+      await shot(page, `${label}-dateien-auswahl`);
+      if (!phone) await row('Strand.png').getByRole('checkbox').check();
+      ok((await bar.getByRole('status').innerText()).includes('1 ausgewählt'), 'one entry is selected');
+      await bar.getByRole('button', { name: 'Fertig' }).click();
+      await bar.waitFor({ state: 'detached', ...T });
+    });
+
+    await step(page, 'permanent delete: needs a fresh factor on demand, then the file is really gone', async () => {
+      await detailsOf('Neu.png').click();
+      const d = detail();
+      await d.waitFor(T);
+      await d.getByRole('button', { name: 'In den Papierkorb' }).click();
+      await page.getByText('„Neu.png“ liegt im Papierkorb.').waitFor(T);
+      await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: /Papierkorb/ }).click();
+      const item = page.locator('li.t-row', { hasText: 'Neu.png' });
+      await item.waitFor(T);
+      // the first DELETE is answered "confirm required" in the browser only, so the code dialog shows up
+      let deletes = 0;
+      await page.route('**/api/files/trash/*', async (route) => {
+        if (route.request().method() !== 'DELETE') return route.continue();
+        deletes += 1;
+        if (deletes === 1) return route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: 'confirm required' }) });
+        return route.continue();
+      });
+      try {
+        await item.getByRole('button', { name: 'Neu.png endgültig löschen' }).click();
+        await page.getByRole('dialog', { name: 'Endgültig löschen?' }).getByRole('button', { name: 'Endgültig löschen' }).click();
+        await page.locator('#cd-code').waitFor(T);
+        await page.locator('#cd-code').fill(await authenticator.next());
+        await page.locator('dialog[open] form').getByRole('button').last().click();
+        await page.getByText('„Neu.png“ ist endgültig gelöscht.').waitFor(T);
+        ok(deletes === 2, `the delete was sent twice, before and after the code (got ${deletes})`);
+      } finally {
+        await page.unroute('**/api/files/trash/*');
+      }
+      await item.waitFor({ state: 'detached', ...T });
+      await shot(page, `${label}-dateien-geloescht`);
+    });
+
+    await step(page, 'touch targets are at least 44 px high, no horizontal scroll', async () => {
+      await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: 'Dateien' }).click();
+      await rows.first().waitFor(T);
+      const small = await page.evaluate(() => [...document.querySelectorAll('main button, main a.btn, main input[type=checkbox], main select, main input.field')]
+        .filter((el) => el.offsetParent !== null && !el.closest('.hidden'))
+        .map((el) => ({ h: el.getBoundingClientRect().height, w: el.getBoundingClientRect().width, t: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 30) }))
+        .filter((r) => r.h > 0 && (r.h < 43.5 || r.w < 43.5) && !/^(Fotos|Archiv)/.test(r.t)));
+      if (small.length) findings.push(`${label} files: ${small.length} controls under 44 px: ${small.slice(0, 6).map((r) => `${r.t} ${Math.round(r.w)}x${Math.round(r.h)}`).join('; ')}`);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      ok(overflow <= 0, `no horizontal scroll (${overflow}px)`);
+    });
+
+    for (const problem of problems) {
+      if (/^dialog:/.test(problem)) throw new Error(`an injected script opened a ${problem}`);
+      findings.push(`${label} files: ${problem}`);
+    }
+  } finally {
+    await context.close();
+    await host.stop();
+  }
+}
+
 // --- run ---
 
 const started = Date.now();
 const password = randomBytes(12).toString('base64url');
 const browser = await launch();
 let failure = null;
+const only = process.env.PA_E2E_ONLY || ''; // e.g. PA_E2E_ONLY=files runs just the file area
 try {
-  await mainFlow(browser, { width: 1280, height: 800 }, 'desktop', password);
-  await mainFlow(browser, { width: 390, height: 844 }, 'phone', password);
-  await lockedFlow(browser, password);
-  for (const [vp, label] of [[{ width: 1280, height: 800 }, 'desktop'], [{ width: 390, height: 844 }, 'phone']]) {
-    for (const how of ['none', 'few', 'many']) await pointsFlow(browser, vp, label, how, password);
+  if (!only) {
+    await mainFlow(browser, { width: 1280, height: 800 }, 'desktop', password);
+    await mainFlow(browser, { width: 390, height: 844 }, 'phone', password);
+    await lockedFlow(browser, password);
+    for (const [vp, label] of [[{ width: 1280, height: 800 }, 'desktop'], [{ width: 390, height: 844 }, 'phone']]) {
+      for (const how of ['none', 'few', 'many']) await pointsFlow(browser, vp, label, how, password);
+    }
+  }
+  if (!only || only === 'files') {
+    await filesFlow(browser, { width: 1280, height: 800 }, 'desktop', password);
+    await filesFlow(browser, { width: 390, height: 844 }, 'phone', password);
   }
 } catch (error) {
   failure = error;
@@ -497,4 +702,4 @@ if (failure) {
   console.error(`E2E FAIL after ${seconds}s: ${failure.message}`);
   process.exit(1);
 }
-log(`E2E OK in ${seconds}s (9 scenarios, ${findings.length} notes)`);
+log(`E2E OK in ${seconds}s (${only ? 'selected' : '11'} scenarios, ${findings.length} notes)`);

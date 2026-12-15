@@ -841,6 +841,7 @@ class WebHandler(Handler):
         role = self._role()
         # approval ids open /approve/<id>: only people who may decide approvals get them (Tiefen-Audit T-02)
         sees_approvals = allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
+        sees_files = allowed(role, "files.view", own=False)  # "the file area changed" is for the people who may open it
         if not hub.open_stream(person):
             self._reply(503, {"error": "too many live connections"}, extra={"Retry-After": "30"})
             return
@@ -863,7 +864,8 @@ class WebHandler(Handler):
                 elif batch:
                     for event_id, kind, data in batch:
                         last = event_id
-                        if kind.startswith("approval.") and not (sees_approvals and self._may_see_event(kind, data)):
+                        if (kind.startswith("approval.") and not (sees_approvals and self._may_see_event(kind, data))) \
+                                or (kind.startswith("files.") and not sees_files):
                             # an id line alone moves the browser's Last-Event-ID without an event (SSE spec)
                             self.wfile.write(f"id: {hub.boot}-{event_id}\n\n".encode())
                             continue
@@ -1102,10 +1104,18 @@ class WebHandler(Handler):
                               op=op, target=target, count=count)
             except OSError:
                 log.warning("audit line for a file change could not be written")
+            self._files_changed(rec)
             self._json(200, {"root": service.public_root(rec), "entry": result})
         finally:
             if gate:
                 self.web.transfers.leave()
+
+    def _files_changed(self, rec: object) -> None:
+        """Tell the open screens that the file area changed (D7): the root id only, never a name or a path.
+
+        The one place for it: every successful write (organize, trash, restore, purge, empty, undo, upload) calls this.
+        """
+        self.web.events.publish("files.changed", {"root": rec.root_id})
 
     def _web_files_labels(self, params: dict, query: str, body: bytes) -> None:
         self._organize(params, body, "label", lambda o, rec, fid, data, tag: o.label(
@@ -1332,6 +1342,7 @@ class WebHandler(Handler):
                               op="upload", target=f"file:{result['id']}")
             except OSError:
                 log.warning("audit line for a file change could not be written")
+            self._files_changed(rec)
             self._json(200, {"root": service.public_root(rec), "entry": result})
         finally:
             self.web.transfers.leave()

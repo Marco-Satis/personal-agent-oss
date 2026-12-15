@@ -138,6 +138,7 @@ class Catalog:
         self.path = self.dir / CATALOG_FILE
         self.clock, self.wall = clock, wall
         self.max_entries, self.budget_s = max_entries, budget_s
+        self._root_lock = threading.Lock()  # set_root reads, decides and writes: two first requests must not both register
 
     # --- storage ---
 
@@ -192,6 +193,10 @@ class Catalog:
 
     def set_root(self, root: Root) -> RootRecord:
         """Store the root. The same root keeps its ids; a different one starts an empty catalog."""
+        with self._root_lock:  # a root set in the environment is registered on the first request: two at once must agree
+            return self._set_root(root)
+
+    def _set_root(self, root: Root) -> RootRecord:
         current = self.get_root()
         if current is not None and current.root == root:
             return current

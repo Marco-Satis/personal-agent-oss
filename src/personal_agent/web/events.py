@@ -1,7 +1,7 @@
 """Live updates for the app over server-sent events (design gate G3).
 
 Events carry only ids and short fixed words (`approval.new`, `approval.resolved`, later `warning`,
-`settings.changed`); the app fetches details over /api after sign-in. A ring buffer keeps the last
+`settings.changed`, `files.changed` with the root id only); the app fetches details over /api after sign-in. A ring buffer keeps the last
 RING events, so a browser that reconnects with `Last-Event-ID` gets what it missed; if that is older
 than the buffer, it gets `reset` and reloads. At most MAX_STREAMS streams at once, a comment every
 HEARTBEAT_S seconds keeps proxies and the 15 s socket timeout happy, and a stream ends after

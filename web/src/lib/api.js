@@ -14,8 +14,14 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body } = {}) {
-  const headers = { Accept: 'application/json' };
+// The CSRF token for a request this module does not send itself (the raw upload stream of the file area).
+export function csrfToken() {
+  return csrf;
+}
+
+// `headers`: extra request headers a write may need (the file area names the version it saw with If-Match).
+export async function api(path, { method = 'GET', body, headers: extra } = {}) {
+  const headers = { Accept: 'application/json', ...(extra || {}) };
   if (method !== 'GET') {
     headers['Content-Type'] = 'application/json';
     if (csrf) headers['X-CSRF-Token'] = csrf;
