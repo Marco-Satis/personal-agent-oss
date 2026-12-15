@@ -500,3 +500,14 @@ def test_a_flood_of_password_checks_gets_503_not_a_queue(web, monkeypatch):
         assert code == 503 and headers["Retry-After"] == "2"
     finally:
         auth._SCRYPT_SLOTS.release()
+
+
+def test_setup_begin_link_carries_exactly_the_shown_key_and_is_stable(web):
+    _, base, config = web
+    token = Accounts(config.state_dir).start_setup("marco")
+    _, _, first = call(base + "/api/setup/begin", "POST", {"token": token})
+    _, _, again = call(base + "/api/setup/begin", "POST", {"token": token})
+    assert first["totp_secret"] == again["totp_secret"]  # a reload shows the same key, the app stays valid
+    uri = first["otpauth_uri"]
+    assert uri.startswith("otpauth://totp/") and f"secret={first['totp_secret']}" in uri
+    assert not any(c in uri for c in " \"'<>")  # the page only links it when it matches this shape

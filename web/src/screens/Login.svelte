@@ -14,7 +14,8 @@
   let repeat = $state('');
   let code = $state('');
   let setupToken = '';
-  let setup = $state({ user: '', secret: '' });
+  let setup = $state({ user: '', secret: '', uri: '' });
+  let copied = $state('');
   let finished = null; // the answer of setup/finish, applied once the recovery codes are acknowledged
   let recoveryCodes = $state([]);
   const hasPasskeys = typeof window !== 'undefined' && 'PublicKeyCredential' in window && !!navigator.credentials;
@@ -57,7 +58,9 @@
     history.replaceState(null, '', location.pathname + location.search);
     run(async () => {
       const data = await api('/api/setup/begin', { method: 'POST', body: { token: setupToken } });
-      setup = { user: String(data.user || ''), secret: String(data.totp_secret || '') };
+      const uri = String(data.otpauth_uri || '');
+      // Only a real otpauth link becomes a link; anything else is dropped (the key as text stays).
+      setup = { user: String(data.user || ''), secret: String(data.totp_secret || ''), uri: /^otpauth:\/\/totp\/[^\s"'<>]+$/.test(uri) ? uri : '' };
       mode = 'setup';
     }, (e) => (e instanceof ApiError && e.status === 401
       ? 'Der Einrichtungslink ist ungültig oder abgelaufen. Lass dir vom Betreiber einen neuen geben.'
@@ -121,6 +124,15 @@
         : explain(e)));
   }
 
+  async function copySecret() {
+    try {
+      await navigator.clipboard.writeText(setup.secret);
+      copied = 'Schlüssel kopiert.';
+    } catch {
+      copied = 'Kopieren geht hier nicht. Markiere den Schlüssel und kopiere ihn von Hand.';
+    }
+  }
+
   function acknowledge() {
     recoveryCodes = [];
     signedIn(finished);
@@ -175,6 +187,11 @@
         <p>Willkommen, {setup.user}. Du legst jetzt dein Passwort fest und koppelst eine Authenticator-App.</p>
         <label for="secret">1. Schlüssel in die Authenticator-App eintragen (zeitbasiert)</label>
         <div class="secret num" id="secret">{grouped}</div>
+        <div class="secret-actions">
+          {#if setup.uri}<a class="btn" href={setup.uri}>In Authenticator-App öffnen</a>{/if}
+          <button class="btn" type="button" onclick={copySecret}>Schlüssel kopieren</button>
+        </div>
+        <p class="note" role="status">{copied}</p>
         <label for="newpw">2. Passwort festlegen (mindestens 12 Zeichen)</label>
         <input class="field" id="newpw" type="password" autocomplete="new-password" minlength="12" required bind:value={password}>
         <label for="repeat">Passwort wiederholen</label>

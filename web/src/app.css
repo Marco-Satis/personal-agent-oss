@@ -187,6 +187,10 @@ button { cursor: pointer; }
 .login-card .linkish { display: block; margin: 14px auto 0; }
 .error { margin-top: 14px; padding: 10px 12px; border-radius: var(--r-control); background: var(--signal-soft); color: var(--text); font-size: 14px; border: 1px solid var(--signal); }
 .secret { margin-top: 8px; padding: 12px 14px; border-radius: var(--r-control); background: var(--sunken); border: 1px solid var(--border); font: 500 17px/1.4 ui-monospace, "SFMono-Regular", Menlo, monospace; letter-spacing: .04em; overflow-wrap: anywhere; user-select: all; }
+.secret-actions { display: flex; flex-wrap: wrap; gap: 0 10px; }
+.secret-actions .btn { flex: 1 1 200px; margin-top: 12px; min-height: 44px; }
+.login-card .secret-actions .btn { width: auto; margin-top: 12px; min-height: 44px; }
+.login-card .note:empty { display: none; }
 .codes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin-top: 10px; padding: 12px 14px; border-radius: var(--r-control); background: var(--sunken); border: 1px solid var(--border); font: 500 15px/1.5 ui-monospace, "SFMono-Regular", Menlo, monospace; user-select: all; }
 
 /* ---------- stage B: panels (Freigaben, Einstellungen, System) ---------- */
