@@ -164,6 +164,17 @@ class WebState:
         self.files_home = Path.home()  # the home folder the file root must lie in (tests set their own)
         self._files: FileService | None = None
         self._files_lock = threading.Lock()
+        self._mail: object | None = None
+        self._mail_lock = threading.Lock()
+
+    def mail_service(self, config):  # noqa: ANN001, ANN201 - Config; MailService or None
+        """The mail service of this listener (lstat of the config file only, no password is read), built once."""
+        with self._mail_lock:
+            if self._mail is None:
+                from ..mail import MailService  # late: the module is large and only needed with mail on
+
+                self._mail = MailService.from_config(config) or False
+            return self._mail or None
 
     def file_service(self, config) -> FileService:  # noqa: ANN001 - Config
         """The one file service of this listener (catalog in the state folder), built on first use."""
@@ -648,9 +659,33 @@ class WebHandler(Handler):
                 log.warning("approval audit failed: %s", type(exc).__name__)
         self._json(code, payload)
 
+    def _mail_view(self) -> dict | None:
+        """States of the mail connections (names, state words, times), or None for a role without mail.read."""
+        if not allowed(self._role(), "mail.read"):
+            return None
+        config = self.agent.config
+        service = self.web.mail_service(config) if "mail" in config.modules else None
+        if service is None:
+            return {"configured": False, "available": False, "poll": False, "accounts": []}
+        try:
+            return service.connection_view()
+        except Exception as exc:  # noqa: BLE001 - a broken mail state never takes the system page down
+            log.warning("mail state unavailable: %s", type(exc).__name__)
+            return {"configured": True, "available": False, "poll": False, "accounts": []}
+
+    def _web_mail_accounts(self, params: dict, query: str, body: bytes) -> None:
+        """GET: the state of each mail connection. Adding or removing an account is deliberately not offered here:
+        the password would have to pass through this process (see the report of L1-6 part 2)."""
+        view = self._mail_view()
+        if view is None:
+            self._json(403, {"error": "forbidden"})
+            return
+        self._json(200, view)
+
     def _web_system(self, params: dict, query: str, body: bytes) -> None:
         config = self.agent.config
         self._json(200, {"modules": list(config.modules), "access_mode": config.access_mode, "language": config.language,
+                         "mail": self._mail_view(),  # states and times of the connections, never an address
                          "approvals": self.agent.approvals is not None, "telegram": bool(config.telegram_token),
                          "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time,
                          "health": watch.status(config, now=time.time()),  # states and times only, no paths

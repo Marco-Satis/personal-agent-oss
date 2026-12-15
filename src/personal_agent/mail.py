@@ -1209,6 +1209,40 @@ class MailService:
                 "the reply in outputs/drafts/<id>.md into the account's drafts folder; mail trust <id> confirms "
                 "the bank account in a mail after you checked it (mail trust <id> <last 4> when it has several).")
 
+    def connection_view(self) -> dict:
+        """The state of each mail connection for the web app: names, a fixed state word and the time of the last
+        check, nothing else (no address, no folder name, no text from a mailbox). Reads the cache and lstat of the
+        config file only; the account names come from the worker's `describe` (no login) when it is available."""
+        if self.config.mail_config is None:
+            return {"configured": False, "available": False, "poll": False, "accounts": []}
+        try:
+            view = self.cache.load()
+            paused = set(self.cache.paused(config_stamp(self.config.mail_config)))
+        except (OSError, TimeoutError):
+            view, paused = CacheView(None, ()), set()
+        known = {a.name: a for a in view.accounts}
+        described = None if self.problem else self.described()
+        names = [name for name, _ in described] if described is not None else list(known)
+        accounts: list[dict] = []
+        for name in names[:MAX_ACCOUNTS]:
+            account = known.get(name)
+            folder_error = next((f.error for f in account.folders if f.error), None) if account else None
+            error = (account.error if account else None) or folder_error
+            if name in paused or error in PAUSE_CODES:
+                state = "refused"
+            elif error:
+                state = "error"
+            elif account is None or account.checked_at is None:
+                state = "never"
+            else:
+                state = "ok"
+            entry: dict = {"name": name, "state": state, "checked_at": account.checked_at if account else None}
+            if state == "error":
+                entry["code"] = error
+            accounts.append(entry)
+        return {"configured": True, "available": not self.problem, "poll": self.config.mail_poll_min > 0,
+                "accounts": accounts}
+
     # --- commands ---
 
     def command(self, cmd: MailCommand, channel: str = "console") -> tuple[str, bool]:

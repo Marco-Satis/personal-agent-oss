@@ -65,6 +65,12 @@
           : row('Wiederherstellungsprobe', 'off', 'noch keine Probe');
   });
 
+  const MAIL_STATE = {
+    ok: { tone: 'ok', text: 'verbunden' },
+    refused: { tone: 'warn', text: 'Anmeldung abgelehnt' },
+    error: { tone: 'warn', text: 'Abruf gescheitert' },
+    never: { tone: 'off', text: 'noch nie abgerufen' },
+  };
   const MODULE_NAMES = { brief: 'Morgenbrief', tasks: 'Aufgaben', domains: 'Bereiche', telegram: 'Telegram', voice: 'Sprache', focus: 'Fokus', mail: 'Mail' };
   const brief = $derived(Array.isArray(sys?.brief_time) ? sys.brief_time.map((n) => String(n).padStart(2, '0')).join(':') : null);
   const access = $derived(sys?.access_mode === 'api' ? 'API-Schlüssel mit Kostenwächter' : sys?.access_mode === 'subscription' ? 'Abo der Person' : String(sys?.access_mode ?? ''));
@@ -130,8 +136,20 @@
 
       <section class="card set-card" aria-labelledby="mp-h">
         <h2 id="mp-h">Postfächer</h2>
-        <p class="empty">Noch keine Daten.</p>
-        <small class="muted">Der Zustand der Postfächer erscheint hier, sobald der Server ihn liefert. Adressen und Passwörter zeigt diese Seite nie.</small>
+        {#if !sys.mail}
+          <p class="empty">Noch keine Daten.</p>
+          <small class="muted">Der Server liefert den Zustand der Postfächer nicht mit.</small>
+        {:else if !sys.mail.configured || !sys.mail.accounts.length}
+          <p class="empty">Noch kein Postfach verbunden.</p>
+        {:else}
+          <ul class="svc">
+            {#each sys.mail.accounts as a (a.name)}
+              {@const m = MAIL_STATE[a.state] ?? MAIL_STATE.never}
+              <li><span class="nm">{a.name}</span><span class="state" class:warn={m.tone === 'warn'} class:off={m.tone === 'off'}><i aria-hidden="true"></i>{m.text}</span></li>
+            {/each}
+          </ul>
+        {/if}
+        <small class="muted">Adressen und Passwörter zeigt diese Seite nie. <a href="#/verbindungen">Mehr unter Verbindungen</a>.</small>
       </section>
     </div>
   {/if}
