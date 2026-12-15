@@ -63,6 +63,7 @@ def test_route_table_is_exactly_design_gate_g6():
         ("GET", "/api/today"), ("GET", "/api/approvals"), ("POST", "/api/approvals/<id>"), ("GET", "/api/system"),
         ("POST", "/api/focus"), ("POST", "/api/focus/<id>/done"), ("POST", "/api/focus/<id>/move"),
         ("POST", "/api/focus/<id>/drop"),
+        ("GET", "/api/roadmap"),
         ("GET", "/api/settings"), ("PUT", "/api/settings"),
         ("PUT", "/api/secrets/<name>"), ("DELETE", "/api/secrets/<name>"),
         ("GET", "/api/mail/accounts"), ("PUT", "/api/mail/accounts"), ("DELETE", "/api/mail/accounts"),

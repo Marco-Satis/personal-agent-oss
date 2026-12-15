@@ -12,6 +12,7 @@ export const GROUP_TEXT = {
   notices: { title: 'Meldungen', hint: 'Wie ausführlich Meldungen über Aufgaben sind.' },
   voice: { title: 'Sprachnachrichten', hint: '' },
   modules: { title: 'Module', hint: 'Welche Bausteine laufen. Ändern braucht den Sende-Code und gilt nach einem Neustart.' },
+  roadmap: { title: 'Roadmap', hint: 'Welche Datei die Roadmap-Seite anzeigt. Leer: die Seite ist nicht eingerichtet. Ändern braucht den Sende-Code.' },
   costs: { title: 'Kosten und Kontingent', hint: 'Grenzen, ab denen der Assistent anhält. Ändern braucht den Sende-Code.' },
 };
 
@@ -29,6 +30,7 @@ export const KEY_TEXT = {
   PA_MODULES: { label: 'Aktive Module', hint: 'Namen mit Komma getrennt, zum Beispiel brief,focus,mail.', mode: 'text' },
   PA_SPEND_CAP_DAY_USD: { label: 'Tageslimit in US-Dollar', hint: 'Gilt nur im API-Betrieb.', mode: 'decimal' },
   PA_SPEND_CAP_MONTH_USD: { label: 'Monatslimit in US-Dollar', hint: 'Gilt nur im API-Betrieb.', mode: 'decimal' },
+  PA_ROADMAP_FILE: { label: 'Roadmap-Datei', hint: 'Ort einer JSON-Datei auf dem Server. Wird nur gelesen.', mode: 'text' },
   PA_QUOTA_STOP: { label: 'Kontingent-Stopp', hint: 'Anteil von 0 bis 1. Bei 0.9 hält der Assistent ab 90 Prozent Auslastung an.', mode: 'decimal' },
   PA_TASK_QUOTA_STOP: { label: 'Kontingent-Stopp für Hintergrundaufgaben', hint: 'Anteil von 0 bis 1, höchstens der Wert oben.', mode: 'decimal' },
 };

@@ -26,6 +26,7 @@ TABLE = {
     "files.trash":       (True, False, False, False),
     "files.purge":       (True, False, False, False),
     "files.roots_edit":  (True, False, False, False),
+    "roadmap.view":      (True, False, False, False),
 }
 
 

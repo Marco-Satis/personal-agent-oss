@@ -3,6 +3,7 @@ import Today from './screens/Today.svelte';
 import Approvals from './screens/Approvals.svelte';
 import Settings from './screens/Settings.svelte';
 import Connections from './screens/Connections.svelte';
+import Roadmap from './screens/Roadmap.svelte';
 import System from './screens/System.svelte';
 
 export const ROUTES = [
@@ -10,5 +11,6 @@ export const ROUTES = [
   { id: 'freigaben', label: 'Freigaben', component: Approvals, enabled: true },
   { id: 'einstellungen', label: 'Einstellungen', component: Settings, enabled: true },
   { id: 'verbindungen', label: 'Verbindungen', component: Connections, enabled: true },
+  { id: 'roadmap', label: 'Roadmap', component: Roadmap, enabled: true },
   { id: 'system', label: 'System', component: System, enabled: true },
 ];

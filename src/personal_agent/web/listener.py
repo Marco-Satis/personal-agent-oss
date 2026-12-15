@@ -47,6 +47,7 @@ from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
 )
+from .. import roadmap
 from .. import settings as layers
 from .. import watch
 from ..roles import allowed, may_see_approval
@@ -690,6 +691,14 @@ class WebHandler(Handler):
                          "phone_escalation": config.escalation_enabled, "brief_time": config.brief_time,
                          "health": watch.status(config, now=time.time()),  # states and times only, no paths
                          "push_key": self.web.push.keys.public_b64})  # the browser needs it to subscribe
+
+    def _web_roadmap(self, params: dict, query: str, body: bytes) -> None:
+        """GET: the roadmap file named by PA_ROADMAP_FILE, normalized (R1). Owners only; the path never leaves."""
+        if not allowed(self._role(), "roadmap.view"):
+            self._json(403, {"error": "forbidden"})
+            return
+        path_text = layers.merged_environ(self.agent.config.state_dir).get("PA_ROADMAP_FILE")
+        self._json(200, roadmap.load(path_text))
 
     def _web_push_subscribe(self, params: dict, query: str, body: bytes) -> None:
         try:

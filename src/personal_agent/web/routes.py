@@ -68,6 +68,7 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/focus/<id>/move", "session", "focus_move"),
     Route("POST", "/api/focus/<id>/drop", "confirm", "focus_drop"),  # dropping is deleting: a fresh factor (B2)
     Route("GET", "/api/system", "session", "system"),
+    Route("GET", "/api/roadmap", "session", "roadmap"),  # R1: read only, owners, one file named by PA_ROADMAP_FILE
     Route("GET", "/api/settings", "session", "settings_get"),
     Route("PUT", "/api/settings", "session", "settings_put"),  # marked groups ask for "confirm" themselves
     Route("PUT", "/api/secrets/<name>", "confirm", "secret_put"),
