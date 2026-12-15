@@ -311,6 +311,65 @@ def test_guarded_send_maps_unexpected_output_to_a_safety_stop(tmp_path, fake_bin
     router.close()
 
 
+# --- audit T-08: a turn in access mode "api" has a total deadline and a step limit ----------------
+
+
+def test_api_key_sessions_default_to_max_turns_40_and_a_15_minute_deadline(tmp_path):
+    from personal_agent.bridge import API_MAX_TURNS, API_TURN_DEADLINE_S
+
+    assert (API_MAX_TURNS, API_TURN_DEADLINE_S) == (40, 900)
+    key = "synthetic-key"  # pragma: allowlist secret
+    api = BridgeConfig(workdir=tmp_path, config_dir=tmp_path, api_key=key)
+    plain = BridgeConfig(workdir=tmp_path, config_dir=tmp_path)
+    assert build_args(api)[build_args(api).index("--max-turns") + 1] == "40"
+    assert "--max-turns" not in build_args(plain)  # subscription: unchanged
+    explicit = BridgeConfig(workdir=tmp_path, config_dir=tmp_path, api_key=key, max_turns=30)
+    assert build_args(explicit)[build_args(explicit).index("--max-turns") + 1] == "30"
+    assert ClaudeSession(api).turn_deadline_s == 900
+    assert ClaudeSession(plain).turn_deadline_s is None
+    # never shorter than the idle limit, which already covers the wait for an approval
+    assert ClaudeSession(api, turn_timeout_s=3720).turn_deadline_s == 3720
+    assert ClaudeSession(BridgeConfig(workdir=tmp_path, config_dir=tmp_path, api_key=key,
+                                      turn_deadline_s=120)).turn_deadline_s == 120
+
+
+def test_total_deadline_stops_a_turn_that_is_never_idle(tmp_path, fake_bin):
+    from personal_agent.bridge import TurnDeadlineExceeded
+
+    session = ClaudeSession(make_config(tmp_path, fake_bin, turn_deadline_s=1), turn_timeout_s=30)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TurnDeadlineExceeded, match="within 1 s"):
+            session.send("CHATTER 20")  # an event every 0.1 s: the idle limit never fires
+        assert time.monotonic() - started < 10
+        assert not session.running and session.turn_sent
+    finally:
+        session.close()
+
+
+def test_a_turn_inside_the_deadline_is_not_touched(tmp_path, fake_bin):
+    session = ClaudeSession(make_config(tmp_path, fake_bin, turn_deadline_s=20), turn_timeout_s=30)
+    try:
+        assert session.send("CHATTER 0.5").text == "chattered"
+    finally:
+        session.close()
+
+
+def test_turn_sent_tells_whether_the_message_reached_the_process(tmp_path, fake_bin):
+    missing = ClaudeSession(BridgeConfig(workdir=tmp_path / "w", config_dir=tmp_path / "c",
+                                         claude_bin=str(tmp_path / "nope")))
+    with pytest.raises(BridgeError):
+        missing.send("hi")
+    assert not missing.turn_sent  # nothing ran
+    session = ClaudeSession(make_config(tmp_path, fake_bin))
+    try:
+        with pytest.raises(BridgeError):
+            session.send("DIE")
+        assert session.turn_sent  # the process had the message and may have used tokens
+    finally:
+        session.close()
+
+
 def test_tier2_session_gets_the_hardened_settings(tmp_path):
     from personal_agent.cli import CHAT_TOOLS  # noqa: F401 - the chat builds tier 2 with tools=()
 

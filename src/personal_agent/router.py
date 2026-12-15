@@ -461,12 +461,23 @@ def guarded_send(
 
     try:
         result = session.send(body, on_event=wrapped)
-    except UnexpectedOutput as exc:
+    except UnexpectedOutput as exc:  # raised before anything was written: nothing ran, nothing to book
         raise SafetyStop(str(exc)) from exc
+    except Exception as exc:  # deadline, crashed process, or a stop from the stream watch above
+        _book_aborted(guard, session, type(exc).__name__)
+        raise
     record = getattr(guard, "record_cost", None)  # spend.SpendGuard (access mode "api")
     if record is not None:
-        record(session, getattr(result, "cost_usd", None))
+        if record(session, getattr(result, "cost_usd", None)) is False:  # a result without a usable figure
+            _book_aborted(guard, session, "no cost reported")
     return result
+
+
+def _book_aborted(guard: QuotaGuard, session: "ClaudeSession", reason: str) -> None:
+    """Book a flat amount (SpendGuard only) for a turn whose message was sent but whose cost is unknown."""
+    book = getattr(guard, "record_aborted", None)
+    if book is not None and getattr(session, "turn_sent", False):
+        book(session, reason)
 
 
 class Router:

@@ -37,7 +37,12 @@ def _init_value(value: object) -> str | None:
     return value if isinstance(value, str) and _INIT_VALUE_RE.fullmatch(value) else None
 
 MAX_PROMPT_CHARS = 20_000
-DEFAULT_TURN_TIMEOUT_S = 600
+DEFAULT_TURN_TIMEOUT_S = 600  # idle limit: no output line for this long
+# Access mode "api" pays per token and checks the spend caps only before a turn (audit T-08): without a
+# total limit a turn that keeps emitting events could run and cost without end. With an API key every
+# session therefore gets these defaults; BridgeConfig.turn_deadline_s / max_turns override them.
+API_TURN_DEADLINE_S = 900  # wall-clock limit of one whole turn (monotonic clock)
+API_MAX_TURNS = 40  # --max-turns: agent steps within one turn
 ENV_PASSTHROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TZ")
 # Documented Claude Code switches: no usage telemetry, no error reports, and no other
 # non-essential traffic (auto-updates included) leave the server.
@@ -87,6 +92,10 @@ class BridgeError(RuntimeError):
     pass
 
 
+class TurnDeadlineExceeded(BridgeError):
+    """One turn ran longer than its total limit; the process was stopped."""
+
+
 class UnexpectedOutput(BridgeError):
     """The process produced conversation output while no turn of ours was running.
 
@@ -117,7 +126,15 @@ class BridgeConfig:
     # MCP tool names the init tripwire accepts besides `tools` (e.g. the delegation tool).
     # Never passed to --tools, which filters only built-in tools.
     extra_tools: tuple[str, ...] = ()
-    max_turns: int | None = None  # --max-turns, bounds unattended helper sessions
+    max_turns: int | None = None  # --max-turns, bounds unattended helper sessions; None: API_MAX_TURNS with an API key
+    # Total wall-clock limit of one turn in seconds; None: none, except with an API key (ClaudeSession).
+    turn_deadline_s: int | None = None
+
+    @property
+    def effective_max_turns(self) -> int | None:
+        if self.max_turns is not None:
+            return self.max_turns
+        return API_MAX_TURNS if self.api_key else None
 
 
 def build_args(config: BridgeConfig, resume: str | None = None) -> list[str]:
@@ -150,8 +167,9 @@ def build_args(config: BridgeConfig, resume: str | None = None) -> list[str]:
         args += ["--plugin-dir", str(plugin_dir)]
     if not config.persist_session:
         args.append("--no-session-persistence")
-    if config.max_turns is not None:
-        args += ["--max-turns", str(int(config.max_turns))]
+    max_turns = config.effective_max_turns
+    if max_turns is not None:
+        args += ["--max-turns", str(int(max_turns))]
     if resume:
         args += ["--resume", resume]
     return args
@@ -236,6 +254,15 @@ class ClaudeSession:
         self.config = config
         self.extra_env = extra_env or {}
         self.turn_timeout_s = turn_timeout_s
+        # Total limit of one turn. The default with an API key is never shorter than the idle limit, which
+        # already covers the wait for an approval (config.approval_timeout_s + 120 s).
+        deadline = config.turn_deadline_s
+        if deadline is None and config.api_key:
+            deadline = max(API_TURN_DEADLINE_S, turn_timeout_s)
+        self.turn_deadline_s: int | None = deadline
+        # True once the message of the latest send() was written to the process: from then on the turn may
+        # have used tokens, whatever happens next (router.guarded_send books an aborted turn flat).
+        self.turn_sent = False
         self.session_id: str | None = None
         self.last_rate_limit: dict | None = None
         # what the CLI actually runs, from its init event: the full model id behind an alias and the CLI version
@@ -318,6 +345,7 @@ class ClaudeSession:
         between, and its events must never be taken as the answer to this message.
         """
         line = user_message(text)
+        self.turn_sent = False
         if self._stray:
             raise UnexpectedOutput(OUT_OF_TURN)
         if not self.running:
@@ -341,13 +369,26 @@ class ClaudeSession:
             proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
             raise BridgeError(f"Claude Code stopped: {self.stderr_tail()[-300:]}") from exc
+        self.turn_sent = True
 
         texts: list[str] = []
+        limit = self.turn_deadline_s
+        deadline = time.monotonic() + limit if limit else None
         while True:
+            wait = self.turn_timeout_s
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.close(timeout_s=0)  # mid-turn: no grace for the end of stdin, straight to SIGTERM
+                    raise TurnDeadlineExceeded(f"Claude Code did not finish the turn within {limit} s")
+                wait = min(wait, remaining)
             try:
-                raw = lines.get(timeout=self.turn_timeout_s)
+                raw = lines.get(timeout=wait)
             except queue.Empty as exc:
-                self.close()
+                over = deadline is not None and time.monotonic() >= deadline
+                self.close(timeout_s=0 if over else 10)
+                if over:
+                    raise TurnDeadlineExceeded(f"Claude Code did not finish the turn within {limit} s") from exc
                 raise BridgeError("Claude Code did not answer in time") from exc
             if raw is None:
                 self._wait(proc, 5)

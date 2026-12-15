@@ -22,6 +22,8 @@ Behaviour per user message content:
                    tool like WRITE; answers "skill <name> loaded" or "denied"
   SLEEP <s>     -> sleep s seconds (at most 30) before answering "slept <s>"
   SLEEP_NOTERM <s> -> like SLEEP, but ignores SIGTERM (only SIGKILL stops it)
+  CHATTER <s>   -> an assistant event every 0.1 s for s seconds (at most 30), then the answer: a turn
+                   that is never idle but takes long
   APPEND <path> <line> -> announce an Edit tool_use that appends <line> after
                    "## Notes\n" in <path>, ask the permission tool, apply it on allow;
                    answers "appended" or "denied". "{task}" in <line> becomes the id
@@ -237,6 +239,13 @@ def main():
             if log:  # the end of the sleep, so tests can assert order instead of timing
                 with open(log, "a", encoding="utf-8") as f:
                     f.write(json.dumps({"slept": seconds, "t": time.time(), "pid": os.getpid()}) + "\n")
+        if text.startswith("CHATTER "):
+            end = time.monotonic() + min(float(text.split()[1]), 30.0)
+            while time.monotonic() < end:
+                emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "."}]},
+                      "session_id": session})
+                time.sleep(0.1)
+            answer = "chattered"
         if text.startswith("APPEND "):
             _, path, note = text.split(" ", 2)
             task_match = re.search(r'<task id="([0-9a-f]{6})"', raw)

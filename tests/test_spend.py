@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from personal_agent.bridge import BridgeConfig, TurnResult
+from personal_agent.bridge import BridgeConfig, BridgeError, ClaudeSession, TurnDeadlineExceeded, TurnResult, UnexpectedOutput
 from personal_agent.config import Config, ConfigError
 from personal_agent.quota import QuotaGuard
-from personal_agent.router import guarded_send
+from personal_agent.router import SafetyStop, guarded_send
 from personal_agent.spend import LEDGER_FILE, SpendGuard, make_guard
 
 KEY = "sk-ant-test-key-value"  # pragma: allowlist secret
@@ -155,6 +155,105 @@ def test_guarded_send_books_each_turn(tmp_path):
     guarded_send(s, "one", g)
     guarded_send(s, "two", g)
     assert "spend today $0.25" in g.describe()
+
+
+# --- audit T-07/T-08: an aborted turn is booked flat ---------------------------------------------
+
+
+class Failing(Session):
+    """A turn whose message was sent (or not) and that then fails without a result."""
+
+    def __init__(self, error, sent=True, events=()):
+        super().__init__(events=events)
+        self.error = error
+        self.turn_sent = sent
+
+    def send(self, text, on_event=None):
+        for event in self.events:
+            on_event(event)
+        raise self.error
+
+
+def test_record_aborted_books_the_flat_amount_and_counts_towards_the_caps(tmp_path):
+    g = guard(tmp_path, day=1.0)
+    g.record_aborted(Session(), "BridgeError")
+    assert "spend today $0.50" in g.describe() and g.check().ok
+    g.record_aborted(Session(), "BridgeError")
+    assert not g.check().ok  # two aborted turns reach the daily cap of 1.0
+    assert SpendGuard(3.0, 40.0, tmp_path, aborted_usd=0.1).aborted_usd == 0.1
+
+
+def test_record_aborted_never_overwrites_a_ledger_it_cannot_read(tmp_path):
+    (tmp_path / LEDGER_FILE).write_text("{not json")
+    os.chmod(tmp_path / LEDGER_FILE, 0o600)
+    g = guard(tmp_path)
+    g.record_aborted(Session(), "BridgeError")
+    assert (tmp_path / LEDGER_FILE).read_text() == "{not json" and not g.check().ok
+
+
+@pytest.mark.parametrize("error", [BridgeError("Claude Code exited (3)"), TurnDeadlineExceeded("too long"),
+                                   SafetyStop("a hook ran"), RuntimeError("boom")])
+def test_guarded_send_books_an_aborted_turn_flat_and_reraises(tmp_path, error):
+    g = guard(tmp_path)
+    with pytest.raises(type(error)):
+        guarded_send(Failing(error), "question", g)
+    assert "spend today $0.50" in g.describe()
+    assert "question" not in (tmp_path / LEDGER_FILE).read_text()
+
+
+def test_guarded_send_books_a_tripwire_stop_inside_the_stream(tmp_path):
+    g = guard(tmp_path)
+    hook = {"type": "system", "subtype": "hook_started"}
+    session = Failing(BridgeError("unused"), events=[hook])  # the stream watch raises SafetyStop on the hook event
+    with pytest.raises(SafetyStop):
+        guarded_send(session, "question", g)
+    assert "spend today $0.50" in g.describe()
+
+
+def test_guarded_send_does_not_book_when_nothing_was_sent(tmp_path):
+    g = guard(tmp_path)
+    with pytest.raises(BridgeError):
+        guarded_send(Failing(BridgeError("Claude Code not found"), sent=False), "question", g)
+    with pytest.raises(SafetyStop):
+        guarded_send(Failing(UnexpectedOutput("output outside a turn")), "question", g)  # raised before writing
+    assert "spend today $0.00" in g.describe() and not (tmp_path / LEDGER_FILE).exists()
+
+
+def test_a_result_without_a_cost_figure_is_booked_flat_but_a_free_one_is_not(tmp_path):
+    g = guard(tmp_path)
+    session = Session(totals=[0.0, None])
+    session.turn_sent = True
+    guarded_send(session, "one", g)   # a figure of 0: nothing to book
+    assert "spend today $0.00" in g.describe()
+    guarded_send(session, "two", g)   # no figure at all: the turn may have cost something
+    assert "spend today $0.50" in g.describe()
+
+
+def test_the_subscription_guard_ignores_aborted_turns(tmp_path):
+    guard_ = QuotaGuard(0.9, tmp_path / "quota.json")
+    with pytest.raises(BridgeError):
+        guarded_send(Failing(BridgeError("died")), "question", guard_)  # no record_aborted: no error, no booking
+
+
+def test_a_deadline_hit_with_the_real_bridge_is_booked(tmp_path):
+    """End to end: a chatty turn runs into the total deadline and the ledger holds the flat amount."""
+    import stat
+    import sys
+
+    fake = Path(__file__).resolve().parent / "fake_claude.py"
+    wrapper = tmp_path / "claude"
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake} \"$@\"\n")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+    config = BridgeConfig(workdir=tmp_path / "work", config_dir=tmp_path / "cfg", claude_bin=str(wrapper),
+                          api_key=KEY, turn_deadline_s=1)
+    session = ClaudeSession(config, extra_env={"FAKE_CLAUDE_API_KEY_SOURCE": "ANTHROPIC_API_KEY"}, turn_timeout_s=30)
+    g = guard(tmp_path / "state")
+    try:
+        with pytest.raises(TurnDeadlineExceeded):
+            guarded_send(session, "CHATTER 20", g)
+    finally:
+        session.close()
+    assert "spend today $0.50" in g.describe()
 
 
 def test_ledger_content_has_no_prompt_text(tmp_path):

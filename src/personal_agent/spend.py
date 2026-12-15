@@ -13,7 +13,10 @@ cost per calendar day and month (local time) in state_dir/spend.json, written
 atomically under an flock, because chat, serve, briefs and helpers share it.
 
 A turn is refused before any model is called once the day or month cap is reached. The
-cap can be overrun by at most one turn: the cost is only known when the turn ends. A ledger
+cap can be overrun by at most one turn: the cost is only known when the turn ends. A turn
+that ends without a cost figure (deadline, crash, stop by a tripwire; bridge.py limits a turn
+in api mode to 15 minutes and 40 steps) is booked with a flat amount, record_aborted
+(Tiefen-Audit T-07, T-08). A ledger
 that exists but cannot be read, or a booking that cannot be saved, also refuses paid turns:
 counting from zero would lift the caps (Tiefen-Audit T-07).
 Workspace spend limits in the Claude Console stay the hard outer bound.
@@ -47,6 +50,9 @@ SESSION_ATTR = "_pa_cost_seen"  # last cumulative cost seen on a session object
 UNREADABLE = ("the spend ledger (spend.json) cannot be read; paid turns stay off until it is fixed "
               "or moved away (moving it away starts the count at 0)")
 UNSAVED = "a cost could not be saved to the spend ledger (spend.json); paid turns stay off until restart"
+# Booked for a turn that was aborted without a cost report (deadline, crash, tripwire). A guess: the real cost
+# is unknown. Sonnet-class turns of up to 40 steps stay mostly below it, so it neither hides nor exaggerates much.
+ABORTED_TURN_USD = 0.50
 
 
 def _amount(value: object) -> float | None:
@@ -64,9 +70,11 @@ class SpendGuard:
         state_dir: Path,
         clock: Callable[[], float] = time.time,
         on_threshold: Callable[[int, dict], None] | None = None,
+        aborted_usd: float = ABORTED_TURN_USD,
     ) -> None:
         self.cap_day = cap_day_usd
         self.cap_month = cap_month_usd
+        self.aborted_usd = aborted_usd
         self.state_dir = Path(state_dir)
         self.clock = clock
         self.on_threshold = on_threshold
@@ -97,17 +105,30 @@ class SpendGuard:
                 ledger["day_usd"] = _amount(data.get("day_usd")) or 0.0
         return ledger
 
-    def record_cost(self, session: object, total_usd: object) -> None:
-        """Book the part of a session's cumulative cost that is new since the last turn."""
+    def record_cost(self, session: object, total_usd: object) -> bool:
+        """Book the part of a session's cumulative cost that is new since the last turn.
+        False when total_usd is not a usable figure (nothing is booked; the caller may book a flat amount)."""
         total = _amount(total_usd)
         if total is None:
-            return
+            return False
         seen = _amount(getattr(session, SESSION_ATTR, None)) or 0.0
         delta = total if total < seen else total - seen
         try:
             setattr(session, SESSION_ATTR, total)
         except AttributeError:
             pass
+        self._book(delta)
+        return True
+
+    def record_aborted(self, session: object, reason: str) -> None:
+        """Book a flat amount for a turn that ended without a cost report: a deadline, a crash, a stop by a
+        tripwire or an error result without a figure. The process may have used tokens, and counting nothing
+        would leave them outside the caps (audit T-07). `reason` is a fixed word, never text of the model."""
+        log.warning("spend: a turn ended without a cost report (%s); booking a flat $%.2f", reason, self.aborted_usd)
+        self._book(self.aborted_usd)
+
+    def _book(self, delta: float) -> None:
+        """Add an amount to the day and month of the ledger (under the flock) and fire the notices."""
         if delta <= 0:
             return
         warnings: list[tuple[int, dict]] = []
