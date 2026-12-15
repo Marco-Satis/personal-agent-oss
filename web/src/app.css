@@ -276,6 +276,29 @@ select.field { appearance: auto; }
 .switch[disabled] { opacity: .5; cursor: not-allowed; }
 .switch-hit { display: grid; place-items: center; min-width: 56px; min-height: 44px; }
 
+/* ---------- today: writing (stage B2) ---------- */
+.notice-bar { position: sticky; top: 8px; z-index: 3; margin-top: 16px; }
+.notice-bar:empty { display: none; }
+.notice-bar .error, .notice-bar .status-line { margin-top: 0; box-shadow: var(--shadow); }
+.notice-bar .status-line { background: var(--surface); border-color: var(--border-strong); }
+.task .tick { --w: 22px; --top: -10px; flex: none; width: 44px; height: 44px; margin: var(--top) calc((var(--w) - 44px) / 2); padding: 0; background: none; border: 0; border-radius: var(--r-control); display: grid; place-items: center; }
+.focus-main .task .tick { --w: 24px; --top: -8px; }
+.focus-side .task .tick { --w: 20px; --top: -11px; }
+.task .tick .mark { margin: 0; transition: background-color var(--t-hover) var(--ease-quad), border-color var(--t-hover) var(--ease-quad); }
+.task .tick:hover .mark { border-color: var(--ink); background: var(--raised); }
+.task .tick[disabled] { cursor: default; }
+.add { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.add label { display: block; font-size: 14px; font-weight: 500; margin-bottom: 6px; color: var(--text-2); }
+.add-row { display: flex; gap: 8px; align-items: stretch; }
+.add-row .btn { flex: none; }
+.joy .add { margin-top: 16px; }
+.in-row { display: block; }
+.in-text { overflow-wrap: anywhere; }
+.in-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.in-select { flex: 1 1 140px; width: auto; min-width: 0; appearance: auto; }
+.in-ask { flex: 1 1 100%; color: var(--text-2); }
+@media (min-width: 821px) { .in-ask { flex: 1 1 auto; } }
+
 /* ---------- dialog ---------- */
 dialog { border: 1px solid var(--border-strong); border-radius: var(--r-surface); background: var(--surface); color: var(--text); padding: 28px; width: min(440px, calc(100vw - 32px)); box-shadow: 0 12px 40px rgba(0, 0, 0, .2); }
 dialog::backdrop { background: rgba(10, 12, 14, .5); }
@@ -296,6 +319,7 @@ dialog .row { margin-top: 20px; justify-content: flex-end; }
   .focus-side { grid-template-columns: 1fr 1fr; padding-top: 0; }
 }
 @media (max-width: 820px) {
+  .notice-bar { top: 72px; }
   .page { padding: 0 16px; }
   .layout { grid-template-columns: minmax(0, 1fr); gap: 40px; padding-top: 28px; }
   .side { position: static; }

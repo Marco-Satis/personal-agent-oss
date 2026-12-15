@@ -41,7 +41,10 @@ from .auth import (
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
-from ..focus import OWNER_ID, SHARED, FocusError, FocusStore, Person as FocusPerson
+from ..focus import (
+    LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
+    Person as FocusPerson, clean as clean_focus_text,
+)
 from .. import settings as layers
 from .. import watch
 from ..roles import allowed, may_see_approval
@@ -442,6 +445,93 @@ class WebHandler(Handler):
         self._json(200, {"user": self.user, "role": self._role(), "approvals_pending": pending,
                          "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "focus": self._focus_view(), "goal": None})
 
+    def _focus_person(self) -> FocusPerson:
+        role = self._role()
+        sole_owner = role == "owner" and self.web.accounts.owners() == 1
+        return FocusPerson(OWNER_ID if sole_owner else (self.user or ""), role)
+
+    # --- focus writes (L1-8 stage B2): a request becomes one FocusCommand, the module does the rest ---
+
+    # fixed answer codes for what the module refuses; its own texts can carry item text and are never passed on
+    _FOCUS_REFUSED = (("focus list is full", 409, "full"), ("no item", 404, "not found"),
+                      (" is already ", 409, "already closed"), ("your role", 403, "forbidden"),
+                      ("private items", 403, "forbidden"), ("focus unavailable", 503, "unavailable"))
+
+    def _focus_item_id(self, params: dict) -> int | None:
+        raw = params.get("id", "")
+        return int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 9 and int(raw) >= 1 else None
+
+    def _focus_write(self, cmd: FocusCommand, report_landed: bool = False) -> None:
+        config = self.agent.config
+        if "focus" not in config.modules:
+            self._json(404, {"error": "module off"})
+            return
+        person = self._focus_person()
+        service = FocusService(FocusStore(config.state_dir), person, config.language)
+        try:
+            if not service.own_change(cmd):  # another person's or an invisible item: refuse before any write
+                self._json(403, {"error": "forbidden"})
+                return
+        except (FocusError, sqlite3.Error, OSError) as exc:
+            log.warning("focus check failed: %s", type(exc).__name__)
+            self._json(503, {"error": "unavailable"})
+            return
+        reply, failed = service.command(cmd, source="web")
+        if failed:
+            for marker, code, error in self._FOCUS_REFUSED:
+                if marker in reply:
+                    self._json(code, {"error": error})
+                    return
+            self._json(400, {"error": "rejected"})
+            return
+        answer: dict = {"ok": True, "focus": self._focus_view()}
+        if report_landed and service.landed is not None:  # what the write transaction decided, not a count before it
+            answer["landed"] = service.landed
+        self._json(200, answer)
+
+    def _web_focus_add(self, params: dict, query: str, body: bytes) -> None:
+        data = self._payload(body)
+        if data is None or not set(data) <= {"list", "text", "shared", "private"}:
+            self._json(400, {"error": "invalid request"})
+            return
+        list_name, text = data.get("list"), data.get("text")
+        shared, private = data.get("shared", False), data.get("private", False)
+        if list_name not in FOCUS_LISTS or not isinstance(text, str) or type(shared) is not bool \
+                or type(private) is not bool or (shared and private):
+            self._json(400, {"error": "invalid request"})
+            return
+        try:
+            text = clean_focus_text(text)
+        except FocusError:
+            self._json(400, {"error": "invalid text"})
+            return
+        self._focus_write(FocusCommand("add", list_name, text, shared=shared, private=private), report_landed=True)
+
+    def _web_focus_done(self, params: dict, query: str, body: bytes) -> None:
+        item_id = self._focus_item_id(params)
+        if item_id is None:
+            self._json(400, {"error": "invalid request"})
+            return
+        self._focus_write(FocusCommand("done", item_id=item_id))
+
+    def _web_focus_move(self, params: dict, query: str, body: bytes) -> None:
+        item_id, data = self._focus_item_id(params), self._payload(body)
+        if item_id is None or data is None or not set(data) <= {"list", "shared"}:
+            self._json(400, {"error": "invalid request"})
+            return
+        list_name, shared = data.get("list"), data.get("shared", False)
+        if list_name not in FOCUS_LISTS or type(shared) is not bool:
+            self._json(400, {"error": "invalid request"})
+            return
+        self._focus_write(FocusCommand("move", list_name, shared=shared, item_id=item_id))
+
+    def _web_focus_drop(self, params: dict, query: str, body: bytes) -> None:
+        item_id = self._focus_item_id(params)
+        if item_id is None:
+            self._json(400, {"error": "invalid request"})
+            return
+        self._focus_write(FocusCommand("drop", item_id=item_id))
+
     def _focus_view(self) -> dict | None:
         """The focus lists, the inbox and the joy island of the signed-in person; None when the module is off.
 
@@ -452,10 +542,8 @@ class WebHandler(Handler):
         config = self.agent.config
         if "focus" not in config.modules:
             return None
-        role = self._role()
-        sole_owner = role == "owner" and self.web.accounts.owners() == 1
-        me = OWNER_ID if sole_owner else (self.user or "")
-        person = FocusPerson(me, role)
+        person = self._focus_person()
+        me = person.id
         store = FocusStore(config.state_dir)
         midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 

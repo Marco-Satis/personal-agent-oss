@@ -664,6 +664,7 @@ class FocusService:
         self.store = store
         self.person = person
         self.t = TEXTS.get(language, TEXTS["en"])
+        self.landed: str | None = None  # where the last "add" of this service landed (set by the same write)
 
     def help_line(self) -> str:
         return ("Focus lists (at most 3 open per person and shared), inbox, later, shopping list, joy island: "
@@ -739,6 +740,7 @@ class FocusService:
         if cmd.kind == "add":
             owner = SHARED if cmd.shared else None
             item, landed = store.add(person, cmd.arg, cmd.list, owner=owner, private=cmd.private, source=source)
+            self.landed = landed
             if landed != cmd.list:
                 return t["full"].format(max=MAX_FOCUS, id=item.id), f"item:{item.id}"
             return t["added"].format(id=item.id, list=t[landed]), f"item:{item.id}"

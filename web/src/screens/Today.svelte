@@ -1,8 +1,10 @@
 <script>
-  import { api, ApiError } from '../lib/api.js';
+  import { api, ApiError, explain } from '../lib/api.js';
   import { session, signedOut } from '../lib/session.svelte.js';
   import { setOrbState, setPaused, prefersReducedMotion } from '../lib/orb.js';
   import OrbStage from '../layout/OrbStage.svelte';
+  import AddForm from '../components/AddForm.svelte';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
 
   // Heute: what /api/today and /api/approvals deliver. Everything that arrives is shown as text, never as markup.
   // A source that does not exist yet says "noch keine Daten" and nothing else.
@@ -65,6 +67,116 @@
 
   const refresh = () => Promise.all([loadToday(), loadApprovals()]);
 
+  // Writing to the lists (stage B2). Every change goes to the server, which decides (rights, limits, second factor)
+  // and answers with the new view of the lists. Its own texts are never shown: only the fixed codes below.
+  let notice = $state({ kind: '', text: '' }); // kind: ok | error
+  let ticking = $state([]); // ids with a request under way
+  let targets = $state({}); // inbox id -> chosen list
+  let dropping = $state(0); // inbox id waiting for the second "yes, drop it" click
+  let asking = $state(0); // inbox id waiting for the send code
+  let inboxHeading = $state();
+  const TARGETS = { focus: 'Fokus', later: 'Später', shopping: 'Einkaufsliste', joy: 'Freudeinsel' };
+
+  function problemText(e) {
+    const code = e instanceof ApiError ? e.body.error : '';
+    if (e instanceof ApiError) {
+      if (e.status === 400) return 'Der Text ist leer oder länger als 300 Zeichen.';
+      if (e.status === 403) return 'Das darfst du in dieser Liste nicht ändern.';
+      if (e.status === 404) return code === 'module off' ? 'Das Modul „Fokus“ ist ausgeschaltet.' : 'Diesen Eintrag gibt es nicht mehr. Die Liste wird neu geladen.';
+      if (e.status === 409 && code === 'full') return 'Der Fokus ist voll: höchstens drei offene Dinge. Erledige oder verschiebe zuerst eins.';
+      if (e.status === 409) return 'Dieser Eintrag ist schon abgeschlossen. Die Liste wird neu geladen.';
+      if (e.status === 503 && code === 'unavailable') return 'Die Fokus-Listen lassen sich gerade nicht ändern. Das Problem steht im Protokoll des Servers.';
+    }
+    return explain(e);
+  }
+
+  function failed(e) {
+    if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
+    notice = { kind: 'error', text: problemText(e) };
+    if (e instanceof ApiError && (e.status === 404 || e.status === 409)) loadToday();
+  }
+
+  async function send(path, body) {
+    const res = await api(path, { method: 'POST', body });
+    if (res?.focus && !res.focus.unavailable) today.focus = res.focus;
+    else loadToday();
+    return res;
+  }
+
+  async function tick(item) {
+    if (ticking.includes(item.id)) return;
+    ticking = [...ticking, item.id];
+    notice = { kind: '', text: '' };
+    item.done = true; // shown at once, taken back below if the server says no
+    try {
+      await send(`/api/focus/${item.id}/done`, {});
+      notice = { kind: 'ok', text: 'Erledigt.' };
+    } catch (e) {
+      item.done = false;
+      failed(e);
+    } finally {
+      ticking = ticking.filter((id) => id !== item.id);
+    }
+  }
+
+  async function add(list, text, shared = false) {
+    notice = { kind: '', text: '' };
+    try {
+      const res = await send('/api/focus', shared ? { list, text, shared: true } : { list, text });
+      notice = { kind: 'ok', text: res.landed !== list ? 'Hinzugefügt. Der Fokus ist voll, der Eintrag liegt in „Später“.' : 'Hinzugefügt.' };
+      return true;
+    } catch (e) {
+      failed(e);
+      return false;
+    }
+  }
+
+  async function assign(item) {
+    const list = targets[item.id];
+    if (!list || ticking.includes(item.id)) return;
+    ticking = [...ticking, item.id];
+    notice = { kind: '', text: '' };
+    try {
+      await send(`/api/focus/${item.id}/move`, { list });
+      const hidden = list === 'later' || list === 'shopping' ? ' Diese Liste zeigt die App noch nicht.' : '';
+      notice = { kind: 'ok', text: `Zugeordnet: ${TARGETS[list]}.${hidden}` };
+      inboxHeading?.focus({ preventScroll: true });
+    } catch (e) {
+      failed(e);
+    } finally {
+      ticking = ticking.filter((id) => id !== item.id);
+    }
+  }
+
+  async function drop(id) {
+    if (ticking.includes(id)) return; // a second click while the first request is under way would only produce a 409
+    ticking = [...ticking, id];
+    notice = { kind: '', text: '' };
+    try {
+      await send(`/api/focus/${id}/drop`, {});
+      dropping = 0;
+      notice = { kind: 'ok', text: 'Verworfen.' };
+      inboxHeading?.focus({ preventScroll: true });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 403 && e.body?.error === 'confirm required') { asking = id; return; }
+      dropping = 0;
+      failed(e);
+    } finally {
+      ticking = ticking.filter((x) => x !== id);
+    }
+  }
+
+  function confirmed() {
+    const id = asking;
+    asking = 0;
+    drop(id);
+  }
+  function cancelled() {
+    asking = 0;
+    dropping = 0;
+    notice = { kind: 'error', text: 'Nicht bestätigt, der Eintrag bleibt in der Inbox.' };
+  }
+
   $effect(() => {
     refresh();
     const source = new EventSource('/api/events');
@@ -111,6 +223,12 @@
     {:else if today.focus.unavailable}
       <p class="error" role="alert">Die Fokus-Listen lassen sich gerade nicht lesen. Das Problem steht im Protokoll des Servers.</p>
     {:else}
+      <div class="notice-bar">
+        <div role="status">
+          {#if notice.kind === 'ok'}<p class="status-line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>{notice.text}</span></p>{/if}
+        </div>
+        {#if notice.kind === 'error'}<p class="error" role="alert">{notice.text}</p>{/if}
+      </div>
       <div class="focus" class:single={others.length === 0}>
         <article class="focus-main">
           <div class="sec-head">
@@ -120,15 +238,13 @@
           {#if own && own.items.length}
             <ul>
               {#each own.items as item (item.id)}
-                <li class="task" class:done={item.done}>
-                  <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
-                  <span class="t">{#if item.done}<span class="sr">Erledigt: </span>{/if}{item.text}</span>
-                </li>
+                {@render taskRow(item, true)}
               {/each}
             </ul>
           {:else}
             <p class="empty">Noch nichts im Fokus. Pro Liste zählen höchstens drei Dinge für heute.</p>
           {/if}
+          <AddForm id="add-own" label="Neu im Fokus" onadd={(text) => add('focus', text)} />
         </article>
         {#if others.length}
           <div class="focus-side">
@@ -141,14 +257,14 @@
                 {#if list.items.length}
                   <ul>
                     {#each list.items as item (item.id)}
-                      <li class="task" class:done={item.done}>
-                        <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
-                        <span class="t">{#if item.done}<span class="sr">Erledigt: </span>{/if}{item.text}</span>
-                      </li>
+                      {@render taskRow(item, list.kind === 'shared')}
                     {/each}
                   </ul>
                 {:else}
                   <p class="empty">Noch nichts auf der Liste.</p>
+                {/if}
+                {#if list.kind === 'shared'}
+                  <AddForm id="add-shared" label="Neu bei Gemeinsam" onadd={(text) => add('focus', text, true)} />
                 {/if}
               </section>
             {/each}
@@ -158,14 +274,36 @@
 
       <div class="morning-below">
         <section>
-          <div class="sec-head"><h2>Inbox</h2><span class="count num">{inbox.length} {inbox.length === 1 ? 'Gedanke' : 'Gedanken'}</span></div>
+          <div class="sec-head"><h2 bind:this={inboxHeading} tabindex="-1">Inbox</h2><span class="count num">{inbox.length} {inbox.length === 1 ? 'Gedanke' : 'Gedanken'}</span></div>
           {#if inbox.length}
             <ul class="inbox">
-              {#each inbox as item (item.id)}<li>{item.text}</li>{/each}
+              {#each inbox as item (item.id)}
+                <li class="in-row">
+                  <p class="in-text">{item.text}</p>
+                  {#if dropping === item.id}
+                    <div class="in-actions" role="group" aria-label={`Verwerfen bestätigen: ${item.text}`}>
+                      <span class="small in-ask">Diesen Gedanken verwerfen?</span>
+                      <button type="button" class="btn sm" onclick={() => { dropping = 0; }}>Abbrechen</button>
+                      <button type="button" class="btn sm primary" disabled={ticking.includes(item.id)} onclick={() => drop(item.id)}>Ja, verwerfen</button>
+                    </div>
+                  {:else}
+                    <div class="in-actions">
+                      <label class="sr" for={`to-${item.id}`}>Liste für diesen Gedanken: {item.text}</label>
+                      <select id={`to-${item.id}`} class="field in-select" bind:value={targets[item.id]}>
+                        <option value="">Liste wählen</option>
+                        {#each Object.entries(TARGETS) as [key, name] (key)}<option value={key}>{name}</option>{/each}
+                      </select>
+                      <button type="button" class="btn sm" disabled={!targets[item.id] || ticking.includes(item.id)} onclick={() => assign(item)} aria-label={`Zuordnen: ${item.text}`}>Zuordnen</button>
+                      <button type="button" class="btn sm" disabled={ticking.includes(item.id)} onclick={() => { dropping = item.id; }} aria-label={`Verwerfen: ${item.text}`}>Verwerfen</button>
+                    </div>
+                  {/if}
+                </li>
+              {/each}
             </ul>
           {:else}
             <p class="empty">Die Inbox ist leer. Was dir einfällt, sagst du dem Assistenten, er legt es hier ab.</p>
           {/if}
+          <AddForm id="add-inbox" label="Neuer Gedanke" onadd={(text) => add('inbox', text)} />
         </section>
         <aside>
           <div class="aside-block joy">
@@ -176,6 +314,7 @@
             {:else}
               <p class="empty">Noch keine Idee auf der Liste.</p>
             {/if}
+            <AddForm id="add-joy" label="Neue Idee" onadd={(text) => add('joy', text)} />
           </div>
           <div class="aside-block goal">
             <h3>Umsatzziel {monthName}</h3>
@@ -234,3 +373,20 @@
     {/if}
   </div>
 </div>
+
+{#snippet taskRow(item, writable)}
+  <li class="task" class:done={item.done}>
+    {#if writable && !item.done}
+      <button type="button" class="tick" aria-label={`Als erledigt abhaken: ${item.text}`} disabled={ticking.includes(item.id)} onclick={() => tick(item)}>
+        <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+      </button>
+    {:else}
+      <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+    {/if}
+    <span class="t">{#if item.done}<span class="sr">Erledigt: </span>{/if}{item.text}</span>
+  </li>
+{/snippet}
+
+{#if asking}
+  <ConfirmDialog onconfirmed={confirmed} oncancel={cancelled} reason="Verwerfen löscht den Eintrag und braucht eine frische Bestätigung." />
+{/if}
