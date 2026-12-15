@@ -3,6 +3,7 @@
   import { session, signedOut } from '../lib/session.svelte.js';
   import { setOrbState, setPaused, prefersReducedMotion } from '../lib/orb.js';
   import OrbStage from '../layout/OrbStage.svelte';
+  import OpenPoints from '../components/OpenPoints.svelte';
   import AddForm from '../components/AddForm.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
 
@@ -349,6 +350,10 @@
         <button class="linkish" type="button" aria-pressed={paused} onclick={toggleMotion}>{paused ? 'Animation fortsetzen' : 'Animation anhalten'}</button>
       {/if}
     </section>
+
+    {#if load === 'ready' && today?.focus && !today.focus.unavailable}
+      <OpenPoints points={today.focus.points ?? []} />
+    {/if}
 
     {#if approvals !== null || approvalsError}
       <section class="needs" aria-labelledby="needs-h">

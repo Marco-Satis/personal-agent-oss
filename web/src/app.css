@@ -170,6 +170,14 @@ button { cursor: pointer; }
 .need small { display: block; color: var(--muted); font-size: 14px; margin-top: 2px; }
 .count.attn { color: var(--signal); font-weight: 600; }
 
+/* ---------- side: open points (read only) ---------- */
+.point { display: flex; flex-direction: column; gap: 2px; padding: 12px 0; border-top: 1px solid var(--border); font-weight: 500; }
+.point:first-child { border-top: 0; }
+.pmeta { font-size: 14px; font-weight: 400; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+.pmeta .nw { white-space: nowrap; }
+.pmeta .late { color: var(--signal); font-weight: 500; }
+.pmeta .late strong { font-weight: 700; }
+
 /* ---------- controls ---------- */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: var(--r-control); border: 1px solid var(--border-strong); background: var(--surface); font-weight: 500; font-size: 15px; text-decoration: none; color: var(--text); transition: background-color var(--t-hover) var(--ease-quad), border-color var(--t-hover) var(--ease-quad); }
 .btn:hover { background: var(--raised); border-color: var(--border-input); }

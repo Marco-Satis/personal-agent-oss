@@ -95,10 +95,10 @@ function freePort() {
   });
 }
 
-async function startHost({ locked = false, password }) {
+async function startHost({ locked = false, password, points = 'none' }) {
   const stateDir = mkdtempSync(join(tmpdir(), 'pa-e2e-'));
   const port = await freePort();
-  const args = [join(here, 'server.py'), '--state-dir', stateDir, '--port', String(port), ...(locked ? ['--locked'] : [])];
+  const args = [join(here, 'server.py'), '--state-dir', stateDir, '--port', String(port), ...(locked ? ['--locked'] : []), '--points', points];
   const child = spawn('python3', args, {
     cwd: repo,
     env: { ...process.env, PYTHONPATH: join(repo, 'src'), E2E_PASSWORD: password },
@@ -363,6 +363,79 @@ async function lockedFlow(browser, password) {
   }
 }
 
+// --- scenario 3: open points on Heute (steward V0, read only), three states ---
+
+async function signUp(page, host, password) {
+  await page.goto(`${host.origin}/app/#setup=${host.token}`);
+  await heading(page, 'Konto einrichten').waitFor(T);
+  const secret = (await page.locator('#secret').innerText()).replace(/\s+/g, '');
+  await page.locator('#newpw').fill(password);
+  await page.locator('#repeat').fill(password);
+  await page.locator('#code').fill(totp(secret, nowStep()));
+  await page.getByRole('button', { name: 'Konto einrichten' }).click();
+  await heading(page, 'Wiederherstellungscodes').waitFor(T);
+  await page.getByRole('button', { name: 'Ich habe die Codes gespeichert' }).click();
+  await heading(page, new RegExp(USER, 'i')).waitFor(T);
+}
+
+async function pointsFlow(browser, viewport, label, how, password) {
+  log(`scenario open points (${how}) @ ${label} (${viewport.width}x${viewport.height})`);
+  const host = await startHost({ password, points: how });
+  const { context, page, problems } = await openPage(browser, viewport);
+  try {
+    await signUp(page, host, password);
+    const card = page.locator('section.points');
+    await card.getByRole('heading', { name: 'Offene Punkte', level: 2 }).waitFor(T);
+    const rows = page.locator('#points-list li.point');
+    if (how === 'none') {
+      await step(page, 'empty state', async () => {
+        await card.getByText('Keine offenen Punkte.').waitFor(T);
+        ok((await card.getByText('nichts offen').count()) === 1, 'count says "nichts offen"');
+        ok((await rows.count()) === 0, 'no rows');
+      });
+    } else if (how === 'few') {
+      await step(page, 'three points: overdue, deadline, condition; markup stays text', async () => {
+        await rows.first().waitFor(T);
+        ok((await rows.count()) === 3, 'three rows, no fold');
+        ok((await card.getByRole('button').count()) === 0, 'no fold button below five points');
+        const first = await rows.nth(0).innerText();
+        ok(first.includes('<b>prüfen</b>'), 'the markup of the point text is shown as text');
+        ok(/bis \d\d\.\d\d\./.test(first) && first.includes('überfällig') && first.includes('10 min'), 'deadline, "überfällig" and minutes on the overdue point');
+        const second = await rows.nth(1).innerText();
+        ok(/bis \d\d\.\d\d\./.test(second) && !second.includes('überfällig') && second.includes('25 min'), 'deadline without "überfällig"');
+        ok((await rows.nth(2).innerText()).includes('wenn die Änderungen eingearbeitet sind'), 'condition as "wenn …"');
+        ok((await card.locator('b, img, script').count()) === 0, 'no element was created from the text');
+        ok(!(await page.evaluate(() => '__pwned' in window)), 'the injected handler did not run');
+        ok((await card.getByRole('textbox').count()) === 0, 'read only: no input in the card');
+      });
+    } else {
+      await step(page, 'six points: three shown, "+3 weitere" unfolds and folds', async () => {
+        await rows.first().waitFor(T);
+        ok((await rows.count()) === 3, 'three rows while folded');
+        const more = card.getByRole('button', { name: '+3 weitere' });
+        await more.waitFor(T);
+        ok((await more.getAttribute('aria-expanded')) === 'false', 'aria-expanded is false');
+        await shot(page, `${label}-punkte-zugeklappt`);
+        await more.click();
+        ok((await rows.count()) === 6, 'six rows after unfolding');
+        await shot(page, `${label}-punkte-aufgeklappt`);
+        await card.getByRole('button', { name: 'Weniger anzeigen' }).click();
+        ok((await rows.count()) === 3, 'three rows again');
+      });
+    }
+    if (how !== 'many') await shot(page, `${label}-punkte-${how}`);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    if (overflow > 0) findings.push(`${label} points ${how}: the page is ${overflow}px wider than the viewport`);
+    for (const problem of problems) {
+      if (/^dialog:/.test(problem)) throw new Error(`an injected script opened a ${problem}`);
+      findings.push(`${label} points ${how}: ${problem}`);
+    }
+  } finally {
+    await context.close();
+    await host.stop();
+  }
+}
+
 // --- run ---
 
 const started = Date.now();
@@ -373,6 +446,9 @@ try {
   await mainFlow(browser, { width: 1280, height: 800 }, 'desktop', password);
   await mainFlow(browser, { width: 390, height: 844 }, 'phone', password);
   await lockedFlow(browser, password);
+  for (const [vp, label] of [[{ width: 1280, height: 800 }, 'desktop'], [{ width: 390, height: 844 }, 'phone']]) {
+    for (const how of ['none', 'few', 'many']) await pointsFlow(browser, vp, label, how, password);
+  }
 } catch (error) {
   failure = error;
 } finally {
@@ -384,4 +460,4 @@ if (failure) {
   console.error(`E2E FAIL after ${seconds}s: ${failure.message}`);
   process.exit(1);
 }
-log(`E2E OK in ${seconds}s (3 scenarios, ${findings.length} notes)`);
+log(`E2E OK in ${seconds}s (9 scenarios, ${findings.length} notes)`);

@@ -5,7 +5,7 @@ ApprovalInbox, make_web_server), but with a fake telephony provider and a fake n
 no network beyond loopback. It prints exactly one JSON line with the port and the one-time setup link token, then
 serves until it gets SIGTERM.
 
-  python3 web/e2e/server.py --state-dir DIR --port PORT [--locked]
+  python3 web/e2e/server.py --state-dir DIR --port PORT [--locked] [--points none|few|many]
 
 The test password comes from E2E_PASSWORD (set by run.mjs). `--locked` sets the account up in advance and fills the
 daily cap of wrong codes (W-M2), so the browser meets the HTTP-423 answer without fifty failed attempts.
@@ -20,9 +20,11 @@ import signal
 import sys
 import threading
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 from personal_agent.config import Config
+from personal_agent.focus import OWNER_ID, FocusStore, Person
 from personal_agent.remote import ApprovalInbox
 from personal_agent.server import Agent
 from personal_agent.telephony import FakeProvider
@@ -30,6 +32,8 @@ from personal_agent.web import auth
 from personal_agent.web.listener import make_web_server
 
 USER = "testnutzer"
+# Open points (steward V0) in the throw-away state: the text of the first one is markup and must stay plain text.
+MARKUP_POINT = "Rechnung <b>prüfen</b> <img src=x onerror=\"window.__pwned=1\">"
 APPROVAL_SUMMARY = "file notes/a.md <script>window.__pwned = 1</script>"  # must be shown as plain text
 
 
@@ -38,11 +42,29 @@ class FakeNotifier:
         return True
 
 
+def seed_points(state_dir: Path, how: str) -> None:
+    """few: 3 points (overdue, deadline, condition); many: 6 points (the app folds from five). none: nothing."""
+    if how == "none":
+        return
+    store = FocusStore(state_dir)
+    me = Person(OWNER_ID, "owner")
+    today = date.today()
+    store.add_point(me, MARKUP_POINT, due=(today - timedelta(days=2)).isoformat(), minutes=10)
+    store.add_point(me, "Steuerunterlagen an die Beratung schicken", due=(today + timedelta(days=5)).isoformat(), minutes=25)
+    store.add_point(me, "Vertrag unterschreiben", condition="wenn die Änderungen eingearbeitet sind", minutes=5)
+    if how == "many":
+        store.add_point(me, "Angebot für den Neukunden durchsehen und mit einem sehr langen Zusatz versehen, damit der Umbruch sichtbar wird",
+                        due=(today + timedelta(days=9)).isoformat(), minutes=45)
+        store.add_point(me, "Termin beim Zahnarzt verschieben", minutes=5)
+        store.add_point(me, "Reifenwechsel buchen", due=(today + timedelta(days=30)).isoformat(), minutes=15)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--locked", action="store_true")
+    parser.add_argument("--points", choices=("none", "few", "many"), default="none")
     args = parser.parse_args()
     password = os.environ.get("E2E_PASSWORD", "")
     state_dir = Path(args.state_dir)
@@ -63,6 +85,7 @@ def main() -> int:
     else:
         token = accounts.start_setup(USER)
         inbox.register("Write", 2, APPROVAL_SUMMARY, 600)
+    seed_points(state_dir, args.points)
     server = make_web_server(agent)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     done = threading.Event()
