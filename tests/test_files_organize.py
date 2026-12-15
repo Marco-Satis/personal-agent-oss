@@ -643,6 +643,45 @@ def test_an_unsafe_journal_blocks_the_change_before_it_happens(svc, rec, org, tr
     assert os.path.isfile(os.path.join(rec.root.path, "a.txt"))
 
 
+def test_a_pipe_in_the_app_folder_is_refused_and_never_blocks_the_open(svc, rec, org, tree, tmp_path):
+    item = find(svc, rec, "a.txt")  # F-14: O_NONBLOCK, the S_ISREG check refuses the pipe
+    app = os.path.join(rec.root.path, files.APP_DIR)
+    os.mkdir(app, 0o700)
+    os.mkfifo(os.path.join(app, "journal.jsonl"))
+    outcome = []
+
+    def run():
+        try:
+            org.rename(rec, item["id"], "b.txt", item["etag"], "marco")
+            outcome.append("renamed")
+        except RootError:
+            outcome.append("refused")
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert outcome == ["refused"] and os.path.isfile(os.path.join(rec.root.path, "a.txt"))
+    app_fd = os.open(app, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.mkfifo(os.path.join(app, "reader.pipe"))
+        probe = []
+        thread = threading.Thread(target=lambda: probe.append(_refused(filejournal._open_regular, app_fd,
+                                                                       "reader.pipe", os.O_RDONLY)), daemon=True)
+        thread.start()
+        thread.join(10)
+        assert probe == [True]  # without O_NONBLOCK a read-only open of a pipe waits for a writer forever
+    finally:
+        os.close(app_fd)
+
+
+def _refused(call, *args) -> bool:
+    try:
+        call(*args)
+    except RootError:
+        return True
+    return False
+
+
 def test_a_journal_that_cannot_be_written_does_not_undo_the_change(svc, rec, org, tree, monkeypatch):
     item = find(svc, rec, "a.txt")
 

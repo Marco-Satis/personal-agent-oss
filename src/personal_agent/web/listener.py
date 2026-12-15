@@ -1143,10 +1143,20 @@ class WebHandler(Handler):
             rec, int(number) if number.isdigit() and len(number) < 10 else None, self.user or "?"),
             need_match=False, need_id=False)
 
+    def _files_read_rate(self) -> bool:
+        """True when the read may go on; otherwise the 429 is sent (journal and trash list count like every file read, F-06)."""
+        wait = self.web.file_rate.hit(self.session_token or "")
+        if wait:
+            self._rate_limited(wait)
+            return False
+        return True
+
     def _web_files_journal(self, params: dict, query: str, body: bytes) -> None:
         config = self.agent.config
         if "files" not in config.modules:
             self._json(404, {"error": "not found"})
+            return
+        if not self._files_read_rate():
             return
         role = self._role()
         if not (allowed(role, "files.view", own=False) and allowed(role, "files.organize", own=False)):
@@ -1206,6 +1216,8 @@ class WebHandler(Handler):
         config = self.agent.config
         if "files" not in config.modules:
             self._json(404, {"error": "not found"})
+            return
+        if not self._files_read_rate():
             return
         role = self._role()
         if not all(allowed(role, action, own=False) for action in ("files.view", "files.organize", "files.trash")):

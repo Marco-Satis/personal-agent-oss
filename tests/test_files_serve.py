@@ -396,6 +396,20 @@ def test_the_read_rate_limit_counts_lists_and_content_alike(app):
     assert raw(base, session, fid)[0] == 200
 
 
+def test_the_journal_and_the_trash_list_count_against_the_read_rate_too(app):
+    web, base, config, folder, session = app  # F-06: both lists used to run past the limit
+    now = [1000.0]
+    web.file_rate = auth.RateLimit(clock=lambda: now[0], general=3)
+    assert fetch(base + "/api/files/journal", session)[0] == 200
+    assert fetch(base + "/api/files/trash", session)[0] == 200
+    assert fetch(base + "/api/files", session)[0] == 200
+    for path in ("/api/files/journal", "/api/files/trash", "/api/files"):
+        code, headers, _ = fetch(base + path, session)
+        assert code == 429 and int(headers["Retry-After"]) >= 1
+    now[0] += 61
+    assert fetch(base + "/api/files/trash", session)[0] == 200
+
+
 def test_the_default_limit_is_120_reads_a_minute_per_session(app):
     web, base, config, folder, session = app
     assert web.file_rate.general == 120

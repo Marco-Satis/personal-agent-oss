@@ -127,7 +127,8 @@ def _open_app_dir(root_fd: int, root: Root) -> int:
 
 def _open_regular(app_fd: int, name: str, flags: int) -> int:
     try:
-        fd = os.open(name, flags | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=app_fd)
+        # O_NONBLOCK: a pipe planted under this name must fail the S_ISREG check below, never block the open (F-14)
+        fd = os.open(name, flags | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=app_fd)
     except OSError:
         raise RootError("the journal is not usable") from None
     info = os.fstat(fd)
