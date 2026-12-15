@@ -188,10 +188,14 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def send(subscription: dict, title: str, ref: str, keys: VapidKeys, subject: str, *, ttl_s: int = 3600,
-         opener=None, timeout_s: float = 10) -> str:  # noqa: ANN001 - opener for tests
-    """Post one notice. Returns "ok", "gone" (404/410: drop the subscription) or "failed"."""
+         opener=None, timeout_s: float = 10, body: str | None = None) -> str:  # noqa: ANN001 - opener for tests
+    """Post one notice. Returns "ok", "gone" (404/410: drop the subscription) or "failed".
+    `body` is optional; the payload stays `{title, ref}` without it (approval notices)."""
     endpoint = check_endpoint(subscription.get("endpoint"))
-    payload = json.dumps({"title": str(title)[:120], "ref": str(ref)[:64]}, ensure_ascii=False).encode()
+    fields = {"title": str(title)[:120], "ref": str(ref)[:64]}
+    if body is not None:
+        fields["body"] = str(body)[:200]
+    payload = json.dumps(fields, ensure_ascii=False).encode()
     body = encrypt(payload, subscription.get("p256dh"), subscription.get("auth"))
     request = urllib.request.Request(endpoint, data=body, method="POST", headers={
         "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream", "TTL": str(int(ttl_s)),
@@ -210,6 +214,26 @@ def send(subscription: dict, title: str, ref: str, keys: VapidKeys, subject: str
 PUSH_FILE = "push.json"
 MAX_SUBSCRIPTIONS_PER_PERSON = 5
 TITLES = {"de": "Freigabe wartet", "en": "Approval waiting"}
+
+# Security notices (2d): a fixed vocabulary, so a notice can never carry an address, a code or a name.
+# code -> (German title, English title); the body is only "at <time>" plus a fixed sentence.
+NOTICE_TITLES = {
+    "signin": ("Neue Anmeldung", "New sign-in"),
+    "code_lock": ("Zu viele falsche Codes", "Too many wrong codes"),
+    "code_unlock": ("Code-Sperre aufgehoben", "Code lock lifted"),
+    "second_factor": ("Falsche Codes bei der Anmeldung", "Wrong codes at sign-in"),
+    "recovery": ("Wiederherstellungscode benutzt", "Recovery code used"),
+    "settings": ("Einstellungen geändert", "Settings changed"),
+    "passkey_add": ("Passkey hinzugefügt", "Passkey added"),
+    "passkey_remove": ("Passkey entfernt", "Passkey removed"),
+    "signout_all": ("Überall abgemeldet", "Signed out everywhere"),
+    "account": ("Konto eingerichtet", "Account set up"),
+}
+NOTICE_BODIES = {"de": "Um {time} Uhr. Wenn du das nicht warst, öffne die App und prüfe die Anmeldungen.",
+                 "en": "At {time}. If this was not you, open the app and check the sign-ins."}
+NOTICE_KEY_WINDOW_S = 60 * 60   # the same key once per hour per person, as Notifier does for LIMITED_KINDS
+NOTICE_RATE_WINDOW_S = 10 * 60  # and at most this many per person and window
+NOTICE_RATE_LIMIT = 10
 
 
 def check_subscription(data: object) -> dict:
@@ -263,41 +287,56 @@ class Subscriptions:
 
 
 class PushSender:
-    """One background thread posts notices, so a slow push service never delays an approval."""
+    """One background thread posts notices, so a slow push service never delays an approval or a sign-in."""
 
     def __init__(self, subscriptions: Subscriptions, keys: VapidKeys, subject: str, language: str = "en",
-                 may_receive=lambda person, ref="": True, opener=None) -> None:  # noqa: ANN001
+                 may_receive=lambda person, ref="": True, opener=None, recipients=None,  # noqa: ANN001
+                 clock=time.monotonic) -> None:
         import queue
 
         self.subscriptions, self.keys, self.subject = subscriptions, keys, subject
-        self.title = TITLES.get(language, TITLES["en"])
+        self.language = language if language in TITLES else "en"
+        self.title = TITLES[self.language]
         self.may_receive = may_receive
+        self.recipients = recipients or (lambda person: {person} if person else set())
         self.opener = opener
-        self._queue: "queue.Queue[str]" = queue.Queue(maxsize=100)
+        self.clock = clock
+        self._queue: "queue.Queue[tuple]" = queue.Queue(maxsize=100)
         self._thread: "threading.Thread | None" = None
         self._lock = threading.Lock()
+        self._seen: dict[tuple[str, str], float] = {}  # (person, key) -> last notice
+        self._recent: dict[str, list[float]] = {}      # person -> times of the last notices
+
+    def _start(self) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True, name="web-push")
+                self._thread.start()
 
     def approval_listener(self, kind: str, entry) -> None:  # noqa: ANN001 - remote.PendingApproval
         if kind != "new":
             return
         try:
-            self._queue.put_nowait(entry.id)
+            self._queue.put_nowait(("approval", entry.id))
         except Exception:  # noqa: BLE001 - a full queue drops the notice, never the approval
             return
-        with self._lock:
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, daemon=True, name="web-push")
-                self._thread.start()
+        self._start()
 
     def _run(self) -> None:
         import queue
 
         while True:
             try:
-                ref = self._queue.get(timeout=30)
+                job = self._queue.get(timeout=30)
             except queue.Empty:
                 return
-            self.deliver(ref)
+            try:
+                if job[0] == "approval":
+                    self.deliver(job[1])
+                else:
+                    self._deliver_notice(*job[1:])
+            except Exception:  # noqa: BLE001 - one bad job never ends the sender
+                continue
 
     def deliver(self, ref: str) -> int:
         """Send one notice to every allowed subscription; drops the ones the service reports gone."""
@@ -305,11 +344,61 @@ class PushSender:
         for person, sub in self.subscriptions.all():
             if not self.may_receive(person, ref):
                 continue
-            try:
-                result = send(sub, self.title, ref, self.keys, self.subject, opener=self.opener)
-            except PushError:
-                result = "gone"  # a stored subscription that no longer passes the checks
-            if result == "gone":
-                self.subscriptions.remove(person, str(sub.get("endpoint")))
-            sent += result == "ok"
+            sent += self._post(person, sub, self.title, ref) == "ok"
+        return sent
+
+    def _post(self, person: str, sub: dict, title: str, ref: str, body: str | None = None) -> str:
+        try:
+            result = send(sub, title, ref, self.keys, self.subject, opener=self.opener, body=body)
+        except PushError:
+            result = "gone"  # a stored subscription that no longer passes the checks
+        if result == "gone":
+            self.subscriptions.remove(person, str(sub.get("endpoint")))
+        return result
+
+    # --- security notices (2d) ---
+
+    def notice(self, code: str, person: str, key: str | None = None, fallback=None) -> str:  # noqa: ANN001
+        """Queue a security notice for `person` and the people `recipients(person)` adds (the owners).
+
+        Returns "none" when nobody concerned has a subscription (the caller uses its other channel), "limited"
+        when the same key was sent within the hour or the rate cap is reached (nothing goes out), else "queued".
+        `fallback` runs in the background thread when no subscription accepted the notice. Never raises."""
+        try:
+            if code not in NOTICE_TITLES:
+                return "none"
+            people = set(self.recipients(person)) | ({person} if person else set())
+            targets = [(p, s) for p, s in self.subscriptions.all() if p in people]
+            if not targets:
+                return "none"
+            if not self._allow(sorted(people), key or code + ":" + person):
+                return "limited"
+            when = time.strftime("%H:%M")
+            self._queue.put_nowait(("notice", code, targets, when, fallback))
+            self._start()
+            return "queued"
+        except Exception:  # noqa: BLE001 - a notice never blocks a sign-in
+            return "none"
+
+    def _allow(self, people: list[str], key: str) -> bool:
+        now = self.clock()
+        with self._lock:
+            for p in people:
+                recent = [t for t in self._recent.get(p, []) if now - t < NOTICE_RATE_WINDOW_S]
+                self._recent[p] = recent
+                last = self._seen.get((p, key))
+                if (last is not None and now - last < NOTICE_KEY_WINDOW_S) or len(recent) >= NOTICE_RATE_LIMIT:
+                    return False
+            for p in people:
+                self._recent[p].append(now)
+                self._seen[(p, key)] = now
+        return True
+
+    def _deliver_notice(self, code: str, targets: list, when: str, fallback) -> int:  # noqa: ANN001
+        index = 0 if self.language == "de" else 1
+        title = NOTICE_TITLES[code][index]
+        body = NOTICE_BODIES[self.language].format(time=when)
+        sent = sum(self._post(person, sub, title, "n-" + code, body) == "ok" for person, sub in targets)
+        if not sent and fallback is not None:
+            fallback()
         return sent

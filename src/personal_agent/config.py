@@ -263,6 +263,7 @@ TASK_DETAIL_MODES = ("counts", "title")
 TELEGRAM_TASK_MODES = ("queue", "off")
 MAIL_TELEGRAM_MODES = ("off", "counts", "subjects", "full")
 MAIL_PUSH_MODES = ("off", "count", "detail", "full")
+SECURITY_PUSH_MODES = ("auto", "on", "off")
 _KEEP_SENDER_RE = re.compile(r"(?:[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64})?@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _TRUE = ("1", "true", "yes", "on")
 _FALSE = ("0", "false", "no", "off")
@@ -412,6 +413,7 @@ class Config:
     mail_sort_days: int = 7  # PA_MAIL_SORT_DAYS: only INBOX mail of the last N days is sorted (1-60)
     mail_poll_min: int = 0  # PA_MAIL_POLL_MIN: serve checks the mail every N minutes (5-60); 0 = off
     mail_push: str = "count"  # PA_MAIL_PUSH: off | count | detail (plus sender, subject) | full (plus urgency, text)
+    security_push: str = "auto"  # PA_SECURITY_PUSH: auto | on | off (browser web push for security notices, 2d)
     mail_summary_model: str | None = None  # PA_MAIL_SUMMARY_MODEL: local model that summarizes for "full"
     ollama_url: str = DEFAULT_OLLAMA_URL   # PA_OLLAMA_URL: loopback only, mail text never leaves the machine
 
@@ -649,6 +651,9 @@ class Config:
         if mail_poll_min != 0 and not 5 <= mail_poll_min <= 60:
             raise ConfigError("PA_MAIL_POLL_MIN must be 0 (off) or between 5 and 60 minutes")
         mail_push = (_env("PA_MAIL_PUSH", "count") or "count").lower()
+        security_push = (_env("PA_SECURITY_PUSH", "auto") or "auto").lower()
+        if security_push not in SECURITY_PUSH_MODES:
+            raise ConfigError("PA_SECURITY_PUSH must be 'auto', 'on' or 'off'")
         if mail_push not in MAIL_PUSH_MODES:
             raise ConfigError("PA_MAIL_PUSH must be 'off', 'count', 'detail' or 'full'")
         mail_summary_model = (_env("PA_MAIL_SUMMARY_MODEL", "") or "").strip()
@@ -757,6 +762,7 @@ class Config:
             mail_sort_days=mail_sort_days,
             mail_poll_min=mail_poll_min,
             mail_push=mail_push,
+            security_push=security_push,
             mail_summary_model=mail_summary_model,
             ollama_url=ollama_url,
         )

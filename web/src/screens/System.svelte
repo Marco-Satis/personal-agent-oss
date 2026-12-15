@@ -2,9 +2,10 @@
   import { api, ApiError } from '../lib/api.js';
   import { signedOut } from '../lib/session.svelte.js';
   import { when } from '../lib/format.js';
+  import BrowserNotices from '../components/BrowserNotices.svelte';
 
-  // System: read only. What GET /api/system delivers is shown as states with words and a shape, never by colour
-  // alone. Nothing here changes anything, and no key, token or address is ever listed.
+  // System: shows what GET /api/system delivers as states with words and a shape, never by colour alone. No key,
+  // token or address is ever listed. The one switch (Hinweise im Browser) changes only this device.
   let sys = $state(null);
   let load = $state('loading'); // loading | ready | error
   let stale = $state(false); // a refresh failed after the first load: what is shown may be old
@@ -87,7 +88,7 @@
       <button class="linkish" type="button" onclick={() => { load = 'loading'; refresh(); }}>Noch einmal versuchen</button>
     </p>
   {:else}
-    <p class="lead">Hier siehst du, ob alles läuft. Die Seite zeigt nur an, sie ändert nichts.</p>
+    <p class="lead">Hier siehst du, ob alles läuft. Die Seite zeigt nur an. Nur der Schalter bei den Hinweisen betrifft dieses Gerät.</p>
     {#if stale}
       <p class="error" role="alert">Der Zustand konnte nicht aktualisiert werden. Die Anzeige unten ist vielleicht nicht mehr aktuell.</p>
       <button class="linkish" type="button" onclick={refresh}>Noch einmal laden</button>
@@ -151,6 +152,8 @@
         {/if}
         <small class="muted">Adressen und Passwörter zeigt diese Seite nie. <a href="#/verbindungen">Mehr unter Verbindungen</a>.</small>
       </section>
+
+      <BrowserNotices pushKey={sys.push_key ?? ''} />
     </div>
   {/if}
 </div>

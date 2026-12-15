@@ -197,3 +197,188 @@ def test_a_new_approval_is_pushed_and_gone_subscriptions_are_dropped(app):
     assert json.loads(_decrypt(request.data, UA_PRIVATE, AUTH)) == {"title": "Approval waiting", "ref": entry.id}
     sender.opener = FakeOpener(error=urllib.error.HTTPError(FCM, 410, "Gone", {}, None))
     assert sender.deliver(entry.id) == 0 and sender.subscriptions.all() == []
+
+
+# --- security notices by web push (2d, PA_SECURITY_PUSH) ---------------------------------------------------
+
+import re  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from personal_agent.config import Config, ConfigError  # noqa: E402
+from personal_agent.roles import Role  # noqa: E402
+from personal_agent.server import Agent  # noqa: E402
+from personal_agent.telephony import FakeProvider  # noqa: E402
+from personal_agent.web.auth import Accounts  # noqa: E402
+from personal_agent.web.listener import make_web_server  # noqa: E402
+from test_web_auth import ORIGIN, set_up  # noqa: E402
+
+
+def _sub(n):
+    return {"endpoint": f"https://fcm.googleapis.com/fcm/send/device-{n}", "p256dh": UA_PUBLIC, "auth": AUTH}
+
+
+def _wait(condition, seconds=5):
+    end = time.time() + seconds
+    while time.time() < end and not condition():
+        time.sleep(0.01)
+    return condition()
+
+
+class Said:
+    """A notifier that records what would go to ntfy."""
+
+    def __init__(self):
+        self.items = []
+
+    def send(self, kind, build, key=None):
+        self.items.append((kind, build(None), key))
+
+
+@pytest.fixture
+def secure(tmp_path):
+    """make(mode, language) -> (server, base, config, sender, said, session); servers are shut down afterwards."""
+    started = []
+
+    def make(mode="auto", language="en"):
+        config = Config(state_dir=tmp_path / f"s{len(started)}", status_dir=tmp_path / f"x{len(started)}", port=0,
+                        web_port=0, web_enabled=True, web_origin=ORIGIN, security_push=mode, language=language)
+        agent = Agent(config, provider=FakeProvider())
+        agent.notifier = said = Said()
+        server = make_web_server(agent)
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        started.append(server)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        _, _, done, headers = set_up(base, config)
+        from test_web_auth import jar
+
+        session = {"Cookie": jar(headers), "X-CSRF-Token": done["csrf"]}
+        sender = server.RequestHandlerClass.web.push
+        sender.opener = FakeOpener()
+        said.items.clear()  # the set-up sign-in said its own piece
+        return server, base, config, sender, said, session
+
+    yield make
+    for server in started:
+        server.shutdown()
+        server.server_close()
+
+
+def _people(config):
+    accounts = Accounts(config.state_dir)
+    accounts.start_setup("pia", Role.OFFICE)
+    accounts.start_setup("lena", Role.EMPLOYEE)
+    accounts.start_setup("omar", Role.OWNER)
+
+
+def test_a_notice_reaches_the_person_and_every_owner_and_no_one_else(secure):
+    _, _, config, sender, _, _ = secure()
+    _people(config)
+    for n, person in enumerate(("marco", "pia", "lena", "omar")):
+        sender.subscriptions.add(person, _sub(n))
+    assert sender.notice("signin", "pia") == "queued"  # pia is the person, marco and omar are owners
+    assert _wait(lambda: len(sender.opener.requests) == 3)
+    time.sleep(0.1)
+    assert sorted(r.full_url for r in sender.opener.requests) == sorted(_sub(n)["endpoint"] for n in (0, 1, 3))
+    payload = json.loads(_decrypt(sender.opener.requests[0].data, UA_PRIVATE, AUTH))
+    assert set(payload) == {"title", "body", "ref"} and payload["title"] == "New sign-in"
+    assert re.fullmatch(r"At \d\d:\d\d\. If this was not you, open the app and check the sign-ins\.", payload["body"])
+    assert len(sender.opener.requests[0].data) < 1024
+
+
+def test_notices_use_the_language_and_carry_no_address_code_or_name(secure):
+    _, _, config, sender, _, _ = secure(language="de")
+    sender.subscriptions.add("marco", _sub(1))
+    for code in push.NOTICE_TITLES:
+        sender.opener.requests.clear()
+        sender._seen.clear()
+        assert sender.notice(code, "marco") == "queued"
+        assert _wait(lambda: len(sender.opener.requests) == 1)
+        payload = json.loads(_decrypt(sender.opener.requests[0].data, UA_PRIVATE, AUTH))
+        assert payload["title"] == push.NOTICE_TITLES[code][0] and payload["ref"] == "n-" + code
+        assert re.fullmatch(r"Um \d\d:\d\d Uhr\. Wenn du das nicht warst, öffne die App und prüfe die Anmeldungen\.",
+                            payload["body"])
+        assert "marco" not in json.dumps(payload) and not re.search(r"\d+\.\d+\.\d+", json.dumps(payload))
+    assert sender.notice("unknown", "marco") == "none"  # only the fixed vocabulary can be sent
+
+
+def test_the_same_key_goes_out_once_an_hour_and_the_rate_is_capped(tmp_path):
+    now = [1000.0]
+    sender = push.PushSender(push.Subscriptions(tmp_path), VapidKeys.load_or_create(tmp_path), "https://a.example",
+                             opener=FakeOpener(), clock=lambda: now[0])
+    sender.subscriptions.add("marco", _sub(1))
+    assert sender.notice("signin", "marco") == "queued"
+    assert sender.notice("signin", "marco") == "limited"
+    assert sender.notice("passkey_add", "marco") == "queued"  # another key is its own notice
+    now[0] += 3601
+    assert sender.notice("signin", "marco") == "queued"
+    for n in range(20):  # distinct keys: the window cap of ten per person still holds
+        sender.notice("settings", "marco", key=f"k{n}")
+    assert _wait(lambda: sender._queue.empty())
+    assert len(sender._recent["marco"]) == push.NOTICE_RATE_LIMIT
+
+
+def test_a_gone_subscription_is_removed_and_the_fallback_runs(tmp_path):
+    keys = VapidKeys.load_or_create(tmp_path)
+    gone = urllib.error.HTTPError(FCM, 410, "Gone", {}, None)
+    sender = push.PushSender(push.Subscriptions(tmp_path), keys, "https://a.example", opener=FakeOpener(error=gone))
+    sender.subscriptions.add("marco", _sub(1))
+    ran = []
+    assert sender.notice("signin", "marco", fallback=lambda: ran.append(1)) == "queued"
+    assert _wait(lambda: ran) and sender.subscriptions.all() == []
+
+
+def test_auto_uses_the_push_when_there_is_a_subscription_and_ntfy_when_not(secure):
+    server, base, _, sender, said, session = secure("auto")
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert [n[0] for n in said.items] == ["security"] and not sender.opener.requests  # nobody subscribed: ntfy
+
+    server, base, config, sender, said, session = secure("auto")
+    sender.subscriptions.add("marco", _sub(1))
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _wait(lambda: len(sender.opener.requests) == 1)
+    time.sleep(0.1)
+    assert said.items == []  # the push took it: no second channel
+    payload = json.loads(_decrypt(sender.opener.requests[0].data, UA_PRIVATE, AUTH))
+    assert payload["title"] == "Signed out everywhere"
+
+
+def test_auto_falls_back_to_ntfy_when_no_subscription_accepts_the_push(secure):
+    _, base, _, sender, said, session = secure("auto")
+    sender.opener = FakeOpener(error=urllib.error.HTTPError(FCM, 410, "Gone", {}, None))
+    sender.subscriptions.add("marco", _sub(1))
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _wait(lambda: len(said.items) == 1) and sender.subscriptions.all() == []
+    assert "signed out everywhere" in said.items[0][1]  # the ntfy text keeps its details
+
+
+def test_off_never_pushes_and_on_pushes_next_to_ntfy(secure):
+    _, base, _, sender, said, session = secure("off")
+    sender.subscriptions.add("marco", _sub(1))
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    time.sleep(0.2)
+    assert len(said.items) == 1 and sender.opener.requests == []
+
+    _, base, _, sender, said, session = secure("on")
+    sender.subscriptions.add("marco", _sub(1))
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _wait(lambda: len(sender.opener.requests) == 1) and len(said.items) == 1
+
+
+def test_a_failing_push_never_blocks_the_request_and_ntfy_still_goes(secure, monkeypatch):
+    _, base, _, sender, said, session = secure("auto")
+    monkeypatch.setattr(sender.subscriptions, "all", lambda: (_ for _ in ()).throw(OSError("disk")))
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert len(said.items) == 1
+    monkeypatch.setattr(sender, "notice", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    _, base2, _, sender2, said2, session2 = secure("auto")
+    monkeypatch.setattr(sender2, "notice", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert call(base2 + "/api/logout-all", "POST", {}, session2)[0] == 200 and len(said2.items) == 1
+
+
+def test_security_push_is_read_from_the_environment(monkeypatch, tmp_path):
+    base = {"PA_STATE_DIR": str(tmp_path)}
+    assert Config.from_env(base).security_push == "auto"
+    assert Config.from_env({**base, "PA_SECURITY_PUSH": "OFF"}).security_push == "off"
+    with pytest.raises(ConfigError):
+        Config.from_env({**base, "PA_SECURITY_PUSH": "maybe"})

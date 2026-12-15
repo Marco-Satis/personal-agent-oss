@@ -628,6 +628,10 @@ again (`web reset` clears it as well). Reaching the cap sends a `security` notic
 new or removed passkey, "sign out everywhere", used recovery code and change of a sensitive setting sends
 you a notice of the kind `security`. It goes to your ntfy server by default once `PA_NTFY_URL` is set;
 `PA_NOTIFY_SECURITY` picks other channels.
+With `PA_SECURITY_PUSH=auto` (the default) the same notice also goes to the browsers that switched on
+"Hinweise im Browser" (System screen, web push): to the person concerned and to every owner, as a fixed title and a time
+only, never an address or a code; ntfy then follows only if no subscription accepted it. `on` sends both, `off` keeps
+ntfy alone. An instance without an ntfy server needs nothing else.
 
 ```
 pip install -e '.[web]'                           # from the project folder: cryptography, for passkeys and web push

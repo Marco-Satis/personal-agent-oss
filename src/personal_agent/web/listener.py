@@ -378,19 +378,36 @@ class WebHandler(Handler):
     def _rate_limited(self, wait_s: int) -> None:
         self._reply(429, {"error": "rate limited", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
 
-    def _notice(self, text: str, key: str | None = None) -> None:
+    def _notice(self, text: str, key: str | None = None, code: str | None = None, person: str | None = None) -> None:
+        """A security notice. `code` and `person` name it for web push (PA_SECURITY_PUSH, 2d): the browser notice
+        has a fixed title from push.NOTICE_TITLES and the time only; `text` (with the address) goes to ntfy."""
         notifier = self.agent.notifier
-        if notifier is None:
-            return
-        try:
-            notifier.send("security", lambda _target: text, key=key)  # own kind, ntfy by default (MB412)
-        except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in
-            log.warning("sign-in notice failed: %s", type(exc).__name__)
+        mode = self.agent.config.security_push
+        via_push = "none"
+        send_ntfy = notifier is not None
+
+        def ntfy() -> None:
+            if notifier is None:
+                return
+            try:
+                notifier.send("security", lambda _target: text, key=key)  # own kind, ntfy by default (MB412)
+            except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in
+                log.warning("sign-in notice failed: %s", type(exc).__name__)
+
+        if code and person and mode != "off":
+            try:
+                via_push = self.web.push.notice(code, person, key, fallback=ntfy if mode == "auto" else None)
+            except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in; ntfy stays the way out
+                log.warning("web push notice failed: %s", type(exc).__name__)
+            if mode == "auto" and via_push != "none":
+                send_ntfy = False  # a subscription takes it; ntfy follows only if the push reaches nobody
+        if send_ntfy:
+            ntfy()
 
     def _signed_in(self, user: str, how: str) -> None:
         token = self.web.sessions.create(user)
         role = (self.web.accounts.get(user) or {}).get("role")
-        self._notice(f"web sign-in: {user} ({how}) from {self._address()}")
+        self._notice(f"web sign-in: {user} ({how}) from {self._address()}", code="signin", person=user)
         self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(token)},
                     [cookie(SESSION_COOKIE, token, SESSION_MAX_S), cookie(PENDING_COOKIE, "", 0),
                      cookie(DEVICE_COOKIE, device_token(self.web.key, user), DEVICE_MAX_S)])
@@ -411,7 +428,7 @@ class WebHandler(Handler):
         if locked:
             self._notice(f"web: {user} locked for 24 hours after {CODE_FAILS_PER_DAY} wrong codes (last from "
                          f"{self._address()}); only a passkey or a recovery code opens it again",
-                         key=f"code-lock:{user}")
+                         key=f"code-lock:{user}", code="code_lock", person=user)
 
     def _lift_code_lock(self, user: str, how: str) -> None:
         try:
@@ -421,7 +438,7 @@ class WebHandler(Handler):
             return
         if lifted:
             self._notice(f"web: the code lock of {user} was lifted by {how} from {self._address()}",
-                         key=f"code-lock:{user}")
+                         key=f"code-lock:{user}", code="code_unlock", person=user)
 
     def _web_session_state(self, params: dict, query: str, body: bytes) -> None:
         session = self._session()
@@ -473,7 +490,7 @@ class WebHandler(Handler):
             self._wrong_code(user)
             if self.web.pending_login.fail(pending):  # the password was right: someone may be guessing (W-M2)
                 self._notice(f"web: {PENDING_MAX_FAILS} wrong second factors after a correct password for {user} "
-                             f"from {self._address()}; that sign-in was discarded")
+                             f"from {self._address()}; that sign-in was discarded", code="second_factor", person=user)
             self._json(401, {"error": "sign-in failed"})
             return
         self.web.lockout.success(key, self._address())
@@ -489,7 +506,7 @@ class WebHandler(Handler):
         def check(user: str, code: object) -> bool:
             left = self.web.accounts.use_recovery(user, code)
             if left is not None:
-                self._notice(f"web: {user} used a recovery code, {left} left")
+                self._notice(f"web: {user} used a recovery code, {left} left", code="recovery", person=user)
             return left is not None
 
         self._second_factor(body, check, "recovery code", unlocks=True)
@@ -883,7 +900,8 @@ class WebHandler(Handler):
                 log.warning("settings audit failed: %s", type(exc).__name__)
         self.web.events.publish("settings.changed", {"revision": new_revision, "keys": sorted(changes)})
         if sensitive:
-            self._notice(f"web: {self.user} changed {', '.join(sorted(sensitive))} from {self._address()}")
+            self._notice(f"web: {self.user} changed {', '.join(sorted(sensitive))} from {self._address()}",
+                     code="settings", person=self.user)
         # the running loops still read the start configuration: every change applies with the next start
         self._json(200, {"revision": new_revision, "applies": "after restart",
                          "restart_keys": sorted(set(changes) & layers.RESTART_KEYS)})
@@ -982,7 +1000,7 @@ class WebHandler(Handler):
         except (WebAuthnError, AuthError) as exc:
             self._json(400, {"error": str(exc)})
             return
-        self._notice(f"web: {self.user} added a passkey from {self._address()}")
+        self._notice(f"web: {self.user} added a passkey from {self._address()}", code="passkey_add", person=self.user)
         self._json(200, {"ok": True})
 
     def _web_passkey_delete(self, params: dict, query: str, body: bytes) -> None:
@@ -991,7 +1009,7 @@ class WebHandler(Handler):
         if not isinstance(cid, str) or not self.web.accounts.remove_passkey(self.user or "", cid):
             self._json(404, {"error": "no such passkey"})
             return
-        self._notice(f"web: {self.user} removed a passkey")
+        self._notice(f"web: {self.user} removed a passkey", code="passkey_remove", person=self.user)
         self._json(200, {"ok": True})
 
     def _web_login_passkey_begin(self, params: dict, query: str, body: bytes) -> None:
@@ -1034,7 +1052,7 @@ class WebHandler(Handler):
 
     def _web_logout_all(self, params: dict, query: str, body: bytes) -> None:
         ended = self.web.sessions.end_all(self.user or "")
-        self._notice(f"web: {self.user} signed out everywhere ({ended} sessions)")
+        self._notice(f"web: {self.user} signed out everywhere ({ended} sessions)", code="signout_all", person=self.user)
         self._reply(200, {"ok": True, "ended": ended}, [cookie(SESSION_COOKIE, "", 0)],
                     {"Clear-Site-Data": '"cache", "storage"'})
 
@@ -1081,7 +1099,7 @@ class WebHandler(Handler):
         self.web.pending_setup.get(token, take=True)
         session = self.web.sessions.create(user)
         role = (self.web.accounts.get(user) or {}).get("role")
-        self._notice(f"web: account {user} set up from {self._address()}")
+        self._notice(f"web: account {user} set up from {self._address()}", code="account", person=user)
         self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(session),
                           "recovery_codes": codes}, [cookie(SESSION_COOKIE, session, SESSION_MAX_S)])
 
@@ -1157,8 +1175,12 @@ def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThre
         entry = agent.approvals.get(ref) if agent.approvals is not None and ref else None
         return entry is not None and may_see_approval(role, person, entry.level, entry.initiator)
 
+    def notice_recipients(person: str) -> set[str]:  # security notices: the person concerned and every owner (2d)
+        return {person} | {user for user, role, *_ in state.accounts.people() if allowed(role, "settings.edit")}
+
     state.push = PushSender(Subscriptions(agent.config.state_dir), VapidKeys.load_or_create(agent.config.state_dir),
-                            agent.config.web_origin or "", agent.config.language, may_receive)
+                            agent.config.web_origin or "", agent.config.language, may_receive,
+                            recipients=notice_recipients)
     if agent.approvals is not None:
         agent.approvals.listeners.append(state.events.approval_listener)
         agent.approvals.listeners.append(state.push.approval_listener)

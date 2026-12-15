@@ -475,6 +475,10 @@ mail notices and the web app's security notices (sign-in, passkeys, sign out eve
 settings) go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like
 info notices, so an existing Discord setup gets no new posts. An explicit
 channel that is not ready is skipped and logged, never replaced by another one.
+Security notices can also go out as web push (`PA_SECURITY_PUSH`: `auto`, `on`, `off`) to browsers that
+subscribed in the app. The push carries a title from a fixed vocabulary and a time, never an address, code or name; it
+reaches the person concerned and the owners, is limited like the other notice kinds, and ntfy stays the fallback when no
+subscription takes it.
 
 - **Privacy by construction.** Callers cannot hand a channel free text: they pass a renderer from
   `notify.py`. The approval renderer has no parameter for the tool input; task renderers take counts, or
