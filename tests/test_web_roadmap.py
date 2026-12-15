@@ -97,11 +97,13 @@ def test_a_valid_file_is_shown_normalized(app, monkeypatch):
     assert code == 200 and body["configured"] and body["available"]
     assert body["stand"] == "2026-01-02" and body["note"] == "Demo note"
     project = body["projects"][0]
-    assert project["name"] == "Alpha" and project["now"] == ["Build the thing"]
-    assert project["next"] == ["Ship it", "Then rest"] and project["done"] == ["Done one"]
-    assert project["later"] == [{"text": "Move", "reason": "waiting", "trigger": "a date"},
-                                {"text": "plain later", "reason": "", "trigger": ""}]
-    assert body["open"] == [{"nr": "12", "project": "Alpha", "title": "Decide <b>x</b>", "duration": "5 min"}]
+    assert project["name"] == "Alpha" and project["now"] == [{"text": "Build the thing", "until": ""}]
+    assert project["next"] == [{"text": "Ship it", "until": ""}, {"text": "Then rest", "until": ""}]
+    assert project["done"] == ["Done one"]
+    assert project["later"] == [{"text": "Move", "reason": "waiting", "trigger": "a date", "until": ""},
+                                {"text": "plain later", "reason": "", "trigger": "", "until": ""}]
+    assert body["open"] == [{"nr": "12", "project": "Alpha", "title": "Decide <b>x</b>", "duration": "5 min",
+                             "until": "", "condition": False}]
 
 
 def test_the_path_never_appears_in_an_answer(app, monkeypatch):
@@ -173,11 +175,11 @@ def test_wrong_types_and_caps(app, monkeypatch):
     beta, gamma = body["projects"]
     assert gamma["name"] == "Gamma"
     assert "\x1b" not in beta["name"] and "\n" not in beta["name"]
-    assert beta["now"] == ["one single"] and beta["next"] == [] and beta["later"] == []
+    assert beta["now"] == [{"text": "one single", "until": ""}] and beta["next"] == [] and beta["later"] == []
     assert beta["done"][0] == "3" and "from dict" in beta["done"] and max(map(len, beta["done"])) == 500
     assert True not in beta["done"] and "nested" not in beta["done"]
     assert len(gamma["now"]) == roadmap.MAX_LIST
-    assert body["open"] == [{"nr": "", "project": "4", "title": "T", "duration": ""}]
+    assert body["open"] == [{"nr": "", "project": "4", "title": "T", "duration": "", "until": "", "condition": False}]
 
 
 def test_a_project_list_is_capped(app, monkeypatch):
@@ -186,6 +188,74 @@ def test_a_project_list_is_capped(app, monkeypatch):
     path.write_text(json.dumps({"projekte": [{"name": f"P{i}"} for i in range(300)]}))
     point_to(monkeypatch, path)
     assert len(get(base, session)[2]["projects"]) == roadmap.MAX_LIST
+
+
+DEADLINES = {
+    "projekte": [
+        {"name": "Alpha",
+         "jetzt": [{"text": "Now with date", "bis": "16.12.2026"}, {"text": "Now object only"}, "Now plain"],
+         "naechstes": [{"text": "Next dated", "bis": "2026-12-20"}, {"bis": "17.12.2026"}, {"text": ["x"], "bis": 5}],
+         "spaeter": [{"text": "Later", "grund": "g", "ausloeser": "a", "bis": "22.12.2026"}, {"text": "Later no date"}],
+         "erledigt": ["Done"]},
+    ],
+    "offene_mb": [
+        {"nr": "MB7", "projekt": "Alpha", "titel": "Dated", "dauer": "1 min"},
+        {"nr": "8", "projekt": "Alpha", "titel": "Condition", "dauer": "2 min"},
+        {"nr": 9, "projekt": "Alpha", "titel": "Not in the table", "dauer": "3 min"},
+        {"nr": "mb 10", "projekt": "Alpha", "titel": "Case and space", "dauer": "4 min"},
+    ],
+    "fristen_mb": {"MB7": "2026-12-16", "mb8": "after <b>the</b> demo\x1b[31m", "MB10": "2026-02-30", "": "2026-01-01",
+                   "MB11": None, "MB12": {"a": 1}},
+    "fristen_mb_ohne": [],
+}
+
+
+def test_deadlines_are_shown_in_german_and_conditions_as_text(app, monkeypatch):
+    base, session, _, tmp_path = app
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(DEADLINES))
+    point_to(monkeypatch, path)
+    body = get(base, session)[2]
+    project = body["projects"][0]
+    assert project["now"] == [{"text": "Now with date", "until": "16.12.2026"},
+                              {"text": "Now object only", "until": ""}, {"text": "Now plain", "until": ""}]
+    assert project["next"] == [{"text": "Next dated", "until": "20.12.2026"}]  # no text -> skipped, list text -> skipped
+    assert project["later"][0] == {"text": "Later", "reason": "g", "trigger": "a", "until": "22.12.2026"}
+    assert project["later"][1]["until"] == "" and project["done"] == ["Done"]
+    dated, cond, absent, spaced = body["open"]
+    assert (dated["nr"], dated["until"], dated["condition"]) == ("7", "16.12.2026", False)
+    assert cond["condition"] is True and "\x1b" not in cond["until"] and cond["until"].startswith("after <b>the</b> demo")
+    assert (absent["nr"], absent["until"], absent["condition"]) == ("9", "", False)
+    # "mb 10" finds MB10; 30 February is no date, so it stays a condition text
+    assert spaced["nr"] == "10" and spaced["until"] == "2026-02-30" and spaced["condition"] is True
+
+
+def test_deadline_edge_cases_never_fail(app, monkeypatch):
+    base, session, _, tmp_path = app
+    path = tmp_path / "r.json"
+    for table in (None, [], "text", 5, {"MB1": ["x"]}, {1: "2026-01-01"}, {"MB": "2026-01-01"}):
+        path.write_text(json.dumps({"offene_mb": [{"nr": "MB1", "titel": "T"}], "fristen_mb": table}))
+        point_to(monkeypatch, path)
+        code, _, body = get(base, session)
+        assert code == 200 and body["available"] and len(body["open"]) == 1, repr(table)
+    # a numeric key (JSON keys are text, but be sure) and a plain numeric nr match
+    path.write_text(json.dumps({"offene_mb": [{"nr": 1, "titel": "T"}], "fristen_mb": {"1": "2026-03-04"}}))
+    assert get(base, session)[2]["open"][0]["until"] == "04.03.2026"
+
+
+def test_deadline_texts_and_tables_are_capped(app, monkeypatch):
+    base, session, _, tmp_path = app
+    path = tmp_path / "r.json"
+    table = {f"MB{i}": "2026-01-01" for i in range(2000)}
+    table["MB1"] = "x" * 900
+    path.write_text(json.dumps({"projekte": [{"name": "A", "jetzt": [{"text": "t", "bis": "y" * 900}]}],
+                                "offene_mb": [{"nr": "1", "titel": "T"}, {"nr": "1999", "titel": "Far"}],
+                                "fristen_mb": table}))
+    point_to(monkeypatch, path)
+    body = get(base, session)[2]
+    assert len(body["projects"][0]["now"][0]["until"]) == 80
+    assert len(body["open"][0]["until"]) == 200
+    assert body["open"][1]["until"] == ""  # beyond the cap of the table
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])

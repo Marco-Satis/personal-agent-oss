@@ -505,6 +505,11 @@ content is normalized (known keys, expected types, text up to 500 characters, up
 characters removed) and shown as plain text. The answer never contains the path; failures are one of three fixed
 codes. There is no write route and no storage of its own.
 
+Deadlines are optional. A `jetzt`, `naechstes` or `spaeter` entry is a string or an object with `text` and `bis`; the table
+`fristen_mb` maps the number of an open item to an ISO calendar date (a deadline, shown as `bis DD.MM.YYYY`) or to any
+other text (a condition, shown as it is). Entries without a date show "Frist offen". Dates and conditions are cut and
+cleaned like every other text and rendered as plain text; the page never computes with them (no overdue logic, no sorting).
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

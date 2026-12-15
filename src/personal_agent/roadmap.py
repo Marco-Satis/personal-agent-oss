@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+from datetime import date
 from pathlib import Path
 
 MAX_FILE_BYTES = 256 * 1024
@@ -34,6 +35,38 @@ def _items(value: object) -> list[object]:
     return list(value[:MAX_LIST]) if isinstance(value, list) else []
 
 
+_ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _is_date(text: str) -> bool:
+    """True for a real ISO calendar date (YYYY-MM-DD)."""
+    if not _ISO_DATE.match(text):
+        return False
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _german(date_text: str) -> str:
+    """A real ISO date (YYYY-MM-DD) as DD.MM.YYYY; any other text stays as it is."""
+    return f"{date_text[8:]}.{date_text[5:7]}.{date_text[:4]}" if _is_date(date_text) else date_text
+
+
+def _entries(value: object) -> list[dict[str, str]]:
+    """Entries {text, until}: a string, or an object with text and an optional `bis` (a date as text)."""
+    out = []
+    for item in _items(value):
+        if isinstance(item, dict):
+            entry = {"text": _text(item.get("text")), "until": _german(_text(item.get("bis"), 80))}
+        else:
+            entry = {"text": _text(item), "until": ""}
+        if entry["text"]:
+            out.append(entry)
+    return out
+
+
 def _lines(value: object) -> list[str]:
     out = []
     for item in _items(value):
@@ -48,11 +81,29 @@ def _later(value: object) -> list[dict[str, str]]:
     for item in _items(value):
         if isinstance(item, dict):
             entry = {"text": _text(item.get("text")), "reason": _text(item.get("grund")),
-                     "trigger": _text(item.get("ausloeser"))}
+                     "trigger": _text(item.get("ausloeser")), "until": _german(_text(item.get("bis"), 80))}
         else:
-            entry = {"text": _text(item), "reason": "", "trigger": ""}
+            entry = {"text": _text(item), "reason": "", "trigger": "", "until": ""}
         if entry["text"]:
             out.append(entry)
+    return out
+
+
+def _mb_key(value: object) -> str:
+    """'MB552', 'mb 552' and 552 all become 'MB552'; anything without a number becomes ''."""
+    digits = re.sub(r"^MB\s*", "", _text(value, 40).upper())
+    return f"MB{digits}" if digits else ""
+
+
+def _deadlines(value: object) -> dict[str, tuple[str, bool]]:
+    """MB key -> (text, is_condition). An ISO date is a deadline, any other text is a condition."""
+    out: dict[str, tuple[str, bool]] = {}
+    if not isinstance(value, dict):
+        return out
+    for key, raw in list(value.items())[:MAX_LIST * 5]:
+        mb, text = _mb_key(key), _text(raw, 200)
+        if mb and text:
+            out[mb] = (_german(text), not _is_date(text))
     return out
 
 
@@ -64,15 +115,19 @@ def normalize(data: object) -> dict | None:
     for item in _items(data.get("projekte")):
         if not isinstance(item, dict) or not _text(item.get("name"), 200):
             continue
-        projects.append({"name": _text(item.get("name"), 200), "now": _lines(item.get("jetzt")),
-                         "next": _lines(item.get("naechstes")), "later": _later(item.get("spaeter")),
+        projects.append({"name": _text(item.get("name"), 200), "now": _entries(item.get("jetzt")),
+                         "next": _entries(item.get("naechstes")), "later": _later(item.get("spaeter")),
                          "done": _lines(item.get("erledigt"))})
+    deadlines = _deadlines(data.get("fristen_mb"))
     open_items = []
     for item in _items(data.get("offene_mb")):
         if not isinstance(item, dict) or not _text(item.get("titel")):
             continue
-        open_items.append({"nr": _text(item.get("nr"), 40), "project": _text(item.get("projekt"), 200),
-                           "title": _text(item.get("titel")), "duration": _text(item.get("dauer"), 80)})
+        nr = re.sub(r"^MB\s*", "", _text(item.get("nr"), 40), flags=re.IGNORECASE)
+        until, condition = deadlines.get(_mb_key(nr), ("", False))
+        open_items.append({"nr": nr, "project": _text(item.get("projekt"), 200),
+                           "title": _text(item.get("titel")), "duration": _text(item.get("dauer"), 80),
+                           "until": until, "condition": condition})
     return {"stand": _text(data.get("stand"), 80), "note": _text(data.get("hinweis")),
             "projects": projects, "open": open_items}
 

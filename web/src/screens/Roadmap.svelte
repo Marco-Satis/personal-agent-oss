@@ -37,6 +37,12 @@
   const projects = $derived(view?.available ? (view.projects ?? []) : []);
   const open = $derived(view?.available ? (view.open ?? []) : []);
 
+  // a deadline reads "bis 16.12.2026"; text that is no date (a condition such as "nach ...") is shown as it is;
+  // without anything the deadline is open
+  function frist(text) {
+    return text ? (/^\d/.test(text) ? `bis ${text}` : text) : 'Frist offen';
+  }
+
   // the same date as the file says, in German; anything else is shown as it is
   function stand(text) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text ?? '');
@@ -79,13 +85,13 @@
               <div class="rm-col" role="group" aria-labelledby={`rm-p${i}-n`}>
                 <h3 id={`rm-p${i}-n`}><i class="rm-mark now" aria-hidden="true"></i>Jetzt <span class="num">{p.now.length}</span></h3>
                 {#if p.now.length}
-                  <ul>{#each p.now as t, k (k)}<li>{t}</li>{/each}</ul>
+                  <ul>{#each p.now as t, k (k)}<li>{t.text}<small class="rm-until">{frist(t.until)}</small></li>{/each}</ul>
                 {:else}<p class="rm-none">nichts in Arbeit</p>{/if}
               </div>
               <div class="rm-col" role="group" aria-labelledby={`rm-p${i}-x`}>
                 <h3 id={`rm-p${i}-x`}><i class="rm-mark next" aria-hidden="true"></i>Als Nächstes <span class="num">{p.next.length}</span></h3>
                 {#if p.next.length}
-                  <ul>{#each p.next as t, k (k)}<li>{t}</li>{/each}</ul>
+                  <ul>{#each p.next as t, k (k)}<li>{t.text}<small class="rm-until">{frist(t.until)}</small></li>{/each}</ul>
                 {:else}<p class="rm-none">nichts geplant</p>{/if}
               </div>
               <div class="rm-col" role="group" aria-labelledby={`rm-p${i}-l`}>
@@ -97,6 +103,7 @@
                         {t.text}
                         {#if t.reason}<small>Grund: {t.reason}</small>{/if}
                         {#if t.trigger}<small>Auslöser: {t.trigger}</small>{/if}
+                        <small class="rm-until">{frist(t.until)}</small>
                       </li>
                     {/each}
                   </ul>
@@ -123,7 +130,7 @@
           {#each open as m, k (k)}
             <li>
               <span class="num rm-nr">{m.nr ? `MB${m.nr}` : ''}</span>
-              <span class="rm-title">{m.title}</span>
+              <span class="rm-title">{m.title}<small class="rm-until">{frist(m.until)}</small></span>
               <span class="small rm-meta">{[m.project, m.duration].filter(Boolean).join(' · ')}</span>
             </li>
           {/each}
@@ -165,6 +172,7 @@
   .rm-mb li:first-child { border-top: 0; }
   .rm-nr { color: var(--muted); font-size: 14px; }
   .rm-title { overflow-wrap: anywhere; }
+  .rm-mb small.rm-until { display: block; margin-top: 3px; font-size: 13px; color: var(--muted); }
   .rm-meta { text-align: right; overflow-wrap: anywhere; }
   .rm-open .empty { margin-top: 6px; }
   @media (max-width: 1100px) {
