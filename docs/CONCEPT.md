@@ -613,7 +613,38 @@ The finished file is synced, set to 0640 on its own descriptor and renamed to it
 same link-then-unlink fallback as ordering), after the folder, the name and the quota were judged again under the write
 lock. The reading itself runs outside that lock, so ordering is not blocked by a slow upload. The module has exactly one
 unlink, which removes an unfinished temporary file of the app after checking its inode (own failed upload, and leftovers
-older than an hour at the next upload); a test pins that. Uploads are journaled but not undoable until the trash exists.
+older than an hour at the next upload); a test pins that. Undoing an upload moves the new file into the trash (3f-6).
+
+### 3f-6. File area: trash
+
+Putting something away is a move, not a delete: one `renameat2` with `RENAME_NOREPLACE` (same fallback as ordering)
+from the entry's folder into `.nightporch/trash/<day>/<id>` between two checked descriptors. The trash folders are
+created 0700, must be ours, on the root's device and not writable by others, and every open is `O_NOFOLLOW`. The
+catalog drops the rows, so list and search no longer show the entry. The authority for what is in the trash and
+since when is `.nightporch/trash.json` (entry number, origin folder identity, name, size, file count, deletion time,
+trigger, inode of the object): the journal trims itself after a few hundred lines and so cannot carry a 30-day
+clock. The index is read through a descriptor (regular file, one link, ours, size-capped, strictly validated) and
+replaced by writing `trash.tmp` and renaming it; every change happens under the same write lock as ordering. The
+index is saved before the move and put back when the move fails, so it never lists something that did not move.
+The trash bytes count toward the root quota (copy and upload judge the room minus the trash).
+
+Restore moves the object back with the same no-replace rename to the origin folder (found by the inode recorded
+when it left, so a renamed or moved folder still works) or to an explicitly named folder; a taken name is refused
+with a suggestion, the folder depth limit applies to the whole restored subtree. Undo of a copy, a new folder or an
+upload uses the same path, but only while the object is still exactly what the journal recorded (place, inode, size
+and mtime; a folder only while empty).
+
+Permanent deletion exists only in `filetrash.py`. It has exactly one `unlink` and one `rmdir`, both relative to a
+directory descriptor, both under `.nightporch/trash/<day>/` and both right after an `lstat` that must show the same
+inode and type as before. A folder is removed with an explicit stack (no recursion, no `shutil`), bounded to 20,000
+entries and 40 levels, without following links and without leaving the device. The web routes require the fresh
+second-factor confirmation and the narrow rate-limit bucket; more than 20 files are refused until a send-code step
+exists for this path. The assistant gets no route to deletion: its only way in is the trash move, recorded with the
+trigger `assistant`. `purge_expired` removes entries of the trash index older than 30 days (fixed in code; at most
+500 per run; nothing happens when the root's device and inode no longer match) and is deliberately not wired into any
+timer. Residual risk: a foreign process of the same account could still replace an object inside the trash between
+the `lstat` and the removal; the inode check narrows this to a refused removal of a different object only in the
+common case, it does not close it.
 
 ### 3g. Telegram
 

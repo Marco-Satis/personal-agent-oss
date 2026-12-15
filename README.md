@@ -1259,9 +1259,9 @@ ETag). Names follow the same rules as everywhere else in the file area, ids are 
 through the checked descriptors (no symlink, hard link or mount boundary is followed). Every change adds one journal
 line under `.nightporch/` in the root (invisible in listings) and one audit line with the operation, the actor and
 the entry id, never a name. Rename, move and label changes can be undone for the newest 50 changes, once each, and only
-while the entry is still exactly what the journal recorded and the old name is free (otherwise 409); copy and new
-folders are journaled but come back only through the trash that follows with D5. The routes use the normal CSRF check
-and the write rate limit.
+while the entry is still exactly what the journal recorded and the old name is free (otherwise 409); undoing a copy,
+a new folder (only while it is empty) or an upload moves the created entry into the trash, and only while it is
+still exactly what the journal recorded. The routes use the normal CSRF check and the write rate limit.
 
 ### Uploading files into the file area
 
@@ -1277,8 +1277,38 @@ small blocks into a private temporary file below `.nightporch/incoming/` (same f
 counted as it arrives: more bytes than announced, or a connection that ends early, remove the temporary file again.
 The finished file is synced and gets its name in one step that never replaces anything (mode 0640, no execute bit); a
 name taken in the last instant is a 409, never an overwrite. Unknown extensions are accepted but are never shown
-inline. The upload is journaled and audited with the entry id only, never a name; it comes back only through the trash
-that follows with D5. Leftover temporary files of the app older than one hour are removed at the next upload.
+inline. The upload is journaled and audited with the entry id only, never a name; undoing it moves the new file into
+the trash. Leftover temporary files of the app older than one hour are removed at the next upload.
+
+### The trash of the file area
+
+Nothing in the file area is deleted by ordering. `POST /api/files/<id>/trash` (strict `If-Match`, like the other
+changes) moves a file or folder with `RENAME_NOREPLACE` to `.nightporch/trash/<YYYY-MM-DD>/<id>` on the same file
+system, through checked descriptors only (the folders are 0700 and ours). The entry vanishes from lists and search
+and stays reachable through the trash. The trash counts toward the 5 GB quota, and an entry that is already in the
+trash cannot be put in again.
+
+- `GET /api/files/trash` lists the entries (newest first): number, id, display name, kind, size, number of files,
+  deletion time, remaining days (of 30) and who triggered it (`person` or `assistant`).
+- `POST /api/files/trash/<number>/restore` puts an entry back under its old name into the folder it came from, also
+  when that folder was renamed or moved meanwhile. A taken name (also a look-alike) is 409 with a free suggestion, a
+  missing origin folder is 409 unless the body names a folder with `{"parent": "<folder id>"}` (empty means the
+  root); `{"name": ...}` chooses another name. Nothing is ever overwritten.
+- `DELETE /api/files/trash/<number>` deletes one entry for good, `DELETE /api/files/trash` empties the trash. Both
+  need a freshly confirmed second factor (otherwise 403 `confirm required`), use the narrow rate-limit bucket of
+  the sensitive writes and are owner-only. An entry (or a trash) with more than 20 files is refused with 409
+  because that case is meant to need the send code, which the web layer does not have yet; nothing is touched.
+  Deleting a folder is iterative and bounded, never follows a symlink (a link inside is removed as a name, its
+  target stays), never crosses onto another file system and re-checks inode and type right before each removal.
+- Entries older than 30 days are removed by `filetrash.purge_expired`, a function that only touches entries of the
+  trash index of one registered root (at most 500 per run, oldest first), does nothing when the root check fails
+  and writes one audit line with the count and the root id. It is not scheduled yet; the operator decides when and
+  by what it runs.
+
+The deletion time lives in `.nightporch/trash.json` (the change journal trims itself and cannot hold a 30-day
+clock). All deleting code lives in one module, `filetrash.py`; a test pins its two delete sites, its imports and that
+no function takes a path. The audit lines carry the operation word, the actor and the trash number or the root id and
+a count, never a name.
 
 ## Connect your Claude Code sessions
 
