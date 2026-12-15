@@ -322,7 +322,12 @@ def _listing(rec: RootRecord, result: dict, entries: list[dict]) -> str:
 
 
 class FilesTurn:
-    """What the assistant read in the running turn. Set by the broker, never by the model."""
+    """What the assistant read. Set by the broker, never by the model.
+
+    The counters (`reads`, `bytes`, `delivered`) belong to one turn. `seen` belongs to the model session: the
+    session survives the turn (`--resume`), and so would an instruction it picked up from a file, so the mark
+    stays until the conversation is reset (`reset_session`) or the process restarts (a new session then starts too).
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -332,6 +337,13 @@ class FilesTurn:
         self.delivered: set[str] = set()
 
     def reset(self) -> None:
+        """A new turn: the counters start again, the session mark `seen` stays."""
+        with self._lock:
+            self.reads, self.bytes = 0, 0
+            self.delivered = set()
+
+    def reset_session(self) -> None:
+        """A new conversation: the model session starts fresh, so the mark goes too."""
         with self._lock:
             self.reads, self.bytes, self.seen = 0, 0, False
             self.delivered = set()

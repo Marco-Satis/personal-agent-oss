@@ -654,11 +654,12 @@ only when module `files` is on and a root is active. The approval broker is the 
 parses the request (`filetool.parse`: fixed action enum, ids, names, etags and small numbers, no path, no URL, no
 unknown field; an unknown or malformed request is denied at level 3 with a fixed text) and then applies the table:
 reads, `show` and a checking `plan` are level 1; ordering, `create_text`, trash and restore are level 2 with one
-card (header with root and count, one line per step, names quoted and cut); every change is level 3 once the turn
+card (header with root and count, one line per step, names quoted and cut); every change is level 3 once the conversation
 delivered content.
 
 Content is the risk, so it is handled as foreign text end to end. `read_text` marks the turn at the permission step
-(a broker-side flag in `FilesTurn`, reset by `begin_turn`), delivers at most 32 KB per call and 96 KB / 5 calls per
+(a broker-side flag in `FilesTurn`; it stays for the model session, because that session outlives the turn, and goes
+when the conversation resets; `begin_turn` resets only the counters), delivers at most 32 KB per call and 96 KB / 5 calls per
 turn, accepts strict UTF-8 text only, runs the credential patterns before delivery and wraps the text in a frame with
 a random id, escaped, without invisible characters and with the fixed warning sentence. Each approval carries whether
 it was given at level 2; a change approved before a read of the same turn is refused when it runs ("ask again"). An

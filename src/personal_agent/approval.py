@@ -937,7 +937,7 @@ class ApprovalBroker:
         self.on_delegate: Callable[[str, str | None], str] | None = None  # TaskService.delegate
         self.focus_service: "FocusService | None" = None  # set by enable_focus (module "focus")
         self.files_tool: "FilesTool | None" = None  # set by enable_files (module "files", chat only)
-        self.files_turn: "FilesTurn | None" = None  # what the main turn read; reset by begin_turn
+        self.files_turn: "FilesTurn | None" = None  # what the main session read: counters per turn (begin_turn), the "content read" mark per conversation
         self.events_dir: Path | None = None  # state dir for timeaware events (helper approvals)
         self.audit_dir: Path | None = None  # state dir for the audit log (audit.py)
         self._cond = threading.Condition()
@@ -1016,6 +1016,12 @@ class ApprovalBroker:
         self.files_turn = FilesTurn()
         if self._server is not None and self._dir is not None:
             self._write_main_config()
+
+    def reset_files_session(self) -> None:
+        """A new conversation starts: the model session is fresh, so "file content was read" no longer holds."""
+        with self._cond:
+            if self.files_turn is not None:
+                self.files_turn.reset_session()
 
     def files_content_read(self) -> int:
         """How many distinct files delivered text in the running main turn (the server's count, not the model's)."""
@@ -1638,8 +1644,9 @@ class ApprovalBroker:
 
         Level 1 (no prompt): roots, list, info, search, show, read_text, a plan that only checks.
         Level 2: label, rename, move, mkdir, create_text, trash, restore, an applying plan (one card).
-        Level 3 instead of 2 once file content was read in this turn (the text may hold instructions) or
-        the turn carries other foreign-text context. An unknown action or a request that is not well-formed
+        Level 3 instead of 2 once file content was read in this conversation (the text may hold instructions,
+        and the model session outlives the turn) or the turn carries other foreign-text context. Names and labels
+        (list, info, search) do not raise it: the level-2 card shows them to the person. An unknown action or a request that is not well-formed
         is denied without asking, at level 3. Only fixed words go into the verdict: it is audited.
         """
         from . import filetool
@@ -1676,7 +1683,7 @@ class ApprovalBroker:
         level = Level.DANGER if elevated else Level.WRITE
         header = f'files in "{tool.root_label(rec)}": {len(lines)} change{"s" if len(lines) != 1 else ""}'
         if turn.seen:
-            header += "; file content was read in this turn, so this needs your typed confirmation"
+            header += "; file content was read in this conversation, so this needs your typed confirmation"
         summary = "\n".join([header, *lines])
         if len(summary) > filetool.CARD_MAX_CHARS:
             return Verdict(False, "this change is too large to review; split it"), None, rid

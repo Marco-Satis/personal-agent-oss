@@ -407,14 +407,57 @@ def test_second_and_later_reads_keep_the_elevation(env):
     assert env.last_level() == Level.DANGER
 
 
-def test_a_new_turn_resets_the_elevation_and_the_counters(env):
+def test_a_new_turn_resets_the_counters_but_the_elevation_stays_for_the_session(env):
+    # F-03 (MB665, Marco 16.12. 00:26 "Empfehlung umsetzen"): the model session outlives the turn, and so would an
+    # instruction it picked up from a file; the mark "content was read" therefore holds until the conversation resets.
     env.put("a.txt")
     a = env.entry("a.txt")
     env.run({"action": "read_text", "id": a["id"]})
     assert env.broker.files_content_read() == 1
     env.broker.end_turn()
     env.broker.begin_turn()
-    assert env.broker.files_content_read() == 0
+    assert env.broker.files_content_read() == 0  # the per-turn counters start again
+    env.run({"action": "mkdir", "parent": "root", "name": "Neu"})
+    assert env.last_level() == Level.DANGER  # but the next turn still needs the typed confirmation
+    assert "in this conversation" in env.channel.calls[-1].summary
+
+
+def test_the_elevation_survives_several_turns_until_the_conversation_resets(env):
+    env.put("a.txt")
+    env.run({"action": "read_text", "id": env.entry("a.txt")["id"]})
+    for n in range(3):
+        env.broker.end_turn()
+        env.broker.begin_turn()
+        env.run({"action": "mkdir", "parent": "root", "name": f"Neu{n}"})
+        assert env.last_level() == Level.DANGER
+    env.broker.reset_files_session()  # a new conversation: the model session is fresh
+    env.broker.end_turn()
+    env.broker.begin_turn()
+    env.run({"action": "mkdir", "parent": "root", "name": "Frisch"})
+    assert env.last_level() == Level.WRITE
+
+
+def test_an_approval_from_before_the_session_mark_does_not_survive_a_new_turn_read(env):
+    env.put("a.txt")
+    env.put("b.txt")
+    b = env.entry("b.txt")
+    rename = {"action": "rename", "id": b["id"], "name": "B2.txt", "etag": b["etag"]}
+    assert env.decide(rename).allow and env.last_level() == Level.WRITE
+    env.broker.end_turn()
+    env.broker.begin_turn()
+    env.run({"action": "read_text", "id": env.entry("a.txt")["id"]})
+    result = env.call(rename)  # the one-shot approval of the old turn is gone anyway
+    assert result["isError"]
+    assert env.names() == ["a.txt", "b.txt"]
+
+
+def test_names_and_labels_alone_do_not_raise_the_level(env):
+    # F-02 (MB665): only read content raises; list, info and search show names that the level-2 card quotes to the person.
+    env.put("a.txt")
+    a = env.entry("a.txt")
+    env.run({"action": "list", "parent": "root"})
+    env.run({"action": "info", "id": a["id"]})
+    env.run({"action": "search", "query": "a"})
     env.run({"action": "mkdir", "parent": "root", "name": "Neu"})
     assert env.last_level() == Level.WRITE
 

@@ -275,6 +275,7 @@ class AssistantRuntime:
 
     def reset_conversation(self) -> None:
         """A new conversation: the processes stop and the next turn starts fresh."""
+        self.parts.broker.reset_files_session()
         for session in (self.main_session, self.small_session):
             if session is not None:
                 session.close(timeout_s=3)
