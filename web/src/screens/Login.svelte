@@ -1,6 +1,7 @@
 <script>
   import { api, explain, ApiError } from '../lib/api.js';
   import { signedIn } from '../lib/session.svelte.js';
+  import { fromB64, toB64 } from '../lib/b64.js';
 
   // Sign-in as the server offers it (routes.py): passkey; password then authenticator code (or a recovery code);
   // and the one-time setup link of `personal-agent web init` (#setup=<token>) for a new account.
@@ -27,16 +28,6 @@
     if (landed) node.focus();
     landed = true;
   }
-
-  const toB64 = (buffer) => {
-    let text = '';
-    for (const byte of new Uint8Array(buffer)) text += String.fromCharCode(byte);
-    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  };
-  const fromB64 = (text) => {
-    const raw = atob(text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (text.length % 4)) % 4));
-    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
-  };
 
   async function run(task, failure) {
     busy = true;

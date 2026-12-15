@@ -3,6 +3,7 @@
   import { signedOut } from '../lib/session.svelte.js';
   import { GROUP_TEXT, HIDDEN, KEY_TEXT } from '../lib/settingsMeta.js';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import Passkeys from '../components/Passkeys.svelte';
 
   // Einstellungen: exactly the groups and keys GET /api/settings lists, saved per group with PUT /api/settings.
   // A group the server marks `confirm` asks for a fresh send code (the server answers "confirm required").
@@ -186,6 +187,7 @@
           </div>
         </section>
       {/each}
+      <Passkeys />
     </div>
     <p class="small foot-note">Änderungen wirken beim nächsten Start des Assistenten. Zugangsdaten, Mail-Passwörter und Schlüssel gehören nicht in diese Seite, sie liegen beim Betreiber.</p>
   {/if}

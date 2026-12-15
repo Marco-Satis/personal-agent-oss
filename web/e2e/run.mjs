@@ -137,7 +137,7 @@ async function launch() {
 }
 
 async function openPage(browser, viewport) {
-  const context = await browser.newContext({ viewport, locale: 'de-DE', serviceWorkers: 'block' });
+  const context = await browser.newContext({ viewport, locale: 'de-DE', serviceWorkers: 'block', colorScheme: process.env.PA_E2E_DARK === '1' ? 'dark' : 'light' });
   const page = await context.newPage();
   const problems = [];
   page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
@@ -217,28 +217,18 @@ async function mainFlow(browser, viewport, label, password) {
       await shot(page, `${label}-heute`);
     });
 
-    await step(page, 'passkey registered with the virtual authenticator', async () => {
-      const result = await page.evaluate(async () => {
-        const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-        const fromB64 = (t) => Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (t.length % 4)) % 4)), (c) => c.charCodeAt(0));
-        const session = await fetch('/api/session').then((r) => r.json());
-        const headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': session.csrf };
-        const begin = (await (await fetch('/api/passkeys/begin', { method: 'POST', headers, body: '{}' })).json()).publicKey;
-        const credential = await navigator.credentials.create({ publicKey: {
-          challenge: fromB64(begin.challenge), rp: begin.rp,
-          user: { id: fromB64(begin.user.id), name: begin.user.name, displayName: begin.user.displayName },
-          pubKeyCredParams: begin.pubKeyCredParams, authenticatorSelection: begin.authenticatorSelection,
-          attestation: 'none', timeout: begin.timeout, excludeCredentials: [],
-        } });
-        const response = credential.response;
-        const finish = await fetch('/api/passkeys/finish', { method: 'POST', headers, body: JSON.stringify({
-          clientDataJSON: toB64(response.clientDataJSON), attestationObject: toB64(response.attestationObject), name: 'e2e passkey',
-        }) });
-        const list = await (await fetch('/api/passkeys')).json();
-        return { finish: finish.status, count: (list.passkeys || []).length };
-      });
-      ok(result.finish === 200, `passkey/finish answers 200 (got ${result.finish})`);
-      ok(result.count === 1, 'one passkey listed');
+    await step(page, 'passkey added in Einstellungen with the virtual authenticator', async () => {
+      await page.getByRole('navigation', { name: 'Bereiche' }).getByRole('link', { name: 'Einstellungen' }).click();
+      await heading(page, 'Einstellungen').waitFor(T);
+      const card = page.locator('section', { has: page.locator('#pk-h') });
+      await card.getByText('Noch kein Passkey angelegt.').waitFor(T);
+      await card.getByLabel('Name für den neuen Passkey').fill('e2e passkey');
+      await card.getByRole('button', { name: 'Passkey hinzufügen' }).click();
+      await card.getByText('Der Passkey ist gespeichert.').waitFor(T);
+      await card.getByText('e2e passkey').waitFor(T);
+      await shot(page, `${label}-passkey-liste`);
+      const list = await page.evaluate(() => fetch('/api/passkeys').then((r) => r.json()));
+      ok(list.passkeys.length === 1 && list.passkeys[0].name === 'e2e passkey', 'one passkey with its name on the server');
       const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
       ok(credentials.length === 1 && credentials[0].isResidentCredential, 'the virtual authenticator holds one resident credential');
     });
@@ -288,6 +278,27 @@ async function mainFlow(browser, viewport, label, password) {
       const state = await page.evaluate(() => fetch('/api/session').then((r) => r.json()));
       ok(state.authenticated === true && state.user === USER, 'signed in by passkey');
       await shot(page, `${label}-passkey-angemeldet`);
+    });
+
+    await step(page, 'passkey removed after a question', async () => {
+      await page.getByRole('navigation', { name: 'Bereiche' }).getByRole('link', { name: 'Einstellungen' }).click();
+      await heading(page, 'Einstellungen').waitFor(T);
+      const card = page.locator('section', { has: page.locator('#pk-h') });
+      await card.getByText('e2e passkey').waitFor(T);
+      await card.getByRole('button', { name: /entfernen$/ }).click();
+      await card.getByText('Das ist dein letzter Passkey.').waitFor(T);
+      await shot(page, `${label}-passkey-rueckfrage`);
+      await card.getByRole('button', { name: 'Behalten' }).click();
+      ok((await page.evaluate(() => fetch('/api/passkeys').then((r) => r.json()))).passkeys.length === 1, 'still one passkey after "Behalten"');
+      await card.getByRole('button', { name: /entfernen$/ }).click();
+      await card.getByRole('button', { name: 'Ja, entfernen' }).click();
+      // a passkey sign-in counts as a fresh factor on the server: no send code is asked for here
+      ok((await page.locator('#cd-code').count()) === 0, 'no send-code dialog after a passkey sign-in');
+      await card.getByText('Der Passkey ist entfernt.').waitFor(T);
+      await card.getByText('Noch kein Passkey angelegt.').waitFor(T);
+      const list = await page.evaluate(() => fetch('/api/passkeys').then((r) => r.json()));
+      ok(list.passkeys.length === 0, 'no passkey left on the server');
+      await shot(page, `${label}-passkey-entfernt`);
       await page.getByRole('button', { name: 'Abmelden' }).click();
       await expectSignedOutForm(page);
     });

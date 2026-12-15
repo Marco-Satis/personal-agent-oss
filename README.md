@@ -627,7 +627,7 @@ personal-agent web reset marco     # clears password, authenticator and recovery
 
 The link sets a password (at least 12 characters, stored with scrypt) and an authenticator app (TOTP,
 every code works once) and shows ten recovery codes once. Sign-in is password plus authenticator code
-(or one recovery code), or a passkey. The session lives in a `__Host-` cookie (HttpOnly, Secure,
+(or one recovery code), or a passkey; passkeys are added and removed on the Settings screen. The session lives in a `__Host-` cookie (HttpOnly, Secure,
 SameSite=Strict, 12 hours idle, 7 days at most) and the server keeps only its hash. Every change needs
 the session's CSRF token and an `Origin` equal to `PA_WEB_ORIGIN`. After five wrong tries the wait grows
 (1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Wrong second-factor
