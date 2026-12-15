@@ -15,6 +15,12 @@ lock: users.json (accounts) and sessions.json (only hashes of session tokens).
 - Lockouts: per account and client address the wait grows after the fifth failure (1, 2, 4 ... 60
   min); per account at most 20 failures an hour over all addresses. Kept in memory: a restart clears
   them, which an attacker cannot trigger from outside.
+- Daily cap (W-M2): 50 wrong second-factor codes (authenticator or recovery code after a right
+  password, or the confirmation code inside a session) lock the codes of that account for 24 hours.
+  Saved in users.json, so a restart does not open it; a right code does not reset the count. While
+  locked the authenticator code is refused even when it is right; only a passkey sign-in or a recovery
+  code (after the password) opens it, never the clock inside the day and never the password alone.
+  Only a caller who passed the password or holds a session can count, so nobody outside can lock an account.
 """
 
 from __future__ import annotations
@@ -66,6 +72,9 @@ MAX_PASSKEYS = 10
 FREE_FAILURES = 5
 MAX_WAIT_S = 3600
 ACCOUNT_FAILURES_PER_HOUR = 20   # beyond: one try a minute per account, a brake, never a lock-out
+CODE_FAILS_PER_DAY = 50          # wrong second-factor codes per account and window; then the codes are locked (W-M2)
+CODE_WINDOW_S = 24 * 3600        # the window of that count, from the first wrong code
+CODE_LOCK_S = 24 * 3600          # how long the lock lasts; a passkey or a recovery code opens it earlier
 ADDRESS_FAILURES_PER_HOUR = 30   # one address over all accounts
 BRAKE_S = 60
 SCRYPT_WAIT_S = 2.0
@@ -423,6 +432,68 @@ class Accounts:
             return None
 
         return self.file.update(change)  # type: ignore[return-value]
+
+    # --- daily cap of wrong codes (W-M2) ---
+
+    @staticmethod
+    def _lock_active(fails: object, now: float) -> bool:
+        """Whether a code_fails record locks now. A damaged record locks too: it opens only with a passkey or a
+        recovery code, like the send-code state of the mail worker."""
+        if not isinstance(fails, dict) or "locked_until" not in fails:
+            return False
+        try:
+            return float(fails["locked_until"]) > now
+        except (TypeError, ValueError, OverflowError):
+            return True
+
+    def code_locked(self, user: str) -> bool:
+        """True while the codes of this account are locked: only a passkey or a recovery code opens it."""
+        entry = self.get(user)
+        return bool(entry) and self._lock_active(entry.get("code_fails"), self.clock())
+
+    def note_wrong_code(self, user: str) -> bool:
+        """Count one wrong second-factor code; True when this one reached CODE_FAILS_PER_DAY and locked the account.
+
+        A right code does not reset the count (otherwise guessing could start again after every real sign-in);
+        the count ends with its window. Nothing is counted for an unknown account or while the lock holds.
+        """
+        now = self.clock()
+
+        def change(data: dict) -> bool:
+            entry = self._users(data).get(user)
+            if not isinstance(entry, dict):
+                return False
+            fails = entry.get("code_fails")
+            if self._lock_active(fails, now):
+                return False
+            try:
+                since = float(fails.get("since", 0)) if isinstance(fails, dict) else 0.0
+                count = int(fails.get("count", 0)) if isinstance(fails, dict) else 0
+            except (TypeError, ValueError, OverflowError):
+                since, count = 0.0, 0
+            if now - since >= CODE_WINDOW_S or count < 0:
+                since, count = now, 0
+            count += 1
+            record: dict = {"since": since, "count": count}
+            locked = count >= CODE_FAILS_PER_DAY
+            if locked:
+                record["locked_until"] = now + CODE_LOCK_S
+            entry["code_fails"] = record
+            return locked
+
+        return bool(self.file.update(change))
+
+    def clear_code_lock(self, user: str) -> bool:
+        """Forget the count and the lock after a passkey sign-in or a recovery code; True when a lock was open."""
+        now = self.clock()
+
+        def change(data: dict) -> bool:
+            entry = self._users(data).get(user)
+            if not isinstance(entry, dict) or "code_fails" not in entry:
+                return False
+            return self._lock_active(entry.pop("code_fails"), now)
+
+        return bool(self.file.update(change))
 
     # --- passkeys (L1-4) ---
 

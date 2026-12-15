@@ -36,7 +36,8 @@ from pathlib import Path
 
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
-    DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_MAX_FAILS, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
+    CODE_FAILS_PER_DAY, DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_MAX_FAILS, PENDING_TTL_S, SESSION_COOKIE,
+    SESSION_MAX_S,
     USER_RE, Accounts, AuthError, Busy, Lockout, Pending, RateLimit, Sessions, address_key, csrf_token, device_token, device_user,
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
@@ -394,6 +395,34 @@ class WebHandler(Handler):
                     [cookie(SESSION_COOKIE, token, SESSION_MAX_S), cookie(PENDING_COOKIE, "", 0),
                      cookie(DEVICE_COOKIE, device_token(self.web.key, user), DEVICE_MAX_S)])
 
+    def _code_locked(self) -> None:
+        """The answer for a refused code while the account's daily cap is reached (W-M2). The caller passed the
+        password or holds a session, so naming the reason tells nobody anything new."""
+        self._reply(423, {"error": "locked", "detail": "too many wrong codes today: sign in with a passkey or a "
+                                                       "recovery code"})
+
+    def _wrong_code(self, user: str) -> None:
+        """Count one wrong second-factor code toward the daily cap; the notice names no code (W-M2)."""
+        try:
+            locked = self.web.accounts.note_wrong_code(user)
+        except OSError as exc:  # the code is refused anyway and the in-memory brakes still hold
+            log.warning("wrong code not counted: %s", type(exc).__name__)
+            return
+        if locked:
+            self._notice(f"web: {user} locked for 24 hours after {CODE_FAILS_PER_DAY} wrong codes (last from "
+                         f"{self._address()}); only a passkey or a recovery code opens it again",
+                         key=f"code-lock:{user}")
+
+    def _lift_code_lock(self, user: str, how: str) -> None:
+        try:
+            lifted = self.web.accounts.clear_code_lock(user)
+        except OSError as exc:  # signed in all the same; the next passkey or recovery code tries again
+            log.warning("code lock not cleared: %s", type(exc).__name__)
+            return
+        if lifted:
+            self._notice(f"web: the code lock of {user} was lifted by {how} from {self._address()}",
+                         key=f"code-lock:{user}")
+
     def _web_session_state(self, params: dict, query: str, body: bytes) -> None:
         session = self._session()
         if session is None:
@@ -423,12 +452,17 @@ class WebHandler(Handler):
         pending = self.web.pending_login.put(account)
         self._reply(200, {"next": "totp"}, [cookie(PENDING_COOKIE, pending, PENDING_TTL_S)])
 
-    def _second_factor(self, body: bytes, check, how: str) -> None:  # noqa: ANN001 - check(user, code) -> bool
+    def _second_factor(self, body: bytes, check, how: str, unlocks: bool = False) -> None:  # noqa: ANN001 - check(user, code) -> bool
+        """`unlocks`: this factor still works while the account's daily cap of wrong codes is reached, and a right
+        one lifts the lock (a recovery code). The authenticator code is refused then, even when it is right."""
         data = self._payload(body)
         pending = parse_cookies(self.headers.get("Cookie")).get(PENDING_COOKIE)
         user = self.web.pending_login.get(pending)
         if data is None or user is None:
             self._json(401, {"error": "sign-in failed"})
+            return
+        if not unlocks and self.web.accounts.code_locked(user):
+            self._code_locked()
             return
         key = "2fa:" + user  # its own counter: guessing passwords never blocks the second step (review M3)
         wait = self.web.lockout.attempt(key, self._address(), self._known_device(user))
@@ -436,6 +470,7 @@ class WebHandler(Handler):
             self._too_many(wait)
             return
         if not check(user, data.get("code")):
+            self._wrong_code(user)
             if self.web.pending_login.fail(pending):  # the password was right: someone may be guessing (W-M2)
                 self._notice(f"web: {PENDING_MAX_FAILS} wrong second factors after a correct password for {user} "
                              f"from {self._address()}; that sign-in was discarded")
@@ -443,6 +478,8 @@ class WebHandler(Handler):
             return
         self.web.lockout.success(key, self._address())
         self.web.pending_login.get(pending, take=True)
+        if unlocks:
+            self._lift_code_lock(user, how)
         self._signed_in(user, how)
 
     def _web_login_totp(self, params: dict, query: str, body: bytes) -> None:
@@ -455,18 +492,23 @@ class WebHandler(Handler):
                 self._notice(f"web: {user} used a recovery code, {left} left")
             return left is not None
 
-        self._second_factor(body, check, "recovery code")
+        self._second_factor(body, check, "recovery code", unlocks=True)
 
     def _web_confirm(self, params: dict, query: str, body: bytes) -> None:
         """A fresh second factor inside a session (5 min), for confirm routes and level-3 approvals (G4)."""
         data = self._payload(body)
         user = self.user or ""
+        if self.web.accounts.code_locked(user):
+            self._code_locked()
+            return
         key = "confirm:" + user
         wait = self.web.lockout.attempt(key, self._address())
         if wait:
             self._too_many(wait)
             return
         if data is None or not self.web.accounts.use_totp(user, data.get("code")):
+            if data is not None:
+                self._wrong_code(user)
             self._json(401, {"error": "the code does not match"})
             return
         self.web.lockout.success(key, self._address())
@@ -983,6 +1025,7 @@ class WebHandler(Handler):
             self._json(401, {"error": "sign-in failed"})
             return
         self.web.accounts.update_passkey_count(user, credential_id, count)
+        self._lift_code_lock(user, "passkey")
         self._signed_in(user, "passkey")
 
     def _web_logout(self, params: dict, query: str, body: bytes) -> None:

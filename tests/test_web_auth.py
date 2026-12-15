@@ -511,3 +511,170 @@ def test_setup_begin_link_carries_exactly_the_shown_key_and_is_stable(web):
     uri = first["otpauth_uri"]
     assert uri.startswith("otpauth://totp/") and f"secret={first['totp_secret']}" in uri
     assert not any(c in uri for c in " \"'<>")  # the page only links it when it matches this shape
+
+
+# --- W-M2: a daily cap of wrong second-factor codes per account (MB425, 9d) ----------------------------------------
+
+
+def _locked_state(config, user="marco"):
+    return json.loads((web_dir(config.state_dir) / "users.json").read_text())["users"][user].get("code_fails")
+
+
+def test_fifty_wrong_codes_lock_the_account_and_a_restart_does_not_open_it(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    _, codes = accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret,
+                                     totp_code(secret, totp_step(clock.now)))
+    assert auth.CODE_FAILS_PER_DAY == 50 and auth.CODE_LOCK_S == 24 * 3600
+    for n in range(49):
+        assert accounts.note_wrong_code("marco") is False, n
+        clock.now += 60
+    assert not accounts.code_locked("marco")
+    assert accounts.note_wrong_code("marco") is True  # the 50th
+    assert accounts.code_locked("marco") and Accounts(tmp_path, clock).code_locked("marco")  # saved, survives a restart
+    assert accounts.note_wrong_code("marco") is False  # nothing more is counted while the lock holds
+    assert _locked_state(type("C", (), {"state_dir": tmp_path})())["count"] == 50
+    clock.now += 12 * 3600  # half a day later it is still locked, whatever the clock says inside the day
+    assert accounts.code_locked("marco")
+    raw = (web_dir(tmp_path) / "users.json").read_text()
+    assert "000000" not in raw and codes[0] not in raw  # the record holds a count and times, never a code
+
+
+def test_the_lock_ends_with_its_day_and_the_count_with_its_window(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret := auth.new_totp_secret(),
+                          totp_code(secret, totp_step(clock.now)))
+    for _ in range(49):
+        accounts.note_wrong_code("marco")
+    clock.now += auth.CODE_WINDOW_S  # a quiet day: the count starts again, 49 old failures do not add up
+    assert accounts.note_wrong_code("marco") is False and not accounts.code_locked("marco")
+    for _ in range(48):
+        accounts.note_wrong_code("marco")
+    assert accounts.note_wrong_code("marco") is True and accounts.code_locked("marco")
+    clock.now += auth.CODE_LOCK_S - 1
+    assert accounts.code_locked("marco")
+    clock.now += 2
+    assert not accounts.code_locked("marco")
+    assert accounts.note_wrong_code("marco") is False  # a fresh window after the lock
+
+
+def test_a_right_code_does_not_reset_the_count_and_unknown_accounts_count_nothing(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    secret = auth.new_totp_secret()
+    accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret, totp_code(secret, totp_step(clock.now)))
+    for _ in range(49):
+        accounts.note_wrong_code("marco")
+    assert accounts.use_totp("marco", totp_code(secret, totp_step(clock.now) + 1))  # a real sign-in in between
+    assert accounts.note_wrong_code("marco") is True  # still the 50th: guessing cannot restart after a real use
+    assert accounts.note_wrong_code("nobody") is False and not accounts.code_locked("nobody")
+    assert accounts.note_wrong_code("../x") is False and not accounts.code_locked(None)
+
+
+def test_clearing_the_lock_forgets_count_and_lock_and_a_damaged_record_stays_locked(tmp_path):
+    clock = Clock()
+    accounts = Accounts(tmp_path, clock)
+    accounts.finish_setup(accounts.start_setup("marco"), PASSWORD, secret := auth.new_totp_secret(),
+                          totp_code(secret, totp_step(clock.now)))
+    assert accounts.clear_code_lock("marco") is False  # nothing to clear
+    for _ in range(50):
+        accounts.note_wrong_code("marco")
+    assert accounts.clear_code_lock("marco") is True and not accounts.code_locked("marco")
+    assert "code_fails" not in accounts.get("marco")
+    for _ in range(10):
+        accounts.note_wrong_code("marco")
+    assert accounts.clear_code_lock("marco") is False and "code_fails" not in accounts.get("marco")  # count only
+    accounts.file.update(lambda data: data["users"]["marco"].update(code_fails={"locked_until": "soon"}))
+    assert accounts.code_locked("marco") and accounts.note_wrong_code("marco") is False
+    assert accounts.clear_code_lock("marco") is True and not accounts.code_locked("marco")
+    accounts.start_setup("marco", reset=True)  # the operator's reset starts clean too
+    assert not accounts.code_locked("marco")
+
+
+@pytest.fixture
+def small_cap(monkeypatch):
+    from personal_agent.web import listener
+
+    monkeypatch.setattr(auth, "CODE_FAILS_PER_DAY", 3)
+    monkeypatch.setattr(listener, "CODE_FAILS_PER_DAY", 3)
+
+
+def _notices(server):
+    said = []
+    server.RequestHandlerClass.agent.notifier = type("N", (), {"send": lambda self, kind, build, key=None:
+                                                               said.append((kind, build(None), key))})()
+    return said
+
+
+def test_wrong_codes_lock_the_sign_in_and_only_a_recovery_code_opens_it(web, small_cap):
+    server, base, config = web
+    said = _notices(server)
+    _, secret, done, _ = set_up(base, config)
+    _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    pending = jar(headers)
+    said.clear()
+    for _ in range(3):
+        assert call(base + "/api/login/totp", "POST", {"code": "000000"}, {"Cookie": pending})[0] == 401
+    locks = [n for n in said if "locked for 24 hours" in n[1]]
+    assert len(locks) == 1 and locks[0][0] == "security" and locks[0][2] == "code-lock:marco"
+    assert "000000" not in locks[0][1] and "3 wrong codes" in locks[0][1]  # names the account, never a value
+    assert _locked_state(config)["count"] == 3 and _locked_state(config)["locked_until"] > time.time()
+
+    right = totp_code(secret, totp_step(time.time()) + 1)
+    code, _, body = call(base + "/api/login/totp", "POST", {"code": right}, {"Cookie": pending})
+    assert code == 423 and body["error"] == "locked" and "recovery code" in body["detail"]  # right, but refused
+    code, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    assert code == 200  # the password alone neither opens nor blocks the next step
+    fresh = jar(headers)
+    assert call(base + "/api/login/totp", "POST", {"code": right}, {"Cookie": fresh})[0] == 423
+    assert call(base + "/api/recovery", "POST", {"code": "wrong-wrong-wrong"}, {"Cookie": fresh})[0] == 401
+    assert _locked_state(config)["count"] == 3  # nothing more counted while locked
+
+    said.clear()
+    code, headers, body = call(base + "/api/recovery", "POST", {"code": done["recovery_codes"][0]}, {"Cookie": fresh})
+    assert code == 200 and body["authenticated"] and SESSION_COOKIE in jar(headers)
+    assert _locked_state(config) is None  # count and lock are gone
+    assert any("lock of marco was lifted by recovery code" in n[1] for n in said)
+    _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    assert call(base + "/api/login/totp", "POST", {"code": right}, {"Cookie": jar(headers)})[0] == 200  # works again
+
+
+def test_the_confirmation_code_counts_and_is_refused_while_locked(web, small_cap):
+    server, base, config = web
+    said = _notices(server)
+    _, secret, done, headers = set_up(base, config)
+    session = {"Cookie": jar(headers), "X-CSRF-Token": done["csrf"]}
+    for _ in range(3):
+        assert call(base + "/api/confirm", "POST", {"code": "000000"}, session)[0] == 401
+    assert any("locked for 24 hours" in n[1] for n in said)
+    right = totp_code(secret, totp_step(time.time()) + 1)
+    assert call(base + "/api/confirm", "POST", {"code": right}, session)[0] == 423
+    assert call(base + "/api/session", headers=session)[2]["authenticated"]  # the session itself stays valid
+    assert accounts_locked(config)
+
+
+def accounts_locked(config, user="marco"):
+    return Accounts(config.state_dir).code_locked(user)
+
+
+def test_nobody_outside_can_lock_an_account_wrong_passwords_never_count(web, small_cap):
+    _, base, config = web
+    set_up(base, config)
+    for _ in range(5):
+        assert call(base + "/api/login/password", "POST", {"user": "marco", "password": "x" * 12})[0] == 401
+    assert call(base + "/api/login/totp", "POST", {"code": "000000"})[0] == 401  # no pending sign-in: nothing counted
+    assert _locked_state(config) is None and not accounts_locked(config)
+
+
+def test_an_unsaved_count_never_turns_a_wrong_code_into_a_right_one(web, small_cap, monkeypatch):
+    server, base, config = web
+    set_up(base, config)
+
+    def broken(self, user):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Accounts, "note_wrong_code", broken)
+    _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    assert call(base + "/api/login/totp", "POST", {"code": "000000"}, {"Cookie": jar(headers)})[0] == 401

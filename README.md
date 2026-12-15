@@ -618,7 +618,12 @@ every code works once) and shows ten recovery codes once. Sign-in is password pl
 (or one recovery code), or a passkey. The session lives in a `__Host-` cookie (HttpOnly, Secure,
 SameSite=Strict, 12 hours idle, 7 days at most) and the server keeps only its hash. Every change needs
 the session's CSRF token and an `Origin` equal to `PA_WEB_ORIGIN`. After five wrong tries the wait grows
-(1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Each sign-in,
+(1, 2, 4 … 60 minutes per account and address, at most 20 failures an hour per account). Wrong second-factor
+codes (authenticator or recovery code after a right password, or the confirmation code in a session) also
+count per account and day, and the count survives a restart; wrong passwords never count, so nobody
+outside can lock you out. After 50 wrong codes within 24 hours the codes stay locked for 24 hours: even a
+right authenticator code is refused (HTTP 423), and only a passkey or a recovery code opens the account
+again (`web reset` clears it as well). Reaching the cap sends a `security` notice without any code values. Each sign-in,
 new or removed passkey, "sign out everywhere", used recovery code and change of a sensitive setting sends
 you a notice of the kind `security`. It goes to your ntfy server by default once `PA_NTFY_URL` is set;
 `PA_NOTIFY_SECURITY` picks other channels.

@@ -2,12 +2,13 @@
 
 import hashlib
 import json
+import time
 
 import pytest
 
 pytest.importorskip("cryptography")
 
-from test_web_auth import ORIGIN, call, fast_scrypt, jar, set_up, web  # noqa: E402, F401 - fixtures
+from test_web_auth import ORIGIN, PASSWORD, call, fast_scrypt, jar, set_up, web  # noqa: E402, F401 - fixtures
 from test_webauthn import auth_data, enc, es256  # noqa: E402
 
 from personal_agent.web import auth  # noqa: E402
@@ -108,3 +109,33 @@ def test_removing_a_passkey_ends_its_sign_ins(web):
 def test_passkey_sign_in_needs_the_apps_origin(web):
     _, base, _ = web
     assert call(base + "/api/login/passkey/begin", "POST", {}, origin="https://evil.example")[0] == 403
+
+
+def test_a_passkey_sign_in_opens_the_daily_code_lock_and_the_password_does_not(web, monkeypatch):
+    from personal_agent.web import listener
+
+    monkeypatch.setattr(auth, "CODE_FAILS_PER_DAY", 3)
+    monkeypatch.setattr(listener, "CODE_FAILS_PER_DAY", 3)
+    server, base, config = web
+    said = []
+    server.RequestHandlerClass.agent.notifier = type("N", (), {"send": lambda self, kind, build, key=None:
+                                                               said.append((kind, build(None)))})()
+    _, secret, done, headers = set_up(base, config)
+    session = {"Cookie": jar(headers), "X-CSRF-Token": done["csrf"]}
+    cose, sign = es256()
+    _, _, handle = add_passkey(base, session, cose)
+    for _ in range(3):
+        assert call(base + "/api/confirm", "POST", {"code": "000000"}, session)[0] == 401
+    accounts = auth.Accounts(config.state_dir)
+    assert accounts.code_locked("marco")
+    _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    right = auth.totp_code(secret, auth.totp_step(time.time()) + 1)
+    assert call(base + "/api/login/totp", "POST", {"code": right}, {"Cookie": jar(headers)})[0] == 423
+    assert accounts.code_locked("marco")  # password and a right authenticator code open nothing
+    said.clear()
+    code, _, body = call(base + "/api/login/passkey/finish", "POST", assertion(base, sign, handle))
+    assert code == 200 and body["authenticated"]
+    assert not accounts.code_locked("marco") and "code_fails" not in accounts.get("marco")
+    assert any("lock of marco was lifted by passkey" in text for _, text in said)
+    _, headers, _ = call(base + "/api/login/password", "POST", {"user": "marco", "password": PASSWORD})
+    assert call(base + "/api/login/totp", "POST", {"code": right}, {"Cookie": jar(headers)})[0] == 200
