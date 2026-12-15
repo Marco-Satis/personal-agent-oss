@@ -349,6 +349,13 @@ outside service, and it runs unattended. Hence:
   highlights and carried-over items; it is never created without a vault, and private items are only
   counted. `/übertrag` carries at any time and writes the same note; the evening update keeps the items
   carried earlier that day in it. The web app displays the waiting state and has no write path for it.
+- Open points (steward V0): table `points` in the same database (schema version 4, with an empty table
+  `decisions` for later stages). A point has a deadline (ISO date) or a condition, never both, and minutes
+  (default 5). `/punkt`, `/punkte` run without a model. Overdue points come first, then by date, then by age.
+  Only the person's own input (source `person`, or the assistant acting for them) changes a point; text from
+  mail or imports can only create a "parked" suggestion that the person accepts. A condition is shown as a
+  question and never evaluated. The audit log gets area `point`, the operation and the id, never the text.
+  `GET /api/focus` carries the open points as data; a screen for them follows.
 
 ### 3d. Tasks and helpers
 

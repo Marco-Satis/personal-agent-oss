@@ -697,10 +697,13 @@ class WebHandler(Handler):
                     lists.append({"kind": kind, "name": owner[:64] if kind == "other" else "", "items": items})
             inbox = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "inbox")]
             joy = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "joy")]
+            points = [{"id": q.id, "text": q.text[:300], "due": q.due, "condition": q.condition,
+                       "minutes": q.minutes, "overdue": bool(q.due and q.due < today_iso)}
+                      for q in store.points(person)]  # data only for now, the app screen follows (steward V0)
         except (FocusError, sqlite3.Error, OSError) as exc:
             log.warning("focus view failed: %s", type(exc).__name__)
             return {"unavailable": True}
-        return {"lists": lists, "inbox": inbox, "joy": joy}
+        return {"lists": lists, "inbox": inbox, "joy": joy, "points": points}
 
     def _may_approve(self) -> bool:
         role = self._role()

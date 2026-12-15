@@ -246,7 +246,15 @@ before Friday" goes to the assistant as usual:
 /wartet 12 auf <who> [bis 20.12.]   # item 12 waits for someone or something, optionally until a date
 /wartet 12 aus                      # clear the waiting note
 /übertrag                           # carry your open focus items over to the next day
+/punkt [privat] <text> [bis 20.12.|wenn <condition>] [<n> min]   # an open point with a deadline or a condition
+/punkt erledigt|verwerfen P3 · /punkte                           # finish or drop a point, list the open ones
 ```
+
+Open points (steward, stage V0) are kept apart from the three focus items: no limit of three, a deadline
+(a latest date) or a condition (never evaluated by the program, it is only shown as a question), 5 minutes by
+default. They are listed overdue first, then by date, then by age; the morning brief shows the first three and
+the evening update counts them. Text from mail or imports can only park a suggestion; it never changes, closes
+or moves a point, and the assistant tool has no point operation yet. No model is involved.
 
 A waiting item stays on the list and still counts toward the limit of three. The focus view, the morning
 brief and the evening update show it with its date; once the date has passed it is marked as overdue.

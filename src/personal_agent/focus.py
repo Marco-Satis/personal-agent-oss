@@ -93,8 +93,42 @@ MIGRATIONS = (
     ALTER TABLE items ADD COLUMN waiting_for TEXT;
     ALTER TABLE items ADD COLUMN waiting_until TEXT;
     """,
+    # 4: open points with a deadline or a condition (steward V0) and the decision log (filled from V4 on).
+    """
+    CREATE TABLE points (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        visibility TEXT NOT NULL CHECK (visibility IN ('team', 'private')),
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'dropped', 'parked')),
+        due_iso TEXT,
+        condition TEXT,
+        minutes INTEGER NOT NULL DEFAULT 5,
+        created_at REAL NOT NULL,
+        done_at REAL,
+        source TEXT NOT NULL DEFAULT 'person' CHECK (source IN ('person', 'agent', 'mail', 'import')),
+        created_by TEXT NOT NULL,
+        CHECK (due_iso IS NULL OR condition IS NULL)
+    );
+    CREATE INDEX points_owner ON points (owner, status);
+    CREATE TABLE decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        point_id INTEGER,
+        topic TEXT NOT NULL,
+        choice TEXT NOT NULL,
+        decided_by TEXT NOT NULL CHECK (decided_by IN ('person', 'agent-proposal')),
+        decided_at REAL NOT NULL,
+        scope TEXT,
+        forwarded_to TEXT,
+        forwarded_at REAL
+    );
+    """,
 )
 MAX_WAITING = 100
+DEFAULT_MINUTES = 5
+MAX_MINUTES = 480
+POINT_SOURCES = ("person", "agent", "mail", "import")
+FOREIGN_SOURCES = ("mail", "import")  # text from outside: it may only park a suggestion, never change a point
 MAX_HIGHLIGHTS = 2
 # What makes a good day (the agency's answer, 16.11.2026): basics, time as a couple, time alone,
 # sport, balance, progress at work.
@@ -128,6 +162,23 @@ class Item:
     done_at: float | None
     waiting_for: str | None = None
     waiting_until: str | None = None  # ISO date or None
+
+
+@dataclass(frozen=True)
+class Point:
+    """An open point of the steward: a deadline (ISO date) or a condition (text), at most one of them."""
+    id: int
+    text: str
+    owner: str
+    visibility: str
+    status: str            # open, done, dropped, parked (a suggestion from outside, not yet accepted)
+    due: str | None
+    condition: str | None
+    minutes: int
+    created_at: float
+    done_at: float | None
+    source: str
+    created_by: str
 
 
 _UNTIL_ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
@@ -403,6 +454,106 @@ class FocusStore:
         finally:
             conn.close()
 
+    # --- open points (steward V0) ---------------------------------------------------
+
+    def add_point(self, person: Person, text: str, *, due: str | None = None, condition: str | None = None,
+                  minutes: int = DEFAULT_MINUTES, private: bool = False, source: str = "person") -> Point:
+        """Add an open point for the person. Text from outside (mail, import) lands "parked" only."""
+        if source not in POINT_SOURCES:
+            raise FocusError("unknown source")
+        text = clean(text)
+        if due and condition:
+            raise FocusError("a point has a deadline or a condition, not both")
+        if condition:
+            condition = clean(condition)
+            if len(condition) > MAX_WAITING:
+                raise FocusError(f"condition longer than {MAX_WAITING} characters")
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= MAX_MINUTES:
+            raise FocusError(f"minutes between 1 and {MAX_MINUTES}")
+        visibility = "private" if private else "team"
+        self._check_edit(person, "later", person.id, visibility)
+        status = "parked" if source in FOREIGN_SOURCES else "open"
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO points (text, owner, visibility, status, due_iso, condition, minutes, created_at,"
+                " source, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (text, person.id, visibility, status, due or None, condition or None, minutes, self.clock(),
+                 source, person.id))
+            return self._get_point(conn, cur.lastrowid)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _get_point(conn: sqlite3.Connection, point_id: int) -> Point:
+        row = conn.execute("SELECT * FROM points WHERE id = ?", (point_id,)).fetchone()
+        if row is None:
+            raise FocusError(f"no point P{point_id}")
+        return _point(row)
+
+    def _change_point(self, person: Person, point_id: int, source: str,
+                      apply: Callable[[sqlite3.Connection, Point], None]) -> Point:
+        if source not in ("person", "agent"):  # text from outside never changes a point (concept section 4)
+            raise FocusError("only the person's own input changes points")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM points WHERE id = ?", (point_id,)).fetchone()
+            point = _point(row) if row is not None else None
+            if point is None or (point.visibility == "private" and point.owner != person.id) \
+                    or not allowed(person.role, "dashboard.view"):
+                raise FocusError(f"no point P{point_id}")
+            if point.owner != person.id:
+                raise FocusError("points belong to their owner")
+            self._check_edit(person, "later", person.id, point.visibility)
+            apply(conn, point)
+            conn.execute("COMMIT")
+            return self._get_point(conn, point_id)
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def complete_point(self, person: Person, point_id: int, source: str = "person") -> Point:
+        def apply(conn: sqlite3.Connection, point: Point) -> None:
+            if point.status != "open":
+                raise FocusError(f"P{point_id} is {point.status}")
+            conn.execute("UPDATE points SET status = 'done', done_at = ? WHERE id = ?", (self.clock(), point_id))
+        return self._change_point(person, point_id, source, apply)
+
+    def drop_point(self, person: Person, point_id: int, source: str = "person") -> Point:
+        def apply(conn: sqlite3.Connection, point: Point) -> None:
+            if point.status not in ("open", "parked"):
+                raise FocusError(f"P{point_id} is {point.status}")
+            conn.execute("UPDATE points SET status = 'dropped', done_at = ? WHERE id = ?", (self.clock(), point_id))
+        return self._change_point(person, point_id, source, apply)
+
+    def accept_point(self, person: Person, point_id: int, source: str = "person") -> Point:
+        """A parked suggestion becomes an open point. Only the person's own input may do that."""
+        if source != "person":
+            raise FocusError("only the person accepts a suggestion")
+
+        def apply(conn: sqlite3.Connection, point: Point) -> None:
+            if point.status != "parked":
+                raise FocusError(f"P{point_id} is {point.status}")
+            conn.execute("UPDATE points SET status = 'open' WHERE id = ?", (point_id,))
+        return self._change_point(person, point_id, source, apply)
+
+    def points(self, person: Person, *, status: str = "open", limit: int = SHOW_LIMIT) -> list[Point]:
+        """Visible points of one status in the order to look at them: overdue first, then by deadline, then by age."""
+        if not allowed(person.role, "dashboard.view"):
+            return []
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM points WHERE status = ? AND (visibility = 'team' OR owner = ?) ORDER BY id",
+                (status, person.id)).fetchall()
+        finally:
+            conn.close()
+        return order_points([_point(r) for r in rows])[:max(1, limit)]
+
     # --- reads --------------------------------------------------------------------
 
     def items(self, person: Person, list_name: str, *, owner: str | None = None,
@@ -546,6 +697,17 @@ class FocusStore:
         return [person.id, SHARED] + others
 
 
+def order_points(points: list[Point]) -> list[Point]:
+    """Dated points by deadline (earliest, so overdue ones, first), then points without a date, oldest first."""
+    return sorted(points, key=lambda p: (p.due is None, p.due or "", p.created_at, p.id))
+
+
+def _point(row: sqlite3.Row) -> Point:
+    return Point(row["id"], row["text"], row["owner"], row["visibility"], row["status"], row["due_iso"],
+                 row["condition"], row["minutes"], row["created_at"], row["done_at"], row["source"],
+                 row["created_by"])
+
+
 def _json_list(raw: object) -> list[str]:
     try:
         value = json.loads(raw) if isinstance(raw, str) else []
@@ -564,13 +726,15 @@ def _item(row: sqlite3.Row) -> Item:
 
 @dataclass(frozen=True)
 class FocusCommand:
-    kind: str           # show, add, done, drop, move, wait, wait_clear, carry, usage
+    kind: str           # show, add, done, drop, move, wait, wait_clear, carry, usage, point_add/show/done/drop/usage
     list: str = ""
     arg: str = ""
     shared: bool = False
     private: bool = False
     item_id: int = 0
-    until: str = ""     # "wait": the raw date text, checked by the service (it knows today)
+    until: str = ""     # "wait", "point_add": the raw date text, checked by the service (it knows today)
+    condition: str = ""  # "point_add": the condition text ("wenn ...")
+    minutes: int = 0     # "point_add": 0 = the default
 
 
 LIST_WORDS = {
@@ -598,12 +762,45 @@ WAIT_WORDS = ("wartet", "waiting")
 CARRY_WORDS = ("übertrag", "uebertrag", "carry")
 _WAIT_ON = re.compile(r"#?(\d{1,9})\s+(.+)", re.S)
 _WAIT_UNTIL = re.compile(r"(?:^|\s+)(?:bis|until)(?:\s+|$)", re.I)
+POINTS_WORDS = ("punkte", "points")
+POINT_WORDS = ("punkt", "point")
+_POINT_MINUTES = re.compile(r"\s+(\d{1,3})\s*min$", re.I)
+_POINT_WHEN = re.compile(r"(.+?)\s+(bis|until|wenn|when|if)\s+(.+)", re.I | re.S)
+_POINT_ID = re.compile(r"[pP]?#?(\d{1,9})")
 DONE_WORDS = ("erledigt", "done")
 DROP_WORDS = ("verwerfen", "drop")
 SHARED_WORDS = ("gemeinsam", "shared")
 PRIVATE_WORDS = ("privat", "private")
 _ID = re.compile(r"#?(\d{1,9})")
 _WORD_TO_LIST = {word: name for name, words in LIST_WORDS.items() for word in words}
+
+
+def _parse_point(rest: str) -> FocusCommand:
+    """"/punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min]", "/punkt erledigt|verwerfen <n>"."""
+    head, _, tail = rest.partition(" ")
+    if head.lower() in DONE_WORDS or head.lower() in DROP_WORDS:
+        match = _POINT_ID.fullmatch(tail.strip())
+        if not match:
+            return FocusCommand("point_usage")
+        return FocusCommand("point_done" if head.lower() in DONE_WORDS else "point_drop", item_id=int(match.group(1)))
+    private = head.lower() in PRIVATE_WORDS and bool(tail.strip())
+    if private:
+        rest = tail.strip()
+    minutes = 0
+    found = _POINT_MINUTES.search(rest)
+    if found:
+        minutes, rest = int(found.group(1)), rest[:found.start()].strip()
+    until = condition = ""
+    found = _POINT_WHEN.fullmatch(rest)
+    if found:
+        rest = found.group(1).strip()
+        if found.group(2).lower() in ("bis", "until"):
+            until = found.group(3).strip()
+        else:
+            condition = found.group(3).strip()
+    if not rest:
+        return FocusCommand("point_usage")
+    return FocusCommand("point_add", arg=rest, private=private, until=until, condition=condition, minutes=minutes)
 
 
 def parse_focus_command(text: str) -> FocusCommand | None:
@@ -637,6 +834,10 @@ def parse_focus_command(text: str) -> FocusCommand | None:
         if not match or match.group(2).lower() not in QUADRANTS:
             return FocusCommand("matrix_usage")
         return FocusCommand("matrix", arg=match.group(2).lower(), item_id=int(match.group(1)))
+    if word in POINTS_WORDS:
+        return FocusCommand("point_show") if not rest else FocusCommand("point_usage")
+    if word in POINT_WORDS:
+        return _parse_point(rest) if rest else FocusCommand("point_usage")
     if word in CARRY_WORDS:
         return FocusCommand("carry") if not rest else FocusCommand("carry_usage")
     if word in WAIT_WORDS:
@@ -759,6 +960,13 @@ TEXTS = {
         "carried": "Carried to tomorrow: {items}", "carried_none": "Nothing to carry over",
         "note_title": "Day note {day}", "note_done": "Done", "note_highlights": "Highlights",
         "note_carried": "Carried to tomorrow", "note_private": "(+{n} private, not listed)",
+        "point_usage": "usage: /punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min] · "
+                       "/punkt erledigt|verwerfen <n> · /punkte",
+        "points_title": "Open points", "points_empty": "(no open points)",
+        "point_added": "P{id} added", "point_done": "P{id} done: {text}", "point_dropped": "P{id} dropped: {text}",
+        "point_until": "until {date}", "point_when": "when {condition}", "point_min": "{n} min",
+        "brief_points": "Open points ({n}): {items}", "brief_points_more": "+{n} more",
+        "evening_points": "Open points: {n}, overdue: {late}",
     },
     "de": {
         "focus": "Fokus", "inbox": "Inbox", "later": "Später", "shopping": "Einkaufsliste", "joy": "Freudeinsel",
@@ -790,6 +998,14 @@ TEXTS = {
         "carried": "Auf morgen übertragen: {items}", "carried_none": "Nichts zu übertragen",
         "note_title": "Tagesnotiz {day}", "note_done": "Erledigt", "note_highlights": "Highlights",
         "note_carried": "Auf morgen übertragen", "note_private": "(+{n} privat, nicht aufgeführt)",
+        "point_usage": "So geht es: /punkt [privat] <Text> [bis <Datum>|wenn <Bedingung>] [<n> min] · "
+                       "/punkt erledigt|verwerfen <n> · /punkte",
+        "points_title": "Offene Punkte", "points_empty": "(keine offenen Punkte)",
+        "point_added": "P{id} eingetragen", "point_done": "P{id} erledigt: {text}",
+        "point_dropped": "P{id} verworfen: {text}",
+        "point_until": "bis {date}", "point_when": "wenn {condition}", "point_min": "{n} min",
+        "brief_points": "Offene Punkte ({n}): {items}", "brief_points_more": "+{n} weitere",
+        "evening_points": "Offene Punkte: {n}, überfällig: {late}",
     },
 }
 
@@ -817,7 +1033,7 @@ class FocusService:
         another person's list needs the person's approval. Unknown or invisible items count
         as not own, so the asking path gives the usual "no item" answer.
         """
-        if cmd.kind in ("show", "usage", "wait_usage", "carry_usage"):
+        if cmd.kind in ("show", "usage", "wait_usage", "carry_usage", "point_show", "point_usage"):
             return True
         if cmd.kind in ("add", "review", "good_day", "carry"):
             return True  # never names another owner; reviews are the person's own; carry-over takes own and shared
@@ -843,7 +1059,8 @@ class FocusService:
         try:
             audit.record_change(self.store.path.parent, person=self.person.id,
                                 actor="assistant" if source == AGENT_SOURCE else "person",
-                                area="focus", op=op, target=target or None, now=self.store.clock())
+                                area="point" if (target or "").startswith("point:") else "focus",
+                                op=op.removeprefix("point_"), target=target or None, now=self.store.clock())
         except OSError as exc:
             log.warning("audit log write failed for a focus change: %s", type(exc).__name__)  # T-28
 
@@ -858,6 +1075,8 @@ class FocusService:
             return t["matrix_usage"], None
         if cmd.kind in ("wait_usage", "carry_usage"):
             return t[cmd.kind], None
+        if cmd.kind.startswith("point_"):
+            return self._run_point(cmd, source)
         if cmd.kind == "wait":
             until = parse_until(cmd.until, self._today()) if cmd.until else None
             item = store.set_waiting(person, cmd.item_id, cmd.arg, until)
@@ -904,6 +1123,60 @@ class FocusService:
         if cmd.list == "focus":
             return self._board(), None
         return self._render(t[cmd.list], store.items(person, cmd.list)), None
+
+    def _run_point(self, cmd: FocusCommand, source: str | None) -> tuple[str, str | None]:
+        t, store, person = self.t, self.store, self.person
+        src = source or "person"
+        if cmd.kind == "point_usage":
+            return t["point_usage"], None
+        if cmd.kind == "point_show":
+            return self._points_text(), None
+        if cmd.kind == "point_add":
+            due = parse_until(cmd.until, self._today()) if cmd.until else None
+            point = store.add_point(person, cmd.arg, due=due, condition=cmd.condition or None,
+                                    minutes=cmd.minutes or DEFAULT_MINUTES, private=cmd.private, source=src)
+            return t["point_added"].format(id=point.id) + ": " + self._point_text(point), f"point:{point.id}"
+        if cmd.kind == "point_done":
+            point = store.complete_point(person, cmd.item_id, src)
+            return t["point_done"].format(id=point.id, text=point.text), f"point:{point.id}"
+        point = store.drop_point(person, cmd.item_id, src)
+        return t["point_dropped"].format(id=point.id, text=point.text), f"point:{point.id}"
+
+    def _point_text(self, point: Point) -> str:
+        t = self.t
+        parts = [f"P{point.id} {point.text}"]
+        if point.due:
+            late = f" ⚠ {t['overdue']}" if point.due < self._today().isoformat() else ""
+            parts.append(t["point_until"].format(date=self._date_text(point.due)) + late)
+        elif point.condition:
+            parts.append(t["point_when"].format(condition=point.condition))
+        parts.append(t["point_min"].format(n=point.minutes))
+        return " · ".join(parts)
+
+    def _points_text(self) -> str:
+        points = self.store.points(self.person)
+        lines = [self.t["points_title"]]
+        lines += [f"  · {self._point_text(p)}" + (" 🔒" if p.visibility == "private" else "") for p in points] \
+            or [f"  {self.t['points_empty']}"]
+        return "\n".join(lines)
+
+    def points_brief_line(self) -> str:
+        """One line with the first three open points (overdue first), "" without any. No model."""
+        points = self.store.points(self.person, limit=SHOW_LIMIT)
+        if not points:
+            return ""
+        t = self.t
+        items = "; ".join(self._point_text(p) for p in points[:3])
+        if len(points) > 3:
+            items += " (" + t["brief_points_more"].format(n=len(points) - 3) + ")"
+        return t["brief_points"].format(n=len(points), items=items)
+
+    def points_evening_line(self) -> str:
+        points = self.store.points(self.person, limit=SHOW_LIMIT)
+        if not points:
+            return ""
+        today = self._today().isoformat()
+        return self.t["evening_points"].format(n=len(points), late=sum(1 for p in points if p.due and p.due < today))
 
     def _today(self) -> date:
         return datetime.fromtimestamp(self.store.clock()).date()
@@ -1000,6 +1273,9 @@ class FocusService:
             lines.append(f"{title}: " + (self._items_text(items) or t["empty"]))
         if joy:
             lines.append(t["joy_today"].format(text=joy[0].text))
+        points = self.points_brief_line()
+        if points:
+            lines.append(points)
         return counts, lines
 
     def evening_lines(self) -> list[str]:
@@ -1015,6 +1291,9 @@ class FocusService:
             shown = [f"#{i.id} {i.text}" + (f" ({t[QUADRANT_KEYS[m]]})" if m else "") + self._suffix(i)
                      for m, i in placed]
             lines.append(t["evening_open"].format(items="; ".join(shown)))
+        points = self.points_evening_line()
+        if points:
+            lines.append(points)
         lines.append(t["evening_hint"])
         return lines
 
@@ -1046,5 +1325,5 @@ class FocusService:
 
 __all__ = [
     "DB_FILE", "GOOD_DAY", "MAX_FOCUS", "MAX_HIGHLIGHTS", "OWNER_ID", "SHARED", "FocusCommand", "FocusError", "FocusService", "FocusStore", "Item",
-    "Person", "parse_focus_command", "parse_until", "tool_command",
+    "Person", "Point", "order_points", "parse_focus_command", "parse_until", "tool_command",
 ]
