@@ -59,7 +59,7 @@ export function problem(e) {
       if (reason === 'name taken') return 'Dieser Name ist an der Stelle schon vergeben.';
       if (reason === 'cannot be undone') return 'Das lässt sich nicht mehr rückgängig machen, weil sich danach etwas geändert hat.';
       if (reason === 'origin folder missing') return 'Der alte Ordner gibt es nicht mehr. Wähle einen anderen.';
-      if (reason === 'too many files') return `Das sind mehr als ${Number(e.body.limit) || 20} Dateien. So viele löscht die App nicht in einem Schritt.`;
+      if (reason === 'too many files') return `Das sind mehr als ${Number(e.body.limit) || 20} Dateien. Zum Löschen musst du die genaue Zahl bestätigen.`;
       if (reason === 'the file root is not available') return 'Der Dateibereich ist gerade nicht erreichbar.';
       return 'Der Ordner hat sich geändert. Die Ansicht wird neu geladen.';
     case 412: return 'Die Datei wurde inzwischen geändert. Die Ansicht wird neu geladen, dann versuche es noch einmal.';

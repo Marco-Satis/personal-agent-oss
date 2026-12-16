@@ -20,6 +20,7 @@
   // the routes of the server; every change names the version it saw (If-Match) and offers the way back.
   const enc = encodeURIComponent;
   const plural = (n, one, many) => (n === 1 ? one : many);
+  const FILE_LIMIT = 20; // the server's limit for a permanent delete without naming the count (MAX_PERMANENT_FILES)
   const THUMBS = 16; // at most this many small pictures are loaded as previews per view (the server limits reads)
 
   const folder = $derived(router.param);
@@ -47,6 +48,7 @@
   let picker = $state(null); // { mode: 'move' | 'copy' | 'restore', targets: [...], hint }
   let asking = $state(null); // a purge waiting for the send code
   let purgeAsk = $state(null); // { kind: 'one' | 'all', item? } waiting for "really delete"
+  let manyAsk = $state(null); // { target, count }: more files than the plain limit, the person confirms the exact number
   let notice = $state(null); // { kind: 'ok' | 'error', text, undo: [...] | null }
   let noticeBusy = $state(false);
   let uploads = $state([]);
@@ -63,6 +65,7 @@
   let folderBusy = $state(false);
   let folderInput;
   let purgeDialog;
+  let manyDialog;
   let reqSeq = 0;
   let uploadKey = 0;
   let refreshTimer = 0;
@@ -416,23 +419,37 @@
     purgeDialog?.showModal();
   }
 
-  async function doPurge(target) {
+  async function doPurge(target, files) {
     working += 1;
+    const options = files === undefined ? { method: 'DELETE' } : { method: 'DELETE', body: { files } };
     try {
       if (target.kind === 'all') {
-        const r = await api('/api/files/trash', { method: 'DELETE' });
+        const r = await api('/api/files/trash', options);
         announce(`Papierkorb geleert: ${r.removed} ${plural(r.removed, 'Eintrag', 'Einträge')} endgültig gelöscht.${r.failed ? ` ${r.failed} ließen sich nicht löschen.` : ''}`);
       } else {
-        await api(`/api/files/trash/${enc(target.item.nr)}`, { method: 'DELETE' });
+        await api(`/api/files/trash/${enc(target.item.nr)}`, options);
         announce(`„${target.item.name}“ ist endgültig gelöscht.`);
       }
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
       if (e instanceof ApiError && e.status === 403 && e.body.error === 'confirm required') { asking = target; return; }
+      if (e instanceof ApiError && e.status === 409 && e.body.error === 'too many files' && Number(e.body.files) > 0) {
+        manyAsk = { target, count: Number(e.body.files) }; // the server names the current number; nothing was touched
+        await tick();
+        manyDialog?.showModal();
+        return;
+      }
       fail(problem(e));
     } finally {
       await settle();
     }
+  }
+
+  function manyConfirmed() {
+    const ask = manyAsk;
+    manyAsk = null;
+    manyDialog?.close();
+    if (ask) doPurge(ask.target, ask.count);
   }
 
   function purgeConfirmed() {
@@ -806,6 +823,18 @@
   <div class="row">
     <button type="button" class="btn" onclick={() => purgeDialog.close()}>Abbrechen</button>
     <button type="button" class="btn warn-fill" onclick={purgeConfirmed}>Endgültig löschen</button>
+  </div>
+</dialog>
+
+<dialog bind:this={manyDialog} class="small-dialog" aria-labelledby="f-many-title" onclose={() => (manyAsk = null)}>
+  <h2 id="f-many-title">{manyAsk ? `${manyAsk.count} ${plural(manyAsk.count, 'Datei', 'Dateien')} endgültig löschen?` : 'Endgültig löschen?'}</h2>
+  <p class="small purge-text">
+    {#if manyAsk?.target.kind === 'all'}Im Papierkorb liegen insgesamt {manyAsk.count} Dateien.{:else if manyAsk}„{manyAsk.target.item.name}“ enthält {manyAsk.count} Dateien.{/if}
+    Das sind mehr als {FILE_LIMIT} auf einmal. Alle werden gelöscht, das lässt sich nicht rückgängig machen. Stimmt die Zahl nicht mehr, passiert nichts.
+  </p>
+  <div class="row">
+    <button type="button" class="btn" onclick={() => manyDialog.close()}>Abbrechen</button>
+    <button type="button" class="btn warn-fill" onclick={manyConfirmed}>{manyAsk?.count} {plural(manyAsk?.count, 'Datei', 'Dateien')} löschen</button>
   </div>
 </dialog>
 

@@ -13,6 +13,7 @@ export const GROUP_TEXT = {
   voice: { title: 'Sprachnachrichten', hint: '' },
   modules: { title: 'Module', hint: 'Welche Bausteine laufen. Ändern braucht den Sende-Code und gilt nach einem Neustart.' },
   costs: { title: 'Kosten und Kontingent', hint: 'Grenzen, ab denen der Assistent anhält. Ändern braucht den Sende-Code.' },
+  roots: { title: 'Dateibereich', hint: 'Wo die Dateiverwaltung arbeitet und wie der Papierkorb aufräumt. Ändern braucht den Sende-Code.' },
 };
 
 export const KEY_TEXT = {
@@ -30,5 +31,8 @@ export const KEY_TEXT = {
   PA_SPEND_CAP_DAY_USD: { label: 'Tageslimit in US-Dollar', hint: 'Gilt nur im API-Betrieb.', mode: 'decimal' },
   PA_SPEND_CAP_MONTH_USD: { label: 'Monatslimit in US-Dollar', hint: 'Gilt nur im API-Betrieb.', mode: 'decimal' },
   PA_QUOTA_STOP: { label: 'Kontingent-Stopp', hint: 'Anteil von 0 bis 1. Bei 0.9 hält der Assistent ab 90 Prozent Auslastung an.', mode: 'decimal' },
+  PA_FILES_ROOT: { label: 'Ordner der Dateiverwaltung', hint: 'Absoluter Pfad auf dem Server. Nur dieser Ordner ist für die App sichtbar.', mode: 'text' },
+  PA_FILES_ASSISTANT_CONTENT: { label: 'Assistent darf Dateiinhalte lesen', hint: 'Gelesene Inhalte bleiben auf dem Server und gehen nie an andere Modelle.', kind: 'select', options: [['on', 'Ja'], ['off', 'Nein']] },
+  PA_FILES_PURGE: { label: 'Papierkorb nach 30 Tagen leeren', hint: 'Probelauf zählt nur und meldet, was am nächsten Tag gelöscht würde. Scharf löscht genau das, was am Vortag angekündigt war.', kind: 'select', options: [['dry', 'Probelauf, löscht nichts'], ['on', 'Scharf'], ['off', 'Aus']] },
   PA_TASK_QUOTA_STOP: { label: 'Kontingent-Stopp für Hintergrundaufgaben', hint: 'Anteil von 0 bis 1, höchstens der Wert oben.', mode: 'decimal' },
 };

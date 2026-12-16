@@ -649,6 +649,44 @@ async function filesFlow(browser, viewport, label, password) {
       await shot(page, `${label}-dateien-geloescht`);
     });
 
+    await step(page, 'more than 20 files: the server names the number, the dialog asks, the same number goes back (F-04)', async () => {
+      await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: 'Dateien' }).click();
+      await page.locator('input[type=file]:not([accept])').setInputFiles({ name: 'Viel.png', mimeType: 'image/png', buffer: TINY_PNG });
+      await row('Viel.png').waitFor(T);
+      await detailsOf('Viel.png').click();
+      const d = detail();
+      await d.waitFor(T);
+      await d.getByRole('button', { name: 'In den Papierkorb' }).click();
+      await page.getByText('„Viel.png“ liegt im Papierkorb.').waitFor(T);
+      await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: /Papierkorb/ }).click();
+      const item = page.locator('li.t-row', { hasText: 'Viel.png' });
+      await item.waitFor(T);
+      // the browser answers the first DELETE as the server does for 21 files; the second must carry the number
+      const bodies = [];
+      await page.route('**/api/files/trash/*', async (route) => {
+        if (route.request().method() !== 'DELETE') return route.continue();
+        bodies.push(route.request().postData() || '');
+        if (bodies.length === 1) {
+          return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'too many files', files: 21, limit: 20 }) });
+        }
+        return route.continue();
+      });
+      try {
+        await item.getByRole('button', { name: 'Viel.png endgültig löschen' }).click();
+        await page.getByRole('dialog', { name: 'Endgültig löschen?' }).getByRole('button', { name: 'Endgültig löschen' }).click();
+        const many = page.getByRole('dialog', { name: '21 Dateien endgültig löschen?' });
+        await many.waitFor(T);
+        ok((await many.innerText()).includes('mehr als 20'), 'the dialog says why it asks');
+        await shot(page, `${label}-dateien-viele`);
+        await many.getByRole('button', { name: '21 Dateien löschen' }).click();
+        await page.getByText('„Viel.png“ ist endgültig gelöscht.').waitFor(T);
+        ok(bodies.length === 2 && bodies[0] === '' && JSON.parse(bodies[1]).files === 21, `the second delete names the number (got ${JSON.stringify(bodies)})`);
+      } finally {
+        await page.unroute('**/api/files/trash/*');
+      }
+      await item.waitFor({ state: 'detached', ...T });
+    });
+
     await step(page, 'touch targets are at least 44 px high, no horizontal scroll', async () => {
       await page.getByRole('group', { name: 'Bereich' }).getByRole('button', { name: 'Dateien' }).click();
       await rows.first().waitFor(T);
