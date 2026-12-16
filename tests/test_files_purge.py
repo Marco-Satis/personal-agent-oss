@@ -296,6 +296,18 @@ def test_without_the_files_module_nothing_happens(env, rec, svc, state, tmp_path
     assert not (state / filepurge.STATE_FILE).exists() and notifier.sent == []
 
 
+def test_serve_says_in_the_journal_whether_the_trash_clock_runs(state, tmp_path, caplog):
+    """A restart must show at once if the clock is off, so nobody takes a dry run for running (PA-001, 16.12.)."""
+    import threading
+
+    from personal_agent import server
+
+    off = Config(state_dir=state, status_dir=tmp_path / "sessions", modules=(), language="de")
+    with caplog.at_level("INFO", logger="personal_agent.server"):
+        assert server.start_trash_thread(off, threading.Event()) is None
+    assert "trash clock off" in caplog.text and "trash clock on" not in caplog.text
+
+
 def test_a_failing_run_is_retried_a_few_times_with_a_pause_and_never_raises(sched, monkeypatch, clock):
     scheduler, _ = sched
     calls = []

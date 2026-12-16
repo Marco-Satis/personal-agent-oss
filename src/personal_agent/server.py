@@ -854,6 +854,7 @@ def start_trash_thread(config: Config, stop: threading.Event,
                        notifier: Notifier | None = None) -> threading.Thread | None:
     """The daily trash run of the file area (filepurge.py): a dry run unless PA_FILES_PURGE=on."""
     if "files" not in config.modules:
+        log.info("trash clock off (the module files is not enabled in PA_MODULES)")
         return None
     from .filepurge import TrashScheduler
 
