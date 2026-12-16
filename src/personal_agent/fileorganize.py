@@ -51,6 +51,11 @@ def _etag(row) -> str:  # noqa: ANN001
     return files.make_etag(row["id"], row["ino"], row["mtime"], row["size"])
 
 
+def _counted(confirmed: object, count: int) -> bool:
+    """The person named exactly the number of files that would go (a bool or another number does not count)."""
+    return isinstance(confirmed, int) and not isinstance(confirmed, bool) and confirmed == count
+
+
 def _labels(row) -> list[str]:  # noqa: ANN001
     return [x for x in row["labels"].split("\n") if x]
 
@@ -396,8 +401,14 @@ class Organizer:
                                          "parent": found[0]["parent"] if found else parent_id})
         return self._view(rec, new_id, seq=seq, journaled=seq is not None, nr=number)
 
-    def purge(self, rec: RootRecord, number: object, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES) -> dict:
-        """Delete one trash entry for good. More than `max_files` files in it is TooMany (nothing touched)."""
+    def purge(self, rec: RootRecord, number: object, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES,
+              confirmed_files: object = None) -> dict:
+        """Delete one trash entry for good.
+
+        More than `max_files` files in it is TooMany (nothing touched) unless the caller names exactly that
+        number (`confirmed_files`, F-04): the person saw "N files will be gone" and says N. A different
+        number (the entry changed meanwhile) is TooMany again with the current one.
+        """
         if not isinstance(number, int) or isinstance(number, bool):
             raise NotFound()
         with self._exclusive(rec) as journal:
@@ -406,7 +417,7 @@ class Organizer:
             if item is None:
                 raise NotFound()
             count = max(1, item["files"])
-            if count > max_files:
+            if count > max_files and not _counted(confirmed_files, count):
                 raise filetrash.TooMany("too many files", count)
             removed, failed = store.remove([number])
             if failed:
@@ -414,13 +425,15 @@ class Organizer:
             seq = self._record(journal, {"op": "purge", "actor": "person", "person": person, "count": removed})
         return {"removed": removed, "files": count, "seq": seq, "journaled": seq is not None}
 
-    def empty_trash(self, rec: RootRecord, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES) -> dict:
-        """Delete everything in the trash for good. More than `max_files` files in total is TooMany."""
+    def empty_trash(self, rec: RootRecord, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES,
+                    confirmed_files: object = None) -> dict:
+        """Delete everything in the trash for good. More than `max_files` files in total is TooMany unless
+        the caller names exactly that total (`confirmed_files`, F-04); a changed total is TooMany again."""
         with self._exclusive(rec) as journal:
             store = filetrash.Store(rec.root, journal)
             items = store.items()
             total = sum(max(1, i["files"]) for i in items)
-            if total > max_files:
+            if total > max_files and not _counted(confirmed_files, total):
                 raise filetrash.TooMany("too many files", total)
             removed, failed = store.remove([i["n"] for i in items])
             seq = self._record(journal, {"op": "purge", "actor": "person", "person": person, "count": removed}) \

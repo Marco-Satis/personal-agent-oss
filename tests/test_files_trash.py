@@ -509,6 +509,49 @@ def test_more_than_twenty_files_need_the_send_code_and_are_refused_untouched(svc
     assert [e["nr"] for e in org.trash_list(rec)["entries"]] == [v["nr"]]
 
 
+def test_a_big_entry_goes_only_when_the_exact_count_is_named(svc, rec, org, tree):
+    """F-04: more than twenty files can be deleted by hand once the person names the number that would go."""
+    for i in range(21):
+        put(rec, f"Viele/f{i}.txt", b"x")
+    svc.scan(rec)
+    viele = find(svc, rec, "Viele")
+    v = org.trash(rec, viele["id"], viele["etag"], "marco")
+    before = sha_tree(trash_root(rec))
+    for wrong in (20, 22, 0, -21, True, "21", 21.0, None, [21]):
+        with pytest.raises(filetrash.TooMany) as err:
+            org.purge(rec, v["nr"], "marco", confirmed_files=wrong)
+        assert err.value.count == 21, wrong
+    assert sha_tree(trash_root(rec)) == before
+    assert org.purge(rec, v["nr"], "marco", confirmed_files=21)["removed"] == 1
+    assert org.trash_list(rec)["total"] == 0
+
+
+def test_the_whole_trash_goes_over_the_limit_only_with_the_exact_total(svc, rec, org, tree):
+    for i in range(12):
+        put(rec, f"Eins/f{i}.txt", b"x")
+    for i in range(13):
+        put(rec, f"Zwei/f{i}.txt", b"y")
+    svc.scan(rec)
+    for name in ("Eins", "Zwei"):
+        item = find(svc, rec, name)
+        org.trash(rec, item["id"], item["etag"], "marco")
+    before = sha_tree(trash_root(rec))
+    for wrong in (None, 20, 24, 26, True, "25"):
+        with pytest.raises(filetrash.TooMany) as err:
+            org.empty_trash(rec, "marco", confirmed_files=wrong)
+        assert err.value.count == 25, wrong
+    assert sha_tree(trash_root(rec)) == before
+    assert org.empty_trash(rec, "marco", confirmed_files=25)["removed"] == 2
+    assert org.trash_list(rec)["total"] == 0
+
+
+def test_a_confirmed_count_changes_nothing_below_the_limit(svc, rec, org, tree):
+    """The count is only a key for the big case: a small entry goes the same way with or without it."""
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+    assert org.purge(rec, view["nr"], "marco", confirmed_files=999)["removed"] == 1
+
+
 def test_a_day_folder_that_is_a_symlink_is_never_followed(svc, rec, org, tree, tmp_path):
     item = find(svc, rec, "a.txt")
     view = org.trash(rec, item["id"], item["etag"], "marco")
@@ -960,6 +1003,48 @@ def test_more_than_twenty_files_are_refused_over_the_web(app):
         assert "Viele" not in json.dumps(body) and ".txt" not in json.dumps(body)
     assert sha_tree(folder / ".nightporch" / "trash") == before
     assert [r for r in read_audit(config.state_dir, 30) if r.get("op") in ("purge", "empty")] == []
+
+
+def test_more_than_twenty_files_go_over_the_web_only_with_the_exact_count(app):
+    """F-04: the 409 names the number, the same call with `files` set to it deletes, a wrong number touches nothing."""
+    server, base, config, home, session = app
+    folder = web_files(base, session, home)
+    (folder / "Viele").mkdir()
+    for i in range(21):
+        (folder / "Viele" / f"f{i}.txt").write_text("x")
+    entry = listing(base, session)["Viele"]
+    assert web_trash(base, session, entry)[0] == 200
+    trash = folder / ".nightporch" / "trash"
+    before = sha_tree(trash)
+    # few calls only: the write rate limit of the session (MB621) counts them; the organizer test covers the odd values
+    for path, wrong in (("/1", 20), ("/1", True), ("", 22)):
+        code, _, body = call(trash_url(base, path), "DELETE", {"files": wrong}, session)
+        assert code == 409 and body["error"] == "too many files" and body["files"] == 21, (path, wrong)
+    assert sha_tree(trash) == before
+    assert [r for r in read_audit(config.state_dir, 30) if r.get("op") in ("purge", "empty")] == []
+    code, _, body = call(trash_url(base, "/1"), "DELETE", {"files": 21}, session)
+    assert code == 200 and body["entry"]["removed"] == 1
+    purged = [r for r in read_audit(config.state_dir, 30) if r.get("op") == "purge"]
+    assert len(purged) == 1 and "Viele" not in json.dumps(purged)
+
+
+def test_the_whole_trash_goes_over_the_web_with_the_exact_total(app):
+    server, base, config, home, session = app
+    folder = web_files(base, session, home)
+    for name, n in (("Eins", 12), ("Zwei", 13)):
+        (folder / name).mkdir()
+        for i in range(n):
+            (folder / name / f"f{i}.txt").write_text("x")
+    shown = listing(base, session)
+    for name in ("Eins", "Zwei"):
+        assert web_trash(base, session, shown[name])[0] == 200
+    trash = folder / ".nightporch" / "trash"
+    before = sha_tree(trash)
+    code, _, body = call(trash_url(base), "DELETE", {"files": 20}, session)
+    assert code == 409 and body["files"] == 25 and sha_tree(trash) == before
+    code, _, body = call(trash_url(base), "DELETE", {"files": 25}, session)
+    assert code == 200 and body["entry"]["removed"] == 2
+    assert not (folder / ".nightporch" / "trash").exists() or call(trash_url(base), headers=session)[2]["total"] == 0
 
 
 def test_trash_routes_refuse_without_session_csrf_origin_or_role(app):

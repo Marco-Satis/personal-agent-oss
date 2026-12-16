@@ -642,11 +642,12 @@ Permanent deletion exists only in `filetrash.py`. It has exactly one `unlink` an
 directory descriptor, both under `.nightporch/trash/<day>/` and both right after an `lstat` that must show the same
 inode and type as before. A folder is removed with an explicit stack (no recursion, no `shutil`), bounded to 20,000
 entries and 40 levels, without following links and without leaving the device. The web routes require the fresh
-second-factor confirmation and the narrow rate-limit bucket; more than 20 files are refused until a send-code step
-exists for this path. The assistant gets no route to deletion: its only way in is the trash move, recorded with the
+second-factor confirmation and the narrow rate-limit bucket; more than 20 files are refused until the caller names
+the exact number of files that would go (the answer states it, a changed number is refused again). The assistant gets no route to deletion: its only way in is the trash move, recorded with the
 trigger `assistant`. `purge_expired` removes entries of the trash index older than 30 days (fixed in code; at most
-500 per run; nothing happens when the root's device and inode no longer match) and is deliberately not wired into any
-timer. Residual risk: a foreign process of the same account could still replace an object inside the trash between
+500 per run; nothing happens when the root's device and inode no longer match). Only a daily clock in `serve`
+(`filepurge.py`) calls it, and by default that clock runs as a dry run that deletes nothing and announces the numbers;
+real deletion needs a deliberate switch and then removes only what was announced the day before. Residual risk: a foreign process of the same account could still replace an object inside the trash between
 the `lstat` and the removal; the inode check narrows this to a refused removal of a different object only in the
 common case, it does not close it.
 

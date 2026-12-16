@@ -1081,9 +1081,9 @@ class WebHandler(Handler):
             self._json(409, {"error": "cannot be undone", "reason": str(exc)})
         except filetrash.OriginMissing:
             self._json(409, {"error": "origin folder missing"})
-        except filetrash.TooMany as exc:  # the send code does not exist in the web layer yet (D5, open point)
+        except filetrash.TooMany as exc:  # F-04: the person confirms the exact count and sends it again as `files`
             self._json(409, {"error": "too many files", "files": exc.count, "limit": filetrash.MAX_PERMANENT_FILES,
-                             "reason": "more files than the limit need the send code, which is not available here yet"})
+                             "reason": "more files than the limit: send the current number as `files` to confirm"})
         except QuotaError:
             self._json(507, {"error": "the file area is full"})
         except RootError:
@@ -1195,7 +1195,8 @@ class WebHandler(Handler):
 
     def _web_files_trash_purge(self, params: dict, query: str, body: bytes) -> None:
         number = self._trash_number(params)
-        self._organize({}, body, "purge", lambda o, rec, fid, data, tag: o.purge(rec, number, self.user or "?"),
+        self._organize({}, body, "purge", lambda o, rec, fid, data, tag: o.purge(
+            rec, number, self.user or "?", confirmed_files=data.get("files")),
                        need_match=False, need_id=False, extra_actions=("files.trash", "files.purge"), empty_ok=True,
                        target_of=lambda result: (f"trash:{number}", result["removed"]))
 
@@ -1207,7 +1208,7 @@ class WebHandler(Handler):
 
         def call(o, rec, fid, data, tag):  # noqa: ANN001, ANN202
             context["root"] = rec.root_id
-            return o.empty_trash(rec, self.user or "?")
+            return o.empty_trash(rec, self.user or "?", confirmed_files=data.get("files"))
 
         self._organize({}, body, "empty", call, need_match=False, need_id=False,
                        extra_actions=("files.trash", "files.purge"), empty_ok=True, target_of=target_of)

@@ -1303,13 +1303,19 @@ that have no entry; it never deletes anything for that.
 - `DELETE /api/files/trash/<number>` deletes one entry for good, `DELETE /api/files/trash` empties the trash. Both
   need a freshly confirmed second factor (otherwise 403 `confirm required`), use the narrow rate-limit bucket of
   the sensitive writes and are owner-only. An entry (or a trash) with more than 20 files is refused with 409
-  because that case is meant to need the send code, which the web layer does not have yet; nothing is touched.
+  and nothing is touched; the answer names the current number (`files`). The same call with `{"files": <that
+  number>}` as body deletes it: the person confirms exactly what goes, and when the number has changed meanwhile the
+  answer is 409 again with the new one. A boolean or any other value does not count as a confirmation.
   Deleting a folder is iterative and bounded, never follows a symlink (a link inside is removed as a name, its
   target stays), never crosses onto another file system and re-checks inode and type right before each removal.
 - Entries older than 30 days are removed by `filetrash.purge_expired`, a function that only touches entries of the
   trash index of one registered root (at most 500 per run, oldest first), does nothing when the root check fails
-  and writes one audit line with the count and the root id. It is not scheduled yet; the operator decides when and
-  by what it runs.
+  and writes one audit line with the count and the root id. Only the trash clock (`filepurge.py`, inside `serve`)
+  calls it, once a day from 04:30 (at most three tries a day). `PA_FILES_PURGE` has three values: unset or anything
+  else means a **dry run** (the default): the clock counts what would go and what goes tomorrow, writes it to the log
+  and the audit trail (counts only, no names) and sends one notice with the numbers; nothing is deleted. `on` deletes
+  only the entries that were announced the day before (so a notice always comes first); `off` stops the clock. The
+  setting sits in the group that needs a fresh second factor. Switch it on only after the dry run showed what it does.
 
 The deletion time lives in `.nightporch/trash.json` (the change journal trims itself and cannot hold a 30-day
 clock). All deleting code lives in one module, `filetrash.py`; a test pins its two delete sites, its imports and that
@@ -1365,7 +1371,9 @@ It uses only the file routes described above, no new capability:
   and abort, queued at most four at a time.
 - **Trash:** its own tab with the days left, restore (the parent can be chosen when the old folder is gone) and
   permanent delete. Permanent delete asks for a fresh second factor on demand (the server answers `403 confirm
-  required`, the app shows the code dialog and retries) and refuses more than 20 files at once (`409`).
+  required`, the app shows the code dialog and retries). An entry with more than 20 files (or an emptied trash with
+  more than 20 in total) answers `409` with the exact number; the app then asks "N files delete for good?" and sends
+  the number back, so only what the person saw goes. "Empty trash" always asks before it deletes.
 - **Viewer:** images fullscreen with swipe, zoom and keyboard, focus kept inside; text files as plain text preview;
   everything else as a download button. File names, labels and contents are always set as text, never as markup.
 - **Live:** after every successful change the server publishes the event `files.changed` with the root id only (one
