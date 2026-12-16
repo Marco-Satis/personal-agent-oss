@@ -24,6 +24,26 @@ Especially interesting:
 - Ways to make the agent call more often than its limits allow
 - Secrets, PINs or full phone numbers ending up in logs or files
 
+## Known limits of the file management
+
+These are understood and accepted for now; a report that only restates one of them is welcome as a
+"please close this" but is not a new finding.
+
+- **Inode reuse after an outside change.** A file is identified by its device and inode inside the
+  managed root. If something outside the app deletes a file and creates a new one that happens to get the
+  same inode, the new file can inherit the labels of the old one. The ETag (inode, modification time, size)
+  narrows this, but an old id inside a plan that was already approved is not ruled out. Only someone who can
+  already write inside the managed root can cause it.
+- **Folder rename without `renameat2`.** Renames use `renameat2` with `RENAME_NOREPLACE` and so never replace
+  anything. Where the kernel, libc or file system does not support the flag, a folder falls back to
+  "check, then rename", and an empty target folder created between the two steps could be replaced (files
+  use a hard link and are not affected). Current Linux kernels with glibc 2.28 or later do not take the
+  fallback.
+- **The fresh second factor covers several permanent deletions for 5 minutes.** Deleting from the trash for
+  good is capped at 20 files per call and sits in the narrow write rate limit, but within the 5-minute window
+  of a fresh second factor a hijacked session could remove several entries. One-time confirmation per
+  deletion is a design decision that is still open.
+
 ## Design rules
 
 The security model is described in [docs/CONCEPT.md](docs/CONCEPT.md#security-model). Changes that
