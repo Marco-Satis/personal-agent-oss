@@ -46,7 +46,7 @@ from .approval import CONFIRM_WORD, CONTEXT_HINT, LEVEL_LABELS, ApprovalRequest,
 from .roles import allowed, may_approve_level3
 from .notify import DISCORD_MARKUP as _DISCORD_MARKUP  # noqa: F401 - kept for importers
 from .notify import discord_safe, render_approval_notice  # noqa: F401 - discord_safe kept for importers
-from .statefiles import read_private_json, remove_private, stat_key, write_private_json
+from .statefiles import persist_or_warn, read_private_json, remove_private, stat_key
 
 log = logging.getLogger(__name__)
 
@@ -349,8 +349,9 @@ class PinLockout:
     def _save(self) -> None:
         if self.state_dir is None:
             return
-        write_private_json(self.state_dir, PIN_LOCK_FILE, {
-            "version": 1, "locks": self._locks, "wrong": self._wrong, "disabled_at": self._disabled_at})
+        persist_or_warn(self.state_dir, PIN_LOCK_FILE, {
+            "version": 1, "locks": self._locks, "wrong": self._wrong, "disabled_at": self._disabled_at},
+            what="PIN lock is memory-only: other processes do not see it and a restart clears it")
         self._key = stat_key(self.state_dir, PIN_LOCK_FILE)
 
     def record_wrong(self, lockout: bool = False) -> bool:

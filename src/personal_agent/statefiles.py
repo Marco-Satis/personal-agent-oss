@@ -47,6 +47,20 @@ def write_private_json(directory: Path, name: str, payload: dict, *, prefix: str
                 pass
 
 
+def persist_or_warn(directory: Path, name: str, payload: dict, *, what: str, prefix: str = ".state-") -> bool:
+    """write_private_json for state whose loss changes behaviour (locks, latches, markers).
+
+    The caller keeps its in-memory state either way; a failed write is logged at ERROR with the
+    consequence (`what`, e.g. "PIN lock is memory-only and gets lost on restart"), so it never
+    passes silently. Returns the write result. A bare write_private_json call whose result is
+    dropped is forbidden by tests/test_statefiles_persist.py; use this instead.
+    """
+    ok = write_private_json(directory, name, payload, prefix=prefix)
+    if not ok:
+        log.error("state not persisted: %s (%s)", what, name)
+    return ok
+
+
 def read_private_json(directory: Path, name: str, cap: int, version: int | tuple[int, ...]) -> dict | None:
     """directory/<name> as a JSON object of the given version(s), or None (missing or invalid)."""
     versions = (version,) if isinstance(version, int) else tuple(version)
