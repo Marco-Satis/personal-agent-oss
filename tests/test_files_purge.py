@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from test_files_organize import find, home, org, put, rec, state, svc, tree  # noqa: F401 - fixtures
-from test_files_trash import DAY, in_trash, sha_tree, trash_days, trashed
+from test_files_trash import DAY, EVERY, in_trash, sha_tree, trash_days, trashed
 
 import personal_agent
 from personal_agent import filepurge, filetrash, files, settings
@@ -133,7 +133,7 @@ def test_purge_expired_with_only_takes_just_the_listed_entries(svc, rec, org, tr
     assert [e["nr"] for e in org.trash_list(rec)["entries"]] == [first["nr"]]
     assert filetrash.purge_expired(rec.root, rec.root_id, state, now=clock.base, only=[]) == 0
     assert filetrash.purge_expired(rec.root, rec.root_id, state, now=clock.base, only=[second["nr"]]) == 0
-    assert filetrash.purge_expired(rec.root, rec.root_id, state, now=clock.base) == 1
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, now=clock.base, only=EVERY) == 1
 
 
 def test_only_never_takes_an_entry_that_is_not_overdue(svc, rec, org, tree, state, clock):

@@ -1,10 +1,13 @@
-"""Trash of the file root (package D5 of the file management, design MB622): the one place that deletes.
+"""Trash of the file root (package D5 of the file management, design MB622): the one place that deletes user data.
 
 Putting something "into the trash" is a rename into `<root>/.nightporch/trash/<YYYY-MM-DD>/<name>`
-(same file system, never overwriting). Permanent deletion exists only here, only below that folder,
-and only for entries the trash index knows. Nothing outside `.nightporch/trash/` is ever unlinked or
-removed by this module: every function takes a checked descriptor (or the registered Root, from which
-the root descriptor is opened and verified by device and inode) plus a bare name, never a path.
+(same file system, never overwriting). Permanent deletion of the person's files exists only here, only
+below that folder, and only for entries the trash index knows. (Other modules unlink only what they
+created themselves: their own temporary and partial files under `.nightporch/`, never the person's data;
+the pin test in `tests/test_files_trash.py` holds the allowed sites.) Nothing outside `.nightporch/trash/`
+is ever unlinked or removed by this module: every function takes a checked descriptor (or the registered
+Root, from which the root descriptor is opened and verified by device and inode) plus a bare name,
+never a path.
 
 Rules the code enforces (not a prompt):
 
@@ -662,24 +665,24 @@ def scan_expired(root: Root, *, now: float | None = None) -> dict:
             "batch_numbers": [i["n"] for i in batch], "soon_numbers": [i["n"] for i in soon]}
 
 
-def purge_expired(root: Root, root_id: str, state_dir, *, now: float | None = None,
-                  only: Iterable[int] | None = None) -> int:
+def purge_expired(root: Root, root_id: str, state_dir, *, only: Iterable[int],
+                  now: float | None = None) -> int:
     """Permanently remove trash entries deleted more than TRASH_DAYS days ago; returns how many went.
 
     A pure function of the registered root: no schedule, no thread (the scheduler lives in
     `filepurge`). It does nothing when the root check fails (device or inode differ), touches only
     index entries below `.nightporch/trash/`, at most PURGE_BATCH per run, oldest first, and writes one
-    audit line with the count and the root id (never a name) when it removed something. With `only`
-    it takes just the entries with those numbers: the scheduler passes the ones it announced the day
-    before, so nothing dies without a warning.
+    audit line with the count and the root id (never a name) when it removed something. `only` is
+    required (review B14): it names the entries that may go, the ones the scheduler announced the day
+    before, so nothing dies without a warning and no caller can ask for "everything that is due".
     """
     moment = time.time() if now is None else now
     limit = moment - TRASH_DAYS * DAY_SECONDS
-    allowed = None if only is None else set(only)
+    allowed = set(only)
     try:
         with open_journal(root) as journal:
             store = Store(root, journal)
-            due = sorted((i for i in store.items() if i["ts"] < limit and (allowed is None or i["n"] in allowed)),
+            due = sorted((i for i in store.items() if i["ts"] < limit and i["n"] in allowed),
                          key=lambda i: (i["ts"], i["n"]))[:PURGE_BATCH]
             if not due:
                 return 0

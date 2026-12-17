@@ -31,6 +31,7 @@ from personal_agent.web import auth
 from personal_agent.web.auth import RateLimit
 
 DAY = 86_400
+EVERY = range(1, 100_000)  # purge_expired has no "everything due" mode any more (review B14)
 
 
 # --- helpers -----------------------------------------------------------------------------------------
@@ -610,12 +611,12 @@ def test_purge_expired_removes_only_entries_older_than_thirty_days(svc, rec, org
     age(rec, old["nr"], 30 * DAY + 60)
     age(rec, young["nr"], 29 * DAY)
     age(rec, edge["nr"], 30 * DAY - 120)
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 1
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 1
     assert [e["nr"] for e in sorted(org.trash_list(rec)["entries"], key=lambda e: e["nr"])] == [young["nr"], edge["nr"]]
     assert len(in_trash(rec)) == 2 and not any(p.endswith(old["id"]) for p in in_trash(rec))
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 0
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 0
     age(rec, edge["nr"], 600)
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 1
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 1
     last = read_audit(state, 5)[-1]
     assert (last["area"], last["op"], last["actor"], last["person"]) == ("files", "purge_expired", "system", "system")
     assert last["target"] == f"root:{rec.root_id}" and last["count"] == 1
@@ -636,7 +637,7 @@ def test_purge_expired_touches_nothing_outside_the_trash_and_nothing_unlisted(sv
     same_name.write_bytes(b"a visible file that happens to carry the trash name")
     before_root = sha_tree(rec.root.path)
     before_state = sha_tree(state)
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 1
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 1
     after_root = sha_tree(rec.root.path)
     gone = sorted({x[0] for x in before_root} - {x[0] for x in after_root})
     assert gone == [os.path.join(files.APP_DIR, "trash", day, old["id"])]
@@ -655,9 +656,9 @@ def test_purge_expired_takes_at_most_a_batch_oldest_first(svc, rec, org, state, 
     for position, number in enumerate(numbers):
         age(rec, number, (60 + position) * DAY)               # n4 is the oldest
     monkeypatch.setattr(filetrash, "PURGE_BATCH", 3)
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 3
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 3
     assert sorted(e["nr"] for e in org.trash_list(rec)["entries"]) == numbers[:2]
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 2
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 2
     assert org.trash_list(rec)["total"] == 0 and trash_days(rec) == []
     assert [r["count"] for r in read_audit(state, 10) if r.get("op") == "purge_expired"] == [3, 2]
 
@@ -669,7 +670,7 @@ def test_purge_expired_does_nothing_when_the_root_check_fails(svc, rec, org, tre
     os.rename(root, root + ".moved")
     os.mkdir(root)                                              # same path, other inode
     try:
-        assert filetrash.purge_expired(rec.root, rec.root_id, state) == 0
+        assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 0
     finally:
         os.rmdir(root)
         os.rename(root + ".moved", root)
@@ -683,8 +684,13 @@ def test_purge_expired_ignores_an_index_it_cannot_trust(svc, rec, org, tree, sta
     data["items"][0]["id"] = "../../Berichte"
     data["items"][0]["ts"] = 1
     index.write_text(json.dumps(data))
-    assert filetrash.purge_expired(rec.root, rec.root_id, state) == 0
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 0
     assert Path(rec.root.path, "Berichte", "q1.txt").read_bytes() == b"q1" and old["nr"] == 1
+
+
+def test_purge_expired_cannot_be_called_without_naming_the_entries(rec, state):
+    with pytest.raises(TypeError):
+        filetrash.purge_expired(rec.root, rec.root_id, state)  # type: ignore[call-arg]
 
 
 def test_purge_expired_is_called_only_by_the_trash_clock():
