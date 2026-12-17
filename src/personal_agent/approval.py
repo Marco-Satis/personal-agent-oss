@@ -1435,6 +1435,11 @@ class ApprovalBroker:
                 # requests. Backup only: such reads are normally marked from the stream (_observe).
                 self._set_turn_context(scope, mark)
             return Verdict(True, "read-only"), level, rid
+        if scope.kind != "main" and tool_name not in WRITE_TOOLS:
+            # A helper has no tool but Read, Glob, Grep and Edit; if anything else that
+            # changes or sends something reaches the broker, it is denied without asking,
+            # whatever its name says about the level (F-E).
+            return Verdict(False, "helpers may only read and append notes to their own domain file"), level, rid
         if is_protected(tool_name, announced, self.workdir):
             return Verdict(False, "protected path: the assistant may not change it"), level, rid
 

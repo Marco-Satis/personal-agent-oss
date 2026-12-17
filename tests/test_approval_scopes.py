@@ -413,6 +413,23 @@ def test_valid_domain_append_is_prompted_with_the_full_text(broker):
     assert request.context == "helper task" or request.context is None
 
 
+@pytest.mark.parametrize("tool, data", [
+    ("Bash", {"command": "ls"}),
+    ("WebFetch", {"url": "https://example.org"}),
+    ("mcp__shop__createItem", {"name": "x"}),
+    ("mcp__shop__getItem", {"id": "1"}),
+    ("mcp__pa__delegate", {"title": "x", "prompt": "y"}),
+    ("SomethingNew", {}),
+])
+def test_helper_has_no_other_writing_tool_and_is_never_asked(broker, tool, data):
+    scope = helper(broker)
+    verdict = ask(broker, scope, tool, data)
+    assert not verdict.allow and "helpers may only read" in verdict.message
+    assert broker.channel.calls == []
+    # the same call from the main session is still decided by the level, so the rule is helper-only
+    assert ask(broker, None, tool, data).message != verdict.message
+
+
 def test_helper_without_domain_and_helper_skill_are_denied(broker):
     scope = helper(broker, domain=None)
     assert not ask(broker, scope, "Edit", append()).allow
