@@ -46,8 +46,8 @@ from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
 from .. import filetrash, fileupload
 from ..fileorganize import ORIGIN, Organizer
-from ..files import (Busy, Conflict, FilesError, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable, OpError,
-                     Precondition, QuotaError, RootError, StaleError, check_name)
+from ..files import (Busy as FilesBusy, Conflict, FilesError, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable,
+                     OpError, Precondition, QuotaError, RootError, StaleError, check_name)
 from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
@@ -1092,7 +1092,7 @@ class WebHandler(Handler):
             self._json(409, {"error": "the file root is not available"})
         except InvalidName as exc:
             self._json(400, {"error": "invalid request", "reason": str(exc)})
-        except Busy:  # review A7: a class, not a look at the message text
+        except FilesBusy:  # review A7: a class, not a look at the message text
             self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
         except LimitError as exc:
             self._json(400, {"error": "invalid request", "reason": str(exc)})
@@ -1386,7 +1386,7 @@ class WebHandler(Handler):
                 self._json(409, {"error": "changed, try again"})
             elif isinstance(exc, InvalidName):
                 self._json(400, {"error": "invalid request", "reason": str(exc)})
-            elif isinstance(exc, Busy):  # review A7: a class, not a look at the message text
+            elif isinstance(exc, FilesBusy):  # review A7: a class, not a look at the message text
                 self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
             elif isinstance(exc, LimitError):
                 self._json(400, {"error": "invalid request", "reason": str(exc)})

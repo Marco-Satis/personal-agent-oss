@@ -743,6 +743,16 @@ def test_the_write_rate_limit_is_shared_with_the_other_write_routes(site):
     assert raw_put(base, session, root_id, "c.txt", b"abc")[0] == 200
 
 
+def test_the_listener_keeps_the_two_busy_classes_apart():
+    # review D8: `from ..files import Busy` once shadowed auth.Busy and turned the
+    # sign-in 503 into a 500 (full run 17.12.), so the file one is imported under its own name
+    from personal_agent.web import listener
+
+    assert listener.Busy is auth.Busy
+    assert listener.FilesBusy is files.Busy
+    assert listener.Busy is not listener.FilesBusy
+
+
 def test_a_busy_file_area_is_a_503_and_any_other_refusal_a_fixed_500(site, monkeypatch):
     web, base, config, folder, session, root_id = site
     from personal_agent.filecatalog import FileService
