@@ -1010,7 +1010,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument("--summary", default="This is a test alert.")
 
     chat = sub.add_parser("chat", help="talk to the assistant (Claude Code, locked down)")
-    chat.add_argument("--model", default=None, help="model alias, default PA_CLAUDE_MODEL or sonnet")
+    chat.add_argument("--model", default=None, help="model id or alias; default is PA_CLAUDE_MODEL (pinned id, see README)")
     chat.add_argument(
         "--remote-approvals",
         action="store_true",
