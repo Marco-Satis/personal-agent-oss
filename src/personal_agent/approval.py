@@ -1290,7 +1290,9 @@ class ApprovalBroker:
             int(level) if level is not None else "-",
             "allow" if verdict.allow else "deny",
         )
-        if self.audit_dir is not None and (level is None or level >= Level.WRITE):
+        if self.audit_dir is not None and (
+            level is None or level >= Level.WRITE or (tool_name == SKILL_TOOL and verdict.allow)
+        ):
             try:
                 record_approval(self.audit_dir, scope=scope.name, channel=self._main.label, tool=tool_name,
                                 level=int(level) if level is not None else None, allow=verdict.allow,
@@ -1420,7 +1422,9 @@ class ApprovalBroker:
             skill = announced.get("skill")
             if isinstance(skill, str) and skill.lstrip("/") in scope.allowed_skills:
                 self._set_turn_context(scope, SKILL_CONTEXT)
-                return Verdict(True, "allowed plugin skill"), Level.READ, rid
+                # The name comes from the checked plugin (allowed_skills), not from the request:
+                # it may go into the audit log, which holds every skill that ran (F-E).
+                return Verdict(True, f"allowed plugin skill {skill.lstrip('/')}"), Level.READ, rid
             return Verdict(False, "this skill is not allowed"), None, rid
         # classify() itself stays fail-safe: any other route of Skill here is level 3.
         level = classify(tool_name, announced, self.workdir)

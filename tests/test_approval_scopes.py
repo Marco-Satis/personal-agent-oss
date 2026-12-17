@@ -331,6 +331,21 @@ def test_write_approvals_are_audited_but_reads_are_not(broker, tmp_path):
     assert "restic" not in json.dumps(entries)  # the tool input never reaches the log
 
 
+def test_allowed_plugin_skills_are_audited_with_their_name(broker, tmp_path):
+    from personal_agent.audit import read_audit
+
+    broker.audit_dir = tmp_path / "audit"
+    broker.allowed_skills = frozenset({"core:daily-plan"})
+    assert ask(broker, None, "Skill", {"skill": "/core:daily-plan"}).allow
+    assert not ask(broker, None, "Skill", {"skill": "core:evil\nname"}).allow  # not allowed: fixed text only
+    entries = read_audit(broker.audit_dir)
+    assert [(e["tool"], e["level"], e["decision"], e["reason"]) for e in entries] == [
+        ("Skill", 1, "allow", "allowed plugin skill core:daily-plan"),
+        ("Skill", None, "deny", "this skill is not allowed"),
+    ]
+    assert "evil" not in json.dumps(entries)  # the name of a refused skill never reaches the log
+
+
 def test_decided_helper_approval_is_recorded_for_the_time_note(broker, tmp_path):
     from personal_agent.timeaware import read_events
 

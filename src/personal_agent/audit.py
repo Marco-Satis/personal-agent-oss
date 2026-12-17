@@ -2,7 +2,9 @@
 
 One JSON line per decided approval of level 2 (write) or 3 (danger), and per approval that
 failed before a level was known. Reads (level 1) are allowed by rule and not logged, or the
-log would hold every file the assistant looked at.
+log would hold every file the assistant looked at. The one exception is a plugin skill: each
+allowed run is logged with the skill's name (taken from the checked plugin, never from the
+request), because a skill can steer a whole turn.
 
 A line holds the time, the session (`main` or a helper task), the channel the person answers
 on (`chat`, `telegram`), the tool name, the level, allow/deny and the reason, which is one of
