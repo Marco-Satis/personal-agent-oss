@@ -363,6 +363,23 @@ def test_announcement_may_arrive_shortly_after_the_request(tmp_path):
     timer.join()
 
 
+def test_binding_wait_follows_the_adjustable_clock(tmp_path):
+    """The wait for a missing announcement ends by the broker clock, not by the wall clock."""
+    now = [0.0]
+
+    def clock():
+        now[0] += 10.0  # every reading is ten "seconds" later
+        return now[0]
+
+    channel = FakeChannel()
+    broker = make_broker(tmp_path, channel, clock=clock, bind_wait_s=30)
+    started = time.monotonic()
+    verdict = broker.decide("Write", {"file_path": "a", "content": "x"}, "toolu_never_announced")
+    assert not verdict.allow
+    assert channel.calls == []
+    assert time.monotonic() - started < 5  # on the wall clock the old code sat out 30 s
+
+
 def test_flood_is_limited_and_breaker_trips(tmp_path):
     entered = threading.Event()
     gate = threading.Event()

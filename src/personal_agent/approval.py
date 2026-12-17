@@ -91,6 +91,7 @@ PERMISSION_TOOL = f"mcp__{SERVER_NAME}__{TOOL_NAME}"
 CONFIRM_WORD = "confirm"
 DEFAULT_TIMEOUT_S = 300
 BIND_WAIT_S = 2.0          # how long a request may wait for its tool_use event
+BIND_SLICE_S = 0.05        # real-time slice of that wait: the broker clock is re-read after each one
 MAX_WAITING = 3            # requests of one scope that may queue for the prompt
 MAX_WAITING_TOTAL = 6      # requests of all scopes together
 MAX_REFUSALS_PER_TURN = 2  # after this many refusals the rest of the scope's turn is denied
@@ -1286,7 +1287,7 @@ class ApprovalBroker:
         """The announced input of this tool call in this scope, or the reason there is none."""
         if not tool_use_id:
             return None, "no matching tool call"
-        end = time.monotonic() + self.bind_wait_s
+        end = self.clock() + self.bind_wait_s
         with self._cond:
             while True:
                 if not scope.turn_active.is_set():
@@ -1294,10 +1295,12 @@ class ApprovalBroker:
                 entry = scope._tool_uses.get(tool_use_id)
                 if entry is not None:
                     break
-                remaining = end - time.monotonic()
+                remaining = end - self.clock()
                 if remaining <= 0:
                     return None, "no matching tool call"
-                self._cond.wait(remaining)
+                # The wait itself is real time (another thread announces the call); the
+                # slices let the adjustable clock end it, so a test need not sit it out.
+                self._cond.wait(min(remaining, BIND_SLICE_S))
             if tool_use_id in scope._used:
                 return None, "this tool call was already reviewed"
             if entry.name != tool_name:
