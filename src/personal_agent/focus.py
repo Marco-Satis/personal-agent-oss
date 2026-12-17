@@ -7,7 +7,8 @@ shopping list and a joy island. The rules live here, in code, not in a prompt:
 1. At most MAX_FOCUS open focus items per list (person or "shared"); a fourth goes to "later".
 2. A private item is visible and editable for its owner only, whatever their role.
 3. Done items stay (status "done" with a time), so the evening review can show them;
-   "drop" marks an item as dropped, nothing is ever deleted here. A focus item can carry
+   "drop" only sets the status "dropped": the row stays, nothing is ever deleted here, but there is no
+   command to take a drop back yet (a dropped item is added again by hand). A focus item can carry
    "waiting for <who or what> [until <date>]": it stays on the list and still counts to the three.
    The evening carry-over moves open focus items that stand for today or earlier to the next day
    (field "day"); nothing is deleted or dropped by it.
