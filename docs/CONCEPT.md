@@ -700,6 +700,17 @@ While wiring the screen, a race in `Catalog.set_root` was found and fixed: two s
 set by environment each registered a new random root id, so ids from the first answer returned 404 on the second. The
 registration is now serialized by a lock (regression test with six threads).
 
+### 3f-9. Proactive rules (stage P0, foundation only)
+
+`proactive.py` holds a register of trigger rules, a shared throttle and a journal. It is not wired into `serve`
+and delivers nothing by itself: the default mode `PA_PROACTIVE=dry` decides and journals, `on` calls an injected
+delivery function, `off` does nothing. Only the classes notify (M) and propose (V) can be registered; prepare and
+act are refused by the code. A rule receives structured facts only (numbers, timestamps, short identifiers) and
+its text comes from a fixed template, so mail, web or caller text can never become a message or an action.
+Throttle: quiet hours (default 23-7), days marked as low-time in the working plan, at most 5 messages per day
+(`PA_PROACTIVE_DAILY_LIMIT`; the rest is collected for the digest), the same message at most once per 24 hours.
+The journal `proactive.jsonl` (0600, capped) holds rule id, class, decision and reason, never any content.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

@@ -1,0 +1,447 @@
+"""Proactive agent, stage P0: rule register, shared throttle and journal (stdlib only, no model, no network).
+
+Nothing here is wired into `serve` yet and nothing sends by itself: delivery is an injected `deliver`
+function, and the default mode is `dry` (decide and journal, deliver nothing). The existing timers (brief,
+rhythm, mail poll, watcher, roadmap, trash clock) are listed as descriptive, informative entries
+(`existing=True`) so the register shows what already runs; they never pass through this throttle.
+
+Limits enforced by the code, not by a prompt:
+
+- Only the classes M (notify) and V (propose) can be registered in P0. B (prepare) and H (act) raise
+  `ClassNotAllowed`; a later stage switches them on explicitly (`ALLOWED_CLASSES`).
+- A rule only receives structured facts: numbers, booleans, timestamps and short identifier/enum strings.
+  Anything else (free text, control characters, long strings) raises `FactError`. Message texts come from
+  fixed templates with named fields only; the facts must match the fields exactly.
+- The journal holds rule id, class, decision, reason and a safe key, never any content.
+
+Layers: PA_PROACTIVE (off|dry|on, default dry), PA_PROACTIVE_DAILY_LIMIT (default 5), PA_PROACTIVE_QUIET
+("23-7" local hours, "off" disables). Read through `settings.merged_environ` (environment wins over
+state_dir/web/settings.json). The keys are not in `settings.EDITABLE` yet, so for now only the
+environment sets them.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import string
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+
+from . import availability
+from .statefiles import file_lock, read_private_json, write_private_json
+
+log = logging.getLogger(__name__)
+
+MODE_OFF, MODE_DRY, MODE_ON = "off", "dry", "on"
+MODES = (MODE_OFF, MODE_DRY, MODE_ON)
+DEFAULT_MODE = MODE_DRY
+DEFAULT_DAILY_LIMIT = 5
+MAX_DAILY_LIMIT = 50
+DEFAULT_QUIET = (23, 7)
+DAY_SECONDS = 86400
+
+ALLOWED_CLASSES = frozenset({"M", "V"})   # P0: notify and propose only; B and H come with later stages
+ALL_CLASSES = frozenset({"M", "V", "B", "H"})
+
+STATE_FILE = "proactive_state.json"
+JOURNAL_FILE = "proactive.jsonl"
+JOURNAL_MAX_LINES = 2000
+JOURNAL_KEEP_LINES = 1500
+JOURNAL_MAX_BYTES = 1_000_000
+MAX_STATE_BYTES = 65536
+MAX_KEYS = 500
+MAX_TEXT = 200
+
+_SAFE_ID = re.compile(r"[A-Za-z0-9_.:\-]{1,64}")
+_FIELD = re.compile(r"[a-z][a-z0-9_]{0,31}")
+_RULE_ID = re.compile(r"[a-z][a-z0-9_.\-]{0,47}")
+
+DECISIONS = ("sent", "suppressed", "collected", "dry")
+
+Deliver = Callable[["Rule", str, str], None]
+
+
+class ProactiveError(ValueError):
+    """Base class of every refusal in this module."""
+
+
+class ClassNotAllowed(ProactiveError):
+    """The rule class is not switched on in this stage (P0: only M and V)."""
+
+
+class FactError(ProactiveError):
+    """A fact is not structured data (free text, control characters, wrong type)."""
+
+
+class TemplateError(ProactiveError):
+    """A template is not a fixed text with plain named fields, or the facts do not match its fields."""
+
+
+@dataclass(frozen=True)
+class RuleThrottle:
+    """Per-rule throttle: the same message (rule id + key) at most once per `window_s` (never below 24 h)."""
+    window_s: int = DAY_SECONDS
+
+    def __post_init__(self) -> None:
+        if isinstance(self.window_s, bool) or not isinstance(self.window_s, int) or self.window_s < DAY_SECONDS:
+            raise ProactiveError("throttle window must be at least 86400 seconds")
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One registered trigger. `title_template` is fixed text with named fields, e.g. "{count} mails wait"."""
+    id: str
+    source: str
+    klass: str
+    title_template: str
+    throttle: RuleThrottle = RuleThrottle()
+    enabled: bool = True
+    existing: bool = False   # informative entry of an already running timer, never delivered by this module
+
+
+@dataclass(frozen=True)
+class Decision:
+    """The outcome of one evaluation (also written to the journal unless the mode is off)."""
+    rule_id: str
+    klass: str
+    decision: str        # sent | suppressed | collected | dry
+    reason: str
+    key: str
+    text: str = ""
+
+
+# --- facts and templates --------------------------------------------------------------------------------
+
+def _template_fields(template: str) -> frozenset[str]:
+    """The named fields of a template; raises TemplateError for anything but plain `{name}` fields."""
+    if not isinstance(template, str) or not template or len(template) > MAX_TEXT:
+        raise TemplateError("template must be a non-empty text of at most 200 characters")
+    if any(ord(c) < 32 or ord(c) == 127 for c in template):
+        raise TemplateError("template must not contain control characters")
+    fields: set[str] = set()
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError as exc:
+        raise TemplateError("template is malformed") from exc
+    for _literal, name, spec, conversion in parsed:
+        if name is None:
+            continue
+        if spec or conversion or not _FIELD.fullmatch(name):
+            raise TemplateError("only plain named fields like {count} are allowed")
+        fields.add(name)
+    return frozenset(fields)
+
+
+def check_facts(facts: Mapping[str, object]) -> dict[str, str]:
+    """Validate structured facts and return them as safe strings.
+
+    Allowed: bool, int, finite float, date/datetime (ISO form) and short identifier or enum strings
+    (letters, digits and `_ . : -`, at most 64). Everything else raises FactError (it is refused, not cleaned).
+    """
+    if not isinstance(facts, Mapping):
+        raise FactError("facts must be a mapping")
+    out: dict[str, str] = {}
+    for name, value in facts.items():
+        if not isinstance(name, str) or not _FIELD.fullmatch(name):
+            raise FactError("fact names must be plain lowercase identifiers")
+        if isinstance(value, bool):
+            out[name] = "true" if value else "false"
+        elif isinstance(value, int):
+            out[name] = str(value)
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise FactError(f"fact {name}: number must be finite")
+            out[name] = repr(value)
+        elif isinstance(value, datetime):
+            out[name] = value.isoformat(timespec="seconds")
+        elif isinstance(value, date):
+            out[name] = value.isoformat()
+        elif isinstance(value, str) and _SAFE_ID.fullmatch(value):
+            out[name] = value
+        else:
+            raise FactError(f"fact {name}: only numbers, timestamps and short identifiers are allowed")
+    return out
+
+
+def render(rule: Rule, facts: Mapping[str, object]) -> str:
+    """The message text: the fixed template with the checked facts. Facts must match the template fields exactly."""
+    safe = check_facts(facts)
+    fields = _template_fields(rule.title_template)
+    if set(safe) != fields:
+        raise TemplateError("facts and template fields do not match")
+    return rule.title_template.format(**safe)
+
+
+def _check_key(key: str) -> str:
+    if not isinstance(key, str) or not _SAFE_ID.fullmatch(key):
+        raise FactError("key must be a short identifier")
+    return key
+
+
+# --- register -------------------------------------------------------------------------------------------
+
+class Registry:
+    """The rule register. Registering checks class, ids and the template once, so evaluation can trust a rule."""
+
+    def __init__(self, allowed_classes: frozenset[str] = ALLOWED_CLASSES) -> None:
+        if not allowed_classes <= ALL_CLASSES:
+            raise ProactiveError("unknown class")
+        self._allowed = frozenset(allowed_classes)
+        self._rules: dict[str, Rule] = {}
+
+    def register(self, rule: Rule) -> Rule:
+        """Add a rule; raises ClassNotAllowed for B and H in P0, TemplateError, ProactiveError for bad or duplicate ids."""
+        if rule.klass not in ALL_CLASSES:
+            raise ClassNotAllowed(f"unknown class {rule.klass!r}")
+        if rule.klass not in self._allowed:
+            raise ClassNotAllowed(f"class {rule.klass} is not switched on in this stage (only M and V in P0)")
+        if not isinstance(rule.id, str) or not _RULE_ID.fullmatch(rule.id):
+            raise ProactiveError("rule id must be a short lowercase identifier")
+        if not isinstance(rule.source, str) or not _SAFE_ID.fullmatch(rule.source):
+            raise ProactiveError("source must be a short identifier")
+        if rule.id in self._rules:
+            raise ProactiveError(f"rule {rule.id} is already registered")
+        _template_fields(rule.title_template)
+        self._rules[rule.id] = rule
+        return rule
+
+    def get(self, rule_id: str) -> Rule | None:
+        return self._rules.get(rule_id)
+
+    def rules(self) -> tuple[Rule, ...]:
+        return tuple(self._rules.values())
+
+
+# (id, source, template): the six timers that already run; informative only (see module docstring)
+_EXISTING = (
+    ("existing.brief", "brief", "Morning brief at a fixed time"),
+    ("existing.rhythm", "rhythm", "Midday, evening and weekly rhythm"),
+    ("existing.mailpoll", "mailpoll", "Mail check, push for important mail"),
+    ("existing.watch", "watch", "Watcher: heartbeat missing"),
+    ("existing.roadmap", "roadmap", "Roadmap deadline hint"),
+    ("existing.trash", "trash", "Trash clock (dry run)"),
+)
+
+
+def default_registry() -> Registry:
+    """A register that already lists the existing timers (class M, `existing=True`, never delivered here)."""
+    registry = Registry()
+    for rule_id, source, text in _EXISTING:
+        registry.register(Rule(rule_id, source, "M", text, existing=True))
+    return registry
+
+
+# --- settings -------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ProactiveConfig:
+    mode: str = DEFAULT_MODE
+    daily_limit: int = DEFAULT_DAILY_LIMIT
+    quiet: tuple[int, int] | None = DEFAULT_QUIET
+
+
+def _parse_quiet(raw: str | None) -> tuple[int, int] | None:
+    text = (raw or "").strip().lower()
+    if not text:
+        return DEFAULT_QUIET
+    if text in ("off", "none", "-"):
+        return None
+    match = re.fullmatch(r"(\d{1,2})-(\d{1,2})", text)
+    if not match:
+        return DEFAULT_QUIET
+    start, end = int(match.group(1)), int(match.group(2))
+    if start > 23 or end > 23 or start == end:
+        return DEFAULT_QUIET
+    return start, end
+
+
+def load_config(state_dir: Path | str, environ: Mapping[str, str] | None = None) -> ProactiveConfig:
+    """The configuration from the layers (defaults < settings.json < environment). Bad values fall back to the defaults."""
+    from . import settings  # local import: settings imports config, which this module does not need otherwise
+
+    environ = os.environ if environ is None else environ
+    merged = settings.merged_environ(Path(state_dir), environ)
+    mode = (merged.get("PA_PROACTIVE") or "").strip().lower()
+    if mode not in MODES:
+        mode = DEFAULT_MODE
+    limit = DEFAULT_DAILY_LIMIT
+    raw_limit = (merged.get("PA_PROACTIVE_DAILY_LIMIT") or "").strip()
+    if raw_limit.isdigit() and 0 <= int(raw_limit) <= MAX_DAILY_LIMIT:
+        limit = int(raw_limit)
+    return ProactiveConfig(mode, limit, _parse_quiet(merged.get("PA_PROACTIVE_QUIET")))
+
+
+# --- throttle -------------------------------------------------------------------------------------------
+
+def in_quiet_hours(now: datetime, quiet: tuple[int, int] | None) -> bool:
+    """True when the local hour of `now` lies in [start, end) (wrapping over midnight)."""
+    if quiet is None:
+        return False
+    start, end = quiet
+    hour = now.hour
+    return start <= hour < end if start < end else (hour >= start or hour < end)
+
+
+def is_low_time_day(state_dir: Path | str, day: date) -> bool:
+    """True when the working plan (availability.json, read only) gives `day` no minutes or the type "wenig"."""
+    plan, _hint = availability.load(state_dir)
+    return plan.kind_on(day) == "wenig" or plan.minutes_on(day) <= 0
+
+
+def _empty_bucket() -> dict:
+    return {"sent": 0, "last": {}}
+
+
+def _load_state(directory: Path, day: str) -> dict:
+    data = read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1)
+    state: dict = {"version": 1, "day": day, "modes": {MODE_DRY: _empty_bucket(), MODE_ON: _empty_bucket()}}
+    if not data or not isinstance(data.get("modes"), dict):
+        return state
+    for mode in (MODE_DRY, MODE_ON):
+        bucket = data["modes"].get(mode)
+        if not isinstance(bucket, dict) or not isinstance(bucket.get("last"), dict):
+            continue
+        last = {k: v for k, v in bucket["last"].items()
+                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+        sent = bucket.get("sent")
+        same_day = data.get("day") == day and isinstance(sent, int) and not isinstance(sent, bool) and sent >= 0
+        state["modes"][mode] = {"sent": sent if same_day else 0, "last": last}
+    return state
+
+
+def _save_state(directory: Path, state: dict, now_ts: float) -> None:
+    for bucket in state["modes"].values():
+        last = bucket["last"]
+        # an entry older than the longest sensible window is dead weight; keep the newest MAX_KEYS
+        live = {k: v for k, v in last.items() if now_ts - v < 7 * DAY_SECONDS}
+        newest = sorted(live.items(), key=lambda item: item[1], reverse=True)[:MAX_KEYS]
+        bucket["last"] = dict(newest)
+    write_private_json(directory, STATE_FILE, state, prefix=".proactive-")
+
+
+# --- journal --------------------------------------------------------------------------------------------
+
+def append_journal(state_dir: Path | str, now: datetime, decision: Decision) -> None:
+    """Append one line to state_dir/proactive.jsonl (0600). Over 2000 lines or 1 MB the oldest fall away.
+
+    Best effort: a failed write is logged and never raised. The line holds no content, only ids and enums.
+    """
+    directory = Path(state_dir)
+    path = directory / JOURNAL_FILE
+    line = json.dumps({"t": now.isoformat(timespec="seconds"), "rule": decision.rule_id, "class": decision.klass,
+                       "decision": decision.decision, "reason": decision.reason, "key": decision.key},
+                      ensure_ascii=True, sort_keys=True)
+    tmp: str | None = None
+    try:
+        with file_lock(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if len(lines) <= JOURNAL_MAX_LINES and path.stat().st_size <= JOURNAL_MAX_BYTES:
+                return
+            keep = lines[-JOURNAL_KEEP_LINES:]
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=".proactive-journal-", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write("\n".join(keep) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            tmp = None
+    except OSError as exc:
+        log.warning("could not write the proactive journal: %s", type(exc).__name__)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def read_journal(state_dir: Path | str, limit: int = 100) -> list[dict]:
+    """The newest `limit` journal entries (oldest first); unreadable lines are skipped."""
+    path = Path(state_dir) / JOURNAL_FILE
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max(0, limit):]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+# --- evaluation -----------------------------------------------------------------------------------------
+
+def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, key: str, state_dir: Path | str,
+             config: ProactiveConfig, now: datetime, deliver: Deliver | None = None) -> Decision:
+    """Decide what happens with one trigger of rule `rule_id`, journal it and (mode `on` only) deliver it.
+
+    `now` is local time (injected). Order of checks: mode, rule known and enabled, not an existing timer,
+    quiet hours, low-time day, same message within the window, daily limit (the rest is "collected" for the
+    digest). Mode `dry` runs every check against its own counters and delivers nothing; mode `off` does nothing
+    and writes nothing. Raises FactError/TemplateError for facts that are not structured data.
+    """
+    rule = registry.get(rule_id)
+    if rule is None:
+        raise ProactiveError(f"unknown rule {rule_id!r}")
+    key = _check_key(key)
+    text = render(rule, facts)  # raises before anything is decided or written
+    directory = Path(state_dir)
+
+    def done(decision: str, reason: str, journal: bool = True) -> Decision:
+        result = Decision(rule.id, rule.klass, decision, reason, key, text if decision in ("sent", "dry") else "")
+        if journal:
+            append_journal(directory, now, result)
+        return result
+
+    if config.mode == MODE_OFF:
+        return done("suppressed", "mode_off", journal=False)
+    dry = config.mode != MODE_ON
+    if not rule.enabled:
+        return done("dry" if dry else "suppressed", "rule_disabled")
+    if rule.existing:
+        return done("dry" if dry else "suppressed", "existing_timer")
+    if in_quiet_hours(now, config.quiet):
+        return done("dry" if dry else "suppressed", "quiet_hours")
+    if is_low_time_day(directory, now.date()):
+        return done("dry" if dry else "suppressed", "low_time_day")
+
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    now_ts = now.timestamp()
+    bucket_name = MODE_DRY if dry else MODE_ON
+    message_key = f"{rule.id}:{key}"
+    with file_lock(directory / STATE_FILE):
+        state = _load_state(directory, now.date().isoformat())
+        bucket = state["modes"][bucket_name]
+        last = bucket["last"].get(message_key)
+        if last is not None and now_ts - last < rule.throttle.window_s:
+            return done("dry" if dry else "suppressed", "duplicate_within_window")
+        if bucket["sent"] >= config.daily_limit:
+            return done("dry" if dry else "collected", "daily_limit")
+        if not dry:
+            if deliver is None:
+                return done("suppressed", "no_deliver")
+            try:
+                deliver(rule, text, key)
+            except Exception as exc:  # noqa: BLE001 - a failing channel must not break the caller or burn the budget
+                log.warning("proactive delivery failed: %s", type(exc).__name__)
+                return done("suppressed", "deliver_failed")
+        bucket["sent"] += 1
+        bucket["last"][message_key] = now_ts
+        state["day"] = now.date().isoformat()
+        _save_state(directory, state, now_ts)
+    return done("dry" if dry else "sent", "would_send" if dry else "ok")
