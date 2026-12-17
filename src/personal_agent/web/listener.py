@@ -422,8 +422,11 @@ class WebHandler(Handler):
                 via_push = self.web.push.notice(code, person, key, fallback=ntfy if mode == "auto" else None)
             except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in; ntfy stays the way out
                 log.warning("web push notice failed: %s", type(exc).__name__)
-            if mode == "auto" and via_push != "none":
-                send_ntfy = False  # a subscription takes it; ntfy follows only if the push reaches nobody
+            if mode == "auto" and via_push == "queued":
+                # A subscription takes it; ntfy follows only if the push reaches nobody. "limited" (same key within the
+                # hour, or the rate cap) sends no push at all, so ntfy stays the way out: a second sign-in with stolen
+                # credentials must not go unreported (review 17.12., C3-01).
+                send_ntfy = False
         if send_ntfy:
             ntfy()
 

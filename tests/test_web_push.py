@@ -343,6 +343,16 @@ def test_auto_uses_the_push_when_there_is_a_subscription_and_ntfy_when_not(secur
     assert payload["title"] == "Signed out everywhere"
 
 
+def test_auto_keeps_ntfy_when_the_push_is_limited(secure):
+    """C3-01: the same key within the hour sends no push, so the repeat must still reach ntfy."""
+    _, base, _, sender, said, session = secure("auto")
+    sender.subscriptions.add("marco", _sub(1))
+    assert sender.notice("signout_all", "marco") == "queued"  # takes the key signout_all:marco for the hour
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200  # same key again: "limited", no push
+    assert _wait(lambda: len(said.items) == 1)  # so ntfy carries it
+    assert "signed out everywhere" in said.items[0][1]
+
+
 def test_auto_falls_back_to_ntfy_when_no_subscription_accepts_the_push(secure):
     _, base, _, sender, said, session = secure("auto")
     sender.opener = FakeOpener(error=urllib.error.HTTPError(FCM, 410, "Gone", {}, None))
