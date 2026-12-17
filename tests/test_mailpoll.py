@@ -51,10 +51,11 @@ class Target:
 
 class Notifier:
     def __init__(self, ok=True):
-        self.ok, self.sent = ok, []
+        self.ok, self.sent, self.strict_seen = ok, [], []
 
-    def send_now(self, kind, build, *, key=None, exclude=(), need_all=True):
+    def send_now(self, kind, build, *, key=None, exclude=(), need_all=True, strict=False):
         self.sent.append((kind, build(Target())))
+        self.strict_seen.append(strict)
         return self.ok
 
 
@@ -182,6 +183,17 @@ def test_a_push_that_reached_no_channel_is_tried_again(config):
     step(clock, p)
     step(clock, p)
     assert len(notifier.sent) == 3
+
+
+def test_mail_pushes_ask_for_the_strict_verdict(config):
+    """Review C2-01 (17.12.2026): the mark moves on True, so the poller must ask send_now for the strict
+    verdict that reads False when the route names a channel that is not ready or the rate limit dropped it."""
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(6, "Rechnung 12")], uidnext=7)
+    step(clock, p)
+    assert notifier.sent and notifier.strict_seen == [True] * len(notifier.sent)
 
 
 def test_push_off_still_moves_the_mark_and_new_folder_ids_push_nothing(config, monkeypatch):

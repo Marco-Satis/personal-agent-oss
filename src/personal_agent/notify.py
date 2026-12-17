@@ -588,10 +588,12 @@ class Notifier:
 
     # --- limits ---
 
-    def _allow(self, kind: str, key: str | None) -> bool:
-        """Alert, info, mail and security: at most 10 per 10 min, and the same key at most once per hour."""
+    def _gate(self, kind: str, key: str | None) -> str | None:
+        """Alert, info, mail and security: at most 10 per 10 min, and the same key at most once per hour.
+        None when the notice may go; "key" when the same key was sent within the hour (deliberate dedup),
+        "rate" when the 10-minute budget is spent (the notice is dropped)."""
         if kind not in LIMITED_KINDS:
-            return True
+            return None
         now = self.clock()
         with self._lock:
             recent = [t for t in self._sent.get(kind, []) if now - t < RATE_WINDOW_S]
@@ -599,14 +601,17 @@ class Notifier:
             if key is not None:
                 last = self._keys.get((kind, key))
                 if last is not None and now - last < KEY_WINDOW_S:
-                    return False
+                    return "key"
             if len(recent) >= RATE_LIMIT:
                 log.warning("notify %s: dropped (rate limit)", kind)
-                return False
+                return "rate"
             recent.append(now)
             if key is not None:
                 self._keys[(kind, key)] = now
-        return True
+        return None
+
+    def _allow(self, kind: str, key: str | None) -> bool:
+        return self._gate(kind, key) is None
 
     def _release(self, kind: str, key: str | None) -> None:
         """A notice that reached no channel must not block its key for an hour (Tiefen-Audit T-18), but
@@ -659,15 +664,21 @@ class Notifier:
         return delivered, len(targets)
 
     def send_now(self, kind: str, build: Callable[[Target], str], *, key: str | None = None,
-                 exclude: tuple[str, ...] = (), need_all: bool = True) -> bool:
+                 exclude: tuple[str, ...] = (), need_all: bool = True, strict: bool = False) -> bool:
         """Deliver synchronously. True when every resolved channel took every chunk (or none resolved);
         with need_all=False already when one channel took it (a caller that repeats an undelivered notice
-        must not repeat it on the working channel while another one is down)."""
+        must not repeat it on the working channel while another one is down).
+
+        strict=True is for a caller that moves a mark forward on True (new mail, review C2-01 17.12.2026):
+        a notice that nothing took then reads False when the route names a channel that is not ready or
+        when the 10-minute budget dropped it. An empty route (no channel configured) and the one-hour key
+        window stay True: there nothing is meant to go, and the caller must not queue up."""
         targets = self.targets_for(kind, exclude)
         if not targets:
-            return True
-        if not self._allow(kind, key):
-            return True
+            return not (strict and self._resolve(kind, exclude)[1])
+        verdict = self._gate(kind, key)
+        if verdict is not None:
+            return not (strict and verdict == "rate")
         return self._deliver_keyed(kind, build, targets, key, need_all)
 
     def send(self, kind: str, build: Callable[[Target], str], *, key: str | None = None,

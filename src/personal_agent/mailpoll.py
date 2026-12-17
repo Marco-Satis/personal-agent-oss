@@ -283,7 +283,8 @@ class MailPoller:
             # on the first every 5 minutes (review N2)
             rich = self._rich_lines(found) if self.config.mail_push == "full" else None
             if not self.notifier.send_now("mail", mail_notice(_texts(self.config.language)["new"],
-                                                              self._new_lines(found), rich), need_all=False):
+                                                              self._new_lines(found), rich),
+                                         need_all=False, strict=True):
                 log.warning("mail poll: push about new mail not delivered; tried again after the next check")
                 return changed
         state["inbox"].update(marks)
@@ -389,7 +390,7 @@ class MailPoller:
         t = _texts(self.config.language)
         lines = [t["paused_line"].format(account=self.account_label(n)) for n in fresh]
         if self.config.mail_push != "off" and not self.notifier.send_now("mail", mail_notice(t["paused"], lines),
-                                                                         need_all=False):
+                                                                         need_all=False, strict=True):
             log.warning("mail poll: push about a paused account not delivered; tried again after the next check")
             return changed
         for name in fresh:

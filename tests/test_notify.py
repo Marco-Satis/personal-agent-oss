@@ -423,6 +423,41 @@ def test_alert_dedupe_and_rate_limit(tmp_path):
         notifier.send("brief", info_notice("brief_gave_up"))
 
 
+def test_strict_send_now_does_not_report_a_notice_that_nothing_took(tmp_path):
+    """Review C2-01 (17.12.2026): a caller that moves a mark on True (the mail poller) needs False when the
+    route names a channel that is not ready and when the rate limit dropped the notice, but not when no
+    channel is configured at all and not inside the one-hour key window."""
+    tg, hook, clock = FakeTelegram(ready=False), Hook(), Clock()
+    build = lambda target: "mail"  # noqa: E731 - the text is irrelevant here
+
+    unpaired = cfg(tmp_path, discord_webhook=HOOK, telegram_token=TOKEN, notify_routes=routes(mail="telegram"))
+    notifier = Notifier(unpaired, {"discord": DiscordTarget(hook), "telegram": tg}, clock=clock, run_thread=False)
+    assert notifier.send_now("mail", build) is True                      # default: unchanged
+    assert notifier.send_now("mail", build, strict=True) is False        # the route names a channel that is down
+    assert tg.posts == [] and hook.posts == []
+    tg.is_ready = True
+    assert notifier.send_now("mail", build, strict=True) is True         # paired: delivered
+    assert tg.posts == ["mail"]
+
+    nothing = cfg(tmp_path, notify_routes=routes(mail="none"))
+    quiet = Notifier(nothing, {"discord": DiscordTarget(hook)}, clock=clock, run_thread=False)
+    assert quiet.send_now("mail", build, strict=True) is True            # nothing configured: nothing is owed
+
+    limited = cfg(tmp_path, discord_webhook=HOOK, notify_routes=routes(mail="discord"))
+    notifier = Notifier(limited, {"discord": DiscordTarget(hook)}, clock=clock, run_thread=False)
+    assert notifier.send_now("mail", build, key="same", strict=True) is True
+    assert notifier.send_now("mail", build, key="same", strict=True) is True  # one-hour key window: deliberate dedup
+    for i in range(9):
+        assert notifier.send_now("mail", build, key=f"k{i}", strict=True) is True
+    assert len(hook.posts) == notify.RATE_LIMIT
+    assert notifier.send_now("mail", build, key="over", strict=True) is False  # dropped by the rate limit
+    assert notifier.send_now("mail", build, key="over2") is True               # non-strict keeps the old answer
+    assert len(hook.posts) == notify.RATE_LIMIT
+    clock.now += notify.RATE_WINDOW_S + 1
+    assert notifier.send_now("mail", build, key="over", strict=True) is True
+    assert len(hook.posts) == notify.RATE_LIMIT + 1
+
+
 def test_async_queue_overflow_and_close_flushes(tmp_path, caplog):
     release = threading.Event()
 
