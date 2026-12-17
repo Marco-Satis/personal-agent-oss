@@ -613,6 +613,34 @@ def test_a_reader_that_ends_early_or_breaks_is_aborted_and_leaves_nothing(svc, r
     assert os.listdir(rec.root.path) == [files.APP_DIR]
 
 
+def test_a_failing_fstat_on_the_temporary_file_leaks_no_descriptor(svc, rec, monkeypatch):
+    opened, closed = [], []
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+
+    def spy_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if isinstance(path, str) and path.startswith(fileupload.TEMP_PREFIX):
+            opened.append(fd)
+            closed.clear()                                  # descriptor numbers are reused: count closes from here
+        return fd
+
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    def spy_fstat(fd):
+        if fd in opened and fd not in closed:
+            raise OSError("fstat failed")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(os, "fstat", spy_fstat)
+    with pytest.raises(OSError):
+        fileupload.receive(rec.root, reader(b"abc"), 3, "a.txt", magic=magic_ok)
+    assert len(opened) == 1 and opened[0] in closed        # review A5: the descriptor was given back
+
+
 def test_an_upload_that_takes_too_long_is_aborted(svc, rec):
     ticks = iter(range(0, 10 ** 6, 400))
     with pytest.raises(fileupload.Aborted):
@@ -713,6 +741,24 @@ def test_the_write_rate_limit_is_shared_with_the_other_write_routes(site):
     assert "c.txt" not in visible(folder)
     now[0] += 61
     assert raw_put(base, session, root_id, "c.txt", b"abc")[0] == 200
+
+
+def test_a_busy_file_area_is_a_503_and_any_other_refusal_a_fixed_500(site, monkeypatch):
+    web, base, config, folder, session, root_id = site
+    from personal_agent.filecatalog import FileService
+
+    def busy(self, *args, **kwargs):
+        raise files.Busy("the catalog is busy")
+
+    def refused(self, *args, **kwargs):
+        raise files.OpError("the file system refused the change")
+
+    monkeypatch.setattr(FileService, "list_dir", busy)
+    code, headers, body = call(base + "/api/files", headers=session)[0:3]
+    assert code == 503 and headers["Retry-After"] == "2" and body == {"error": "busy, try again"}
+    monkeypatch.setattr(FileService, "list_dir", refused)
+    code, headers, body = call(base + "/api/files", headers=session)[0:3]
+    assert code == 500 and body == {"error": "the request failed"}     # review A6: no bare 500, no detail leaked
 
 
 def test_a_busy_gate_is_a_503_and_an_upload_gives_its_place_back(site):

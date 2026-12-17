@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from . import fdtree, files
-from .files import LimitError, Root, RootError
+from .files import Busy, Root, RootError
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +85,9 @@ class JournalFile:
             self._rewrite(items)
         seq = max((e["seq"] for e in items), default=0) + 1
         line = json.dumps({"seq": seq, "ts": int(time.time()), **entry}, separators=(",", ":"), ensure_ascii=True)
-        os.lseek(self._fd, 0, os.SEEK_END)
+        end = os.lseek(self._fd, 0, os.SEEK_END)
+        if end > 0 and os.pread(self._fd, 1, end - 1) != b"\n":
+            line = "\n" + line                                # review B5: a torn last line must not swallow this one
         fdtree.write_all(self._fd, (line + "\n").encode("ascii"))
         os.fsync(self._fd)
         return seq
@@ -101,10 +103,13 @@ class JournalFile:
             os.close(tmp)
         os.rename(JOURNAL_TMP, JOURNAL_FILE, src_dir_fd=self._app, dst_dir_fd=self._app)
         os.close(self._fd)
+        self._fd = -1                                         # review B6: never close a stale number twice
         self._fd = _open_journal_file(self._app)
 
     def close(self) -> None:
-        os.close(self._fd)
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
 
 
 def _open_app_dir(root_fd: int, root: Root) -> int:
@@ -157,7 +162,7 @@ def open_journal(root: Root) -> Iterator[JournalFile]:
                 break
             except OSError:
                 if time.monotonic() > deadline:
-                    raise LimitError("the journal is busy") from None
+                    raise Busy("the journal is busy") from None
                 time.sleep(0.02)
         fd = _open_journal_file(app)
         handle = JournalFile(app, fd)

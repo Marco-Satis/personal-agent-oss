@@ -568,6 +568,22 @@ def test_undo_of_a_move_needs_the_old_folder_to_be_the_same(svc, rec, org, tree)
     assert os.path.isfile(os.path.join(base, "Leer", "q1.txt")) and os.listdir(os.path.join(base, "Berichte")) == []
 
 
+def test_undo_of_a_move_whose_old_folder_is_not_in_the_catalog_changes_nothing(svc, rec, org, tree):
+    item, folder = find(svc, rec, "Berichte/q1.txt"), find(svc, rec, "Leer")
+    out = org.move(rec, item["id"], folder["id"], item["etag"], "marco")
+    base = rec.root.path
+    with svc.catalog._db() as conn:                         # the old folder vanishes from the catalog (review B7)
+        conn.execute("DELETE FROM files WHERE id=?", (find(svc, rec, "Berichte")["id"],))
+    renames = []
+    real = files.rename_entry
+    files_rename = lambda *a, **k: (renames.append(a), real(*a, **k))[1]  # noqa: E731
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(files, "rename_entry", files_rename)
+        with pytest.raises(files.StaleError):
+            org.undo(rec, out["seq"], "marco")
+    assert renames == [] and os.path.isfile(os.path.join(base, "Leer", "q1.txt"))   # nothing was moved on disk
+
+
 def test_copy_and_folder_changes_are_undone_into_the_trash_not_deleted(svc, rec, org, tree):
     item = find(svc, rec, "a.txt")
     made = org.mkdir(rec, "", "Neu", "marco")
@@ -620,6 +636,35 @@ def test_a_damaged_or_trimmed_journal_still_works(svc, rec, org, tree):
             journal.append({"op": "label", "n": i})
         seqs = [e["seq"] for e in journal.entries()]
     assert seqs == sorted(seqs) and len(seqs) <= filejournal.TRIM_AT and seqs[-1] == filejournal.TRIM_AT + 5 + 1
+
+
+def test_a_journal_line_cut_off_without_a_newline_does_not_swallow_the_next_entry(svc, rec, org, tree):
+    item = find(svc, rec, "a.txt")
+    org.rename(rec, item["id"], "b.txt", item["etag"], "marco")
+    path = os.path.join(rec.root.path, files.APP_DIR, "journal.jsonl")
+    with open(path, "ab") as fh:
+        fh.write(b'{"seq": 99, "op": "ren')                 # a write that was cut off, no newline (review B5)
+    with filejournal.open_journal(rec.root) as journal:
+        journal.append({"op": "label", "n": 1})
+        ops = [e["op"] for e in journal.entries()]
+    assert ops == ["rename", "label"]                      # the new line stands on its own
+    assert open(path, "rb").read().endswith(b"\n")
+
+
+def test_a_journal_handle_can_be_closed_twice_and_after_a_rewrite(svc, rec, org, tree):
+    with filejournal.open_journal(rec.root) as journal:
+        for i in range(filejournal.TRIM_AT + 3):            # forces the rewrite (trim)
+            journal.append({"op": "label", "n": i})
+        assert journal._fd >= 0
+        journal.close()
+        assert journal._fd == -1
+        journal.close()                                     # review B6: a second close touches no foreign descriptor
+        assert journal._fd == -1
+
+
+def test_the_busy_error_is_a_limit_error_with_its_own_class(svc, rec, org, tree):
+    assert issubclass(files.Busy, LimitError) and issubclass(files.Busy, files.FilesError)
+    assert files.Busy is not LimitError                    # review A7: the web layer tells it by class, not by text
 
 
 def test_an_unsafe_journal_blocks_the_change_before_it_happens(svc, rec, org, tree, tmp_path):

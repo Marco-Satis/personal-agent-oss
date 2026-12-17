@@ -274,7 +274,11 @@ def receive(root: Root, read: Callable[[int], bytes], length: int, name: str, *,
             fd = os.open(tmp_name, fdtree.CREATE_FLAGS, 0o600, dir_fd=inc_fd)
         except OSError as exc:
             raise _write_error(exc) from None
-        mine = os.fstat(fd)
+        try:
+            mine = os.fstat(fd)
+        except BaseException:
+            os.close(fd)                                      # review A5: no leaked descriptor when fstat fails
+            raise
     except BaseException:
         os.close(inc_fd)
         raise

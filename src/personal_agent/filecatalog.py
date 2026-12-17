@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
 from . import files
-from .files import FilesError, InvalidName, LimitError, NotFound, Root, RootError, StaleError
+from .files import Busy, FilesError, InvalidName, NotFound, Root, RootError, StaleError
 from .textsafe import is_unsafe
 
 log = logging.getLogger(__name__)
@@ -513,7 +513,7 @@ class FileService:
 
     def _scan(self, rec: RootRecord, parent: str = "", recursive: bool = True) -> ScanResult:
         if not self._lock.acquire(timeout=10):
-            raise LimitError("the catalog is busy")
+            raise Busy("the catalog is busy")
         try:
             return self.catalog.scan(rec, parent, recursive=recursive)
         finally:

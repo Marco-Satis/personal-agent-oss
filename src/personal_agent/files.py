@@ -91,6 +91,10 @@ class LimitError(FilesError):
     code = "limit"
 
 
+class Busy(LimitError):
+    """A bounded wait for a lock ran out; the same request may succeed a moment later (review A7)."""
+
+
 class RootError(FilesError):
     code = "root"
 

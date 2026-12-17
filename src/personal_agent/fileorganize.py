@@ -38,7 +38,7 @@ from typing import Iterator
 from . import filetrash, fileupload, files
 from .filecatalog import FileService, RootRecord, _public, clean_labels
 from .filejournal import UNDO_WINDOW, UNDOABLE, JournalFile, open_journal
-from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, OpError, Precondition,
+from .files import (Busy, Conflict, FilesError, InvalidName, NotFound, NotUndoable, OpError, Precondition,
                     QuotaError, StaleError)
 
 log = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ class Organizer:
     @contextmanager
     def _exclusive(self, rec: RootRecord) -> Iterator[JournalFile]:
         if not self._lock.acquire(timeout=LOCK_WAIT_S):
-            raise LimitError("the file area is busy")
+            raise Busy("the file area is busy")
         try:
             with open_journal(rec.root) as journal:
                 yield journal
@@ -537,15 +537,15 @@ class Organizer:
         if parent.kind != "dir" or [parent.dev, parent.ino] != [int(x) for x in target["old_parent"]]:
             raise NotUndoable("the old folder is not the same any more")
         height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
+        parent_id = "" if not old_parent_parts else self.catalog.id_by_inode(rec, parent.dev, parent.ino)
+        if parent_id is None:  # review B7: decided before the rename, so no entry moves without a catalog row to follow
+            self._sync(rec, row["parent"])
+            raise StaleError("the old folder is not in the catalog")
         try:
             files.rename_entry(rec.root, parts, old_parent_parts, old[-1], (dev, ino),
                                subtree_depth=height, restore=True)
         except InvalidName as exc:
             raise NotUndoable(str(exc)) from None
-        parent_id = "" if not old_parent_parts else self.catalog.id_by_inode(rec, parent.dev, parent.ino)
-        if parent_id is None:
-            self._sync(rec, row["parent"])
-            raise StaleError("the old folder is not in the catalog")
         try:
             self.catalog.relocate(rec, fid, parent_id, old[-1])
         except FilesError:
