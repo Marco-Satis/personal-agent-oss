@@ -35,7 +35,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from . import availability
-from .statefiles import file_lock, read_private_json, write_private_json
+from .statefiles import file_lock, persist_or_warn, read_private_json
 
 log = logging.getLogger(__name__)
 
@@ -323,7 +323,8 @@ def _save_state(directory: Path, state: dict, now_ts: float) -> None:
         live = {k: v for k, v in last.items() if now_ts - v < 7 * DAY_SECONDS}
         newest = sorted(live.items(), key=lambda item: item[1], reverse=True)[:MAX_KEYS]
         bucket["last"] = dict(newest)
-    write_private_json(directory, STATE_FILE, state, prefix=".proactive-")
+    persist_or_warn(directory, STATE_FILE, state, prefix=".proactive-",
+                    what="proactive throttle state is lost: daily limit and repeat gaps restart after a restart")
 
 
 # --- journal --------------------------------------------------------------------------------------------

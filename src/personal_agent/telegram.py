@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Callable
 from . import __version__
 from .notify import TELEGRAM_LIMIT, TELEGRAM_MAX_CHUNKS, defang, render_approval_notice, utf16_len
 from .remote import _close_quietly, _NoRedirect
-from .statefiles import read_private_json, remove_private, stat_key, write_private_json
+from .statefiles import persist_or_warn, read_private_json, remove_private, stat_key, write_private_json
 from .status import clean_text
 from .textsafe import strip_invisible
 
@@ -620,7 +620,8 @@ class PairingStore:
         if data["total_failures"] >= PAIR_MAX_TOTAL_FAILURES:
             self.remove()
         else:
-            write_private_json(self.state_dir, PAIRING_FILE, data)
+            persist_or_warn(self.state_dir, PAIRING_FILE, data,
+                            what="pairing failure count is memory-only: wrong guesses are not limited across a restart")
         return "wrong"
 
     def remove(self) -> None:

@@ -21,7 +21,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Callable
 
-from .statefiles import read_private_json, write_private_json
+from .statefiles import persist_or_warn, read_private_json
 
 EVENTS_FILE = "events.jsonl"
 LAST_SEEN_FILE = "last_seen.json"
@@ -139,7 +139,8 @@ class TimeAwareness:
             parts.append(f"since then: {events}" if events else "nothing new since then")
         seen[self.channel] = now
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        write_private_json(self.state_dir, LAST_SEEN_FILE, {"version": LAST_SEEN_VERSION, "seen": seen})
+        persist_or_warn(self.state_dir, LAST_SEEN_FILE, {"version": LAST_SEEN_VERSION, "seen": seen},
+                        what="last-seen times are not kept; the next message reports no gap")
         return "[time: " + " · ".join(parts) + "]"
 
 

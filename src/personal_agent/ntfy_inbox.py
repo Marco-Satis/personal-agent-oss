@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .remote import NTFY_OWN_TAG, NtfyClient, NtfyRateLimited, OwnMessages
-from .statefiles import read_private_json, write_private_json
+from .statefiles import persist_or_warn, read_private_json
 from .textsafe import looks_like_pin
 
 if TYPE_CHECKING:
@@ -152,7 +152,8 @@ class NtfyInbox:
         self._since = message_id
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_private_json(self.state_dir, STATE_FILE, {"version": STATE_VERSION, "last_id": message_id})
+            persist_or_warn(self.state_dir, STATE_FILE, {"version": STATE_VERSION, "last_id": message_id},
+                            what="ntfy position is memory-only; after a restart older messages inside the stale window may replay")
         except OSError as exc:
             log.warning("ntfy inbox state not saved: %s", type(exc).__name__)
 

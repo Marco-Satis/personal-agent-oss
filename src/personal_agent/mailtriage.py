@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .mailparse import IBAN_LENGTHS, iban_ok  # defined there: the installed mail worker has no mailtriage
-from .statefiles import read_private_json, write_private_json
+from .statefiles import persist_or_warn, read_private_json
 
 CATEGORIES = ("call", "deadline", "payment", "complaint", "request", "confidential", "receipt", "automated",
               "other")
@@ -284,7 +284,8 @@ class PayeeStore:
             for key in sorted(senders, key=lambda k: senders[k].get("seen", 0))[:len(senders) - self.MAX_SENDERS]:
                 del senders[key]
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        write_private_json(self.state_dir, self.FILE, data)
+        persist_or_warn(self.state_dir, self.FILE, data,
+                        what="payee memory is lost on restart; a known IBAN counts as new again")
 
     @staticmethod
     def _digest(salt: str, value: str) -> str:

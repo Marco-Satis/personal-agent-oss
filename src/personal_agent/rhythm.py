@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .mailtriage import category_counts, classify, health_notes, label
-from .statefiles import read_private_json, write_private_json
+from .statefiles import persist_or_warn, read_private_json
 
 if TYPE_CHECKING:
     from .config import Config
@@ -208,7 +208,8 @@ class RhythmScheduler:
     def _mark(self, state: dict, slot: str, key: str, now: float) -> None:
         state["sent"][slot] = {"key": key, "at": now}
         Path(self.config.state_dir).mkdir(parents=True, exist_ok=True)
-        write_private_json(Path(self.config.state_dir), STATE_FILE, state)
+        persist_or_warn(Path(self.config.state_dir), STATE_FILE, state,
+                        what="rhythm slot marker is not kept: the same update may be sent again after a restart")
 
     def _last_message_at(self, state: dict, today: date) -> float:
         """The latest of: this morning's brief time, and any update already sent today."""
