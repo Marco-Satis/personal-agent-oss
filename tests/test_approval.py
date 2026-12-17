@@ -553,6 +553,48 @@ def test_runtime_files_are_private(running):
     assert server["env"]["PA_APPROVAL_TOKEN"] == broker.token
 
 
+def test_write_private_never_goes_through_a_link(tmp_path, monkeypatch):
+    target = tmp_path / "target.txt"
+    target.write_text("keep")
+    target.chmod(0o644)
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        approval.write_private(link, "overwritten")
+    assert target.read_text() == "keep"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644  # nobody chmods what the link points to
+
+    def no_chmod_by_path(*_a, **_k):
+        raise AssertionError("the mode is set on the open file, not on a path")
+
+    monkeypatch.setattr(approval.os, "chmod", no_chmod_by_path)
+    old = os.umask(0)
+    try:
+        fresh = tmp_path / "fresh.txt"
+        approval.write_private(fresh, "secret")
+    finally:
+        os.umask(old)
+    assert fresh.read_text() == "secret"
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+
+
+def test_start_refuses_a_runtime_parent_that_others_can_write(tmp_path):
+    broker = make_broker(tmp_path, FakeChannel())
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o770)
+    with pytest.raises(PermissionError):
+        broker.start(shared)
+    assert broker.mcp_config_path is None  # nothing was created in the open folder
+    assert list(shared.iterdir()) == []
+    shared.chmod(0o750)
+    try:
+        config = broker.start(shared)
+        assert config.parent.parent == shared
+    finally:
+        broker.close()
+
+
 def test_ask_broker_over_the_socket(running):
     broker, channel, _ = running
     data = {"file_path": "a.md", "content": "x"}

@@ -686,10 +686,27 @@ def build_mcp_config(socket_path: Path, token: str, timeout_s: int, delegate: bo
 
 
 def write_private(path: Path, text: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.chmod(path, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    """Create a new 0600 file, never through a link: O_EXCL and O_NOFOLLOW, mode set on the open file."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)  # on the descriptor: a path could be swapped for a link in between
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
         f.write(text)
+
+
+def _require_private_dir(directory: Path) -> None:
+    """The directory that holds the runtime folders must be ours and closed to group and others.
+
+    ``mkdir(exist_ok=True)`` keeps the mode of a folder that already exists. If someone else could
+    write there, they could swap the freshly made runtime folder for a link to a place of their own.
+    """
+    info = os.stat(directory)
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise PermissionError(f"runtime parent {directory.name!r} must be owned by this user and not writable by others")
 
 
 # --- the broker ----------------------------------------------------------------
@@ -1760,6 +1777,7 @@ class ApprovalBroker:
         parent = None
         if runtime_parent is not None:
             runtime_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _require_private_dir(runtime_parent)
             parent = str(runtime_parent)
         directory = Path(tempfile.mkdtemp(prefix="appr-", dir=parent))
         if len(os.fsencode(directory / "s")) > MAX_SOCKET_PATH:
