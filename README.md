@@ -573,7 +573,7 @@ notice), `task_done` (background task counts), `info` (fixed operational notices
 brief gave up for today"), `mail` (new important mail and paused mail accounts, see
 [Mail check in serve](#mail-check-in-serve)) and `security` (web app sign-ins, passkeys added or removed,
 "sign out everywhere", recovery codes used, sensitive settings changed). `PA_NOTIFY_<KIND>` picks the channels for a kind: a comma list of `telegram`,
-`discord`, `ntfy` (never for approvals), or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
+`discord`, `ntfy` (an approval notice with the one-time link only; the decision is never made over ntfy), or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
 silently falls back to another channel.
 
 Without `PA_NOTIFY_<KIND>`, a kind goes to Telegram when a paired Telegram bot is ready, and otherwise:
@@ -617,7 +617,10 @@ Alerts, mail and security notices go to ntfy by default once `PA_NTFY_URL` is se
 ready or `PA_NOTIFY_ALERT`/`PA_NOTIFY_MAIL`/`PA_NOTIFY_SECURITY` says otherwise). Every other kind is opt-in: `PA_NOTIFY_BRIEF=ntfy`, `PA_NOTIFY_INFO=ntfy`,
 `PA_NOTIFY_TASK_DONE=ntfy` (or combined, e.g. `telegram,ntfy`). With `PA_PUBLIC_APPROVAL_URL` set,
 approval notices go to ntfy by default too: they carry only the tool name, the level and the one-time
-link, and tapping the notice opens the approval page, where you decide. Messages are plain text (no
+link, and tapping the notice opens the approval page, where you decide. The link is a bearer capability:
+whoever can read the topic can open it, so read access to the topic is assumed to be yours alone (level 2
+needs only the click on the page, level 3 also the PIN or the send code, which never travels over ntfy).
+Messages are plain text (no
 markdown, links defanged), split at 3800 bytes, at most three per notice. The brief on ntfy follows `PA_BRIEF_TELEGRAM`.
 
 **Talking back (`PA_NTFY_INBOUND=on`, default off).** `serve` then reads the same topic: every message

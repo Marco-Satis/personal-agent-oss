@@ -14,7 +14,10 @@ Kinds of notices:
              signed out everywhere, recovery code used, sensitive settings changed
 
 PA_NOTIFY_<KIND> picks the channels: a comma list of `telegram`, `discord`, `ntfy` or
-`none`. ntfy (your own server, PA_NTFY_URL) is opt-in per kind and never carries approvals. Unset, a kind goes to Telegram when a paired Telegram bot is ready, and
+`none`. ntfy (your own server, PA_NTFY_URL) is opt-in per kind. It carries an approval notice (tool
+name, level and the one-time page link) but never a decision: approving happens on that page, never
+over ntfy. Whoever can read the topic sees the link, so read access to the topic counts as the owner's
+(level 3 still needs the PIN or the send code on the page). Unset, a kind goes to Telegram when a paired Telegram bot is ready, and
 otherwise to Discord as before: the brief when PA_DISCORD_WEBHOOK is set,
 approvals when the webhook and PA_PUBLIC_APPROVAL_URL are set, task counts only
 with PA_TASK_DISCORD=counts. Alerts and info notices are opt-in on Discord. Alerts, mail and

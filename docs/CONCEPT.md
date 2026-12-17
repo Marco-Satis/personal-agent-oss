@@ -524,7 +524,7 @@ only **reads** about them:
 ### 3f. Notifications
 
 Every notice that leaves the machine goes through `notify.py`. Kinds: `brief`, `alert`, `approval`,
-`task_done`, `info`, `mail`, `security`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (never for approvals), a comma list of
+`task_done`, `info`, `mail`, `security`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (an approval notice with the one-time link only, never the decision; read access to the topic is assumed to be the owner's), a comma list of
 them, or `none`. Without a
 route a kind goes to a paired Telegram bot when one is ready, else to Discord exactly as before (brief with
 a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts,
