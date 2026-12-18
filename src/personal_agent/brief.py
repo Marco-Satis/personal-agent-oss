@@ -20,8 +20,10 @@ deterministic brief does not contain is rejected.
 
 `serve` sends the brief once per day at PA_BRIEF_TIME. State lives in
 state_dir/brief.json and every run holds an flock on state_dir/brief.lock, so a
-manual send, a restart or a crash never causes a second post the same day, and
-downtime past the grace window never causes a catch-up post. The exact chunks
+manual send, a restart or a crash never makes the scheduler post a second time
+the same day, and downtime past the grace window never causes a catch-up post.
+An explicit second `brief --send` after a sent brief posts again on purpose: the
+guard belongs to the scheduler, not to the command. The exact chunks
 of an attempt are kept per channel in state_dir/brief-chunks.json, so a retry
 after a partial send posts only the remaining chunks of the channels that did not
 get everything, even when the live data (quota, session status, captures) changed

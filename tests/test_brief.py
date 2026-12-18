@@ -727,6 +727,19 @@ def test_scheduler_skips_after_manual_send(sched):
     assert make().tick() == "already" and len(opener.payloads) == 1
 
 
+def test_a_second_explicit_manual_send_posts_again_but_the_scheduler_does_not(sched):
+    # C4-17: the one-post-per-day guard belongs to the scheduler; a deliberate manual --send posts again
+    config, opener, clock, make = sched
+    kw = {"webhook": webhook(opener), "note": lambda s: None}
+    assert run_brief(config, True, False, now=NOW - timedelta(hours=1), **kw) == 0
+    first = len(opener.payloads)
+    assert first >= 1
+    assert run_brief(config, True, False, now=NOW - timedelta(minutes=30), **kw) == 0
+    assert len(opener.payloads) == 2 * first
+    clock.now = T + 5
+    assert make().tick() == "already" and len(opener.payloads) == 2 * first
+
+
 def test_scheduler_skips_a_locked_tick(sched):
     config, opener, clock, make = sched
     config.state_dir.mkdir(parents=True, exist_ok=True)
