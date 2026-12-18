@@ -548,9 +548,43 @@ _BLOCK_TAGS = frozenset(("p", "div", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "
                          "ol", "section", "article", "header", "footer", "pre", "center"))
 _HIDDEN_STYLE = re.compile(
     r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d]*[1-9])|opacity\s*:\s*0(?![.\d]*[1-9])"
-    r"|max-height\s*:\s*0(?![.\d]*[1-9])",
+    r"|max-height\s*:\s*0(?![.\d]*[1-9])"
+    # tiny type (up to 1px/1pt), transparent text, far off-screen offsets, clipped away to nothing
+    r"|font-size\s*:\s*(?:0?\.\d+|1(?:\.0+)?)\s*(?:px|pt)\b"
+    r"|(?<![\w-])color\s*:\s*transparent"
+    r"|(?<![\w-])(?:left|right|top|bottom|text-indent)\s*:\s*-\s*(?:\d{4,}|[5-9]\d\d)"
+    r"|clip\s*:\s*rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)"
+    r"|clip-path\s*:\s*inset\(\s*(?:50|100)%",
     re.IGNORECASE,
 )
+# a zero-sized box only hides its text together with overflow:hidden
+_COLLAPSED_BOX = re.compile(r"(?<![\w-])(?:max-)?(?:width|height)\s*:\s*0(?![.\d]*[1-9])", re.IGNORECASE)
+_OVERFLOW_HIDDEN = re.compile(r"overflow(?:-[xy])?\s*:\s*hidden", re.IGNORECASE)
+_RGB = re.compile(r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)")
+
+
+def _colour(value: str) -> str:
+    """Normalise a CSS colour to #rrggbb when it is a hex, rgb() or white/black value, else ''."""
+    value = value.replace("!important", "").strip().lower()
+    value = {"white": "#ffffff", "black": "#000000"}.get(value, value)
+    rgb = _RGB.fullmatch(value)
+    if rgb:
+        return "#" + "".join(f"{min(int(part), 255):02x}" for part in rgb.groups())
+    if re.fullmatch(r"#[0-9a-f]{3}", value):
+        return "#" + "".join(ch * 2 for ch in value[1:])
+    return value if re.fullmatch(r"#[0-9a-f]{6}", value) else ""
+
+
+def _style_hides(style: str) -> bool:
+    """True when an inline style makes its text invisible to a reader but not to a model."""
+    if _HIDDEN_STYLE.search(style):
+        return True
+    if _COLLAPSED_BOX.search(style) and _OVERFLOW_HIDDEN.search(style):
+        return True
+    rules = {key.strip().lower(): val for key, _, val in (part.partition(":") for part in style.split(";")) if val}
+    text = _colour(rules.get("color", ""))
+    # same colour for text and background (white on white); class-based hiding stays out of reach
+    return bool(text) and text in (_colour(rules.get("background-color", "")), _colour(rules.get("background", "")))
 
 
 class _TextExtractor(html.parser.HTMLParser):
@@ -584,7 +618,7 @@ class _TextExtractor(html.parser.HTMLParser):
         for name, value in attrs:
             if name == "hidden" or (name == "aria-hidden" and (value or "").lower() == "true"):
                 return True
-            if name == "style" and value and _HIDDEN_STYLE.search(value):
+            if name == "style" and value and _style_hides(value):
                 return True
         return False
 

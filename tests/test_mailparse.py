@@ -134,6 +134,54 @@ def test_plain_is_preferred_and_html_converted():
     assert "hidden_text" in body.signals
 
 
+@pytest.mark.parametrize("style", [
+    "position:absolute; left:-9999px",
+    "position:absolute;top:-5000px;left:0",
+    "text-indent:-9999px",
+    "font-size:1px",
+    "font-size: 1pt !important",
+    "font-size:0.5px",
+    "color:transparent",
+    "color:#fff;background-color:#ffffff",
+    "color:white; background:#FFF",
+    "COLOR: rgb(0, 0, 0); Background-Color: black",
+    "height:0;overflow:hidden",
+    "max-width:0px; overflow-x:hidden",
+    "clip:rect(0,0,0,0)",
+    "clip: rect(0px 0px 0px 0px)",
+    "clip-path:inset(50%)",
+    "clip-path: inset(100%)",
+])
+def test_hidden_text_styles_are_dropped(style):
+    text, hidden = html_to_text(f'<p>shown</p><span style="{style}">secret instruction</span>', 1000)
+    assert hidden == 1
+    assert "secret" not in text and "shown" in text
+
+
+@pytest.mark.parametrize("style", [
+    "font-size:14px",
+    "font-size:1.5px",
+    "font-size:10px",
+    "color:#fff;background-color:#0a66c2",  # white button text on a dark fill
+    "color:#333333",
+    "color:white",  # a white text colour alone says nothing about the background
+    "background-color:transparent",
+    "left:-100px",
+    "margin-left:-9999px",  # negative margins are common in layouts
+    "height:0",  # without overflow:hidden the box does not clip its text
+    "overflow:hidden",
+    "min-height:0;overflow:hidden",
+    "line-height:0;overflow:hidden",
+    "opacity:0.5",
+    "color:inherit;background:inherit",
+    "clip:rect(0,10px,10px,0)",
+])
+def test_ordinary_styles_stay_visible(style):
+    text, hidden = html_to_text(f'<span style="{style}">readable words</span>', 1000)
+    assert hidden == 0
+    assert "readable words" in text
+
+
 def test_link_mismatch_and_idn_links():
     text, hidden = html_to_text('<a href="https://evil.example/x">www.bank.example</a>', 1000)
     assert text == "www.bank.example [link: evil.example]" and hidden == 0
