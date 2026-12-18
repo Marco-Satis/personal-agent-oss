@@ -14,3 +14,12 @@ def fresh_thread_marks(monkeypatch):
     the watcher against a made-up `now` would see a thread that "stopped" years ago.
     """
     monkeypatch.setattr(watch, "_TICKS", {})
+
+
+@pytest.fixture(autouse=True)
+def roomy_disk(monkeypatch):
+    """The watcher measures the real volume (O-07); a full runner must not fail tests that ask about other findings.
+
+    Tests of the disk finding itself replace `watch._disk_usage` again.
+    """
+    monkeypatch.setattr(watch, "_disk_usage", lambda path: (1000 << 30, 100 << 30, 900 << 30))

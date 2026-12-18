@@ -16,6 +16,7 @@ A service cannot report its own death, so there are two parts:
   `tick_mark`; `beat` copies the marks into alive.json (`ticks`), and the check names a thread that has not come
   round for 30 minutes or three of its intervals (O-01: the beat comes from the session-watch loop, so a dead
   thread beside it would not stop the beat).
+- The check also measures the volume of the state folder and names it once less than 1 GiB or 5 % is free (O-07).
 
 Texts are fixed sentences without paths or contents. When no alert channel is ready or delivery
 fails, the check exits 2 and keeps the old state, so the next run tries again and the job's own
@@ -27,6 +28,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -62,7 +64,9 @@ TICK_LATE_MIN_S = 1800  # a brief with a model polish or an API run takes minute
 TICK_LATE_FACTOR = 3  # ... or three of its own intervals, whichever is longer
 _TICK_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")  # the fixed thread names of serve; anything else is not reported
 _TICK_NAMES_MAX = 16
-ORDER = ("health", "web", "alive", "ticks", "login", "backup", "probe", "brief", "rhythm", "metrics")
+DISK_MIN_FREE_BYTES = 1 << 30  # O-07: a full disk makes every state write fail quietly, so warn below 1 GiB ...
+DISK_MIN_FREE_PERCENT = 5.0  # ... or below 5 % of the volume, whichever comes first
+ORDER = ("health", "web", "alive", "ticks", "login", "disk", "backup", "probe", "brief", "rhythm", "metrics")
 
 TEXTS = {
     "en": {
@@ -75,6 +79,8 @@ TEXTS = {
         "alive_never": "no sign of life yet",
         "ticks": "background jobs stopped coming round: {items}",
         "login": "Claude login refused for {age}: background tasks, briefs and chat fail until it is renewed",
+        "disk": "disk nearly full: only {free} free, saving state and backups will fail",
+        "decimal": ".",
         "backup": "newest backup is {hours} h old",
         "backup_bad": "last backup is incomplete or failed its check",
         "backup_unknown": "newest backup has no recorded check",
@@ -86,7 +92,8 @@ TEXTS = {
         "slot_midday": "midday", "slot_evening": "evening", "slot_weekly": "weekly",
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
-        "label_ticks": "background jobs", "label_login": "Claude login", "label_backup": "backup age",
+        "label_ticks": "background jobs", "label_login": "Claude login", "label_disk": "disk space",
+        "label_backup": "backup age",
         "label_probe": "restore test", "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
     },
     "de": {
@@ -99,6 +106,8 @@ TEXTS = {
         "alive_never": "noch kein Lebenszeichen",
         "ticks": "Hintergrund-Aufgaben melden sich nicht mehr: {items}",
         "login": "Claude-Login seit {age} abgelehnt: Hintergrundaufgaben, Briefe und Chat scheitern, bis er erneuert ist",
+        "disk": "Festplatte fast voll: nur noch {free} frei, Speichern und Sicherungen scheitern",
+        "decimal": ",",
         "backup": "neueste Sicherung ist {hours} h alt",
         "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
         "backup_unknown": "neueste Sicherung hat kein Prüfergebnis",
@@ -110,7 +119,8 @@ TEXTS = {
         "slot_midday": "Mittag", "slot_evening": "Abend", "slot_weekly": "Woche",
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
-        "label_ticks": "Hintergrund-Aufgaben", "label_login": "Claude-Login", "label_backup": "Alter der Sicherung",
+        "label_ticks": "Hintergrund-Aufgaben", "label_login": "Claude-Login", "label_disk": "Plattenplatz",
+        "label_backup": "Alter der Sicherung",
         "label_probe": "Wiederherstellungsprobe", "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
     },
 }
@@ -238,6 +248,7 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
     else:  # a stale sign of life already says everything; the thread marks only matter while the beat itself runs
         found.extend(_tick_findings(alive, now, t))
     found.extend(_login_findings(config, now, t))
+    found.extend(_disk_findings(config, t))
     target = backup_dir(config.state_dir)
     archives = list_backups(target)
     created = read_created(target)
@@ -313,6 +324,41 @@ def _login_findings(config: "Config", now: float, t: dict) -> list[Finding]:
     if mark is None:
         return []
     return [Finding("login", t["login"].format(age=_tick_age(max(0.0, now - mark["since"]), t)))]
+
+
+def _disk_usage(path: Path) -> tuple[int, int, int]:
+    """(total, used, free) of the volume that holds path; a seam for the tests."""
+    return tuple(shutil.disk_usage(path))  # type: ignore[return-value]
+
+
+def _size_text(free: int, t: dict) -> str:
+    """Free space in MB below one GB, else in GB with one decimal; the decimal sign follows the language."""
+    text = f"{free >> 20} MB" if free < 1 << 30 else f"{free / (1 << 30):.1f} GB"
+    return text.replace(".", t["decimal"])
+
+
+def _disk_findings(config: "Config", t: dict) -> list[Finding]:
+    """The volume of the state folder is nearly full (O-07).
+
+    `write_private_json` and the backup only log when the disk is full, so nobody would notice until a brief or a
+    backup went missing. The state folder may not exist yet on a fresh install: the nearest existing parent is
+    measured, because it sits on the same volume. A volume that cannot be measured is no trouble here (the other
+    findings still run), and the text carries only a size, never a path. The vault and the backup target can lie on
+    other volumes; those are not measured.
+    """
+    path = Path(config.state_dir)
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    try:
+        total, _used, free = _disk_usage(path)
+    except (OSError, ValueError, TypeError):
+        log.debug("watch: disk usage not readable")
+        return []
+    if not isinstance(total, int) or not isinstance(free, int) or total <= 0 or free < 0:
+        return []
+    if free < DISK_MIN_FREE_BYTES or free * 100 < total * DISK_MIN_FREE_PERCENT:
+        return [Finding("disk", t["disk"].format(free=_size_text(free, t)))]
+    return []
 
 
 def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:

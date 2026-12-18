@@ -307,6 +307,84 @@ def test_a_stopped_brief_is_one_notice_and_the_return_is_announced(tmp_path):
     assert len(notifier.sent) == 2
 
 
+# --- O-07: the volume of the state folder is nearly full --------------------------------------------------------
+
+def disk(monkeypatch, *, total_gb, free_mb):
+    monkeypatch.setattr(watch, "_disk_usage", lambda path: (total_gb << 30, (total_gb << 30) - (free_mb << 20), free_mb << 20))
+
+
+def test_a_nearly_full_disk_is_named_with_its_free_size_and_without_paths(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    disk(monkeypatch, total_gb=1000, free_mb=800)  # below 1 GiB, far above 5 %
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [
+        ("disk", "disk nearly full: only 800 MB free, saving state and backups will fail")]
+    assert str(tmp_path) not in found[0].text and "disk" in watch.ORDER
+
+
+def test_the_german_text_uses_a_decimal_comma_above_one_gigabyte(tmp_path, monkeypatch):
+    config = make_config(tmp_path, language="de")
+    healthy(tmp_path, config)
+    disk(monkeypatch, total_gb=40, free_mb=1536)  # 1,5 GB of 40 GB is 3.75 %: under 5 %
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [
+        ("disk", "Festplatte fast voll: nur noch 1,5 GB frei, Speichern und Sicherungen scheitern")]
+
+
+@pytest.mark.parametrize(("total_gb", "free_mb", "named"), [
+    (1000, 1023, True),     # just under 1 GiB
+    (1000, 1024 + 50 * 1024, False),  # 51 GiB of 1000 GiB is 5.1 %: fine
+    (1000, 1024 * 50 - 1, True),   # 50 GiB - 1 MiB of 1000 GiB is just under 5 %
+    (1000, 1024 * 100, False),     # 10 %
+    (10, 1024, False),  # exactly 1 GiB of 10 GiB is 10 %: neither rule fires
+    (10, 1023, True),   # a small volume: one MiB under 1 GiB
+])
+def test_the_limits_are_one_gibibyte_or_five_percent(tmp_path, monkeypatch, total_gb, free_mb, named):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    disk(monkeypatch, total_gb=total_gb, free_mb=free_mb)
+    assert (keys(config) == ["disk"]) is named
+
+
+def test_a_disk_that_cannot_be_measured_is_no_trouble(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+
+    def broken(path):
+        raise OSError("no such device")
+
+    monkeypatch.setattr(watch, "_disk_usage", broken)
+    assert keys(config) == []
+    for bad in ((0, 0, 0), ("x", 1, 1), (100, 1, -5), (None, None, None)):
+        monkeypatch.setattr(watch, "_disk_usage", lambda path, bad=bad: bad)
+        assert keys(config) == []
+
+
+def test_a_state_folder_that_does_not_exist_yet_is_measured_through_its_parent(tmp_path, monkeypatch):
+    config = make_config(tmp_path)  # tmp_path / "state" is not created
+    seen = []
+    monkeypatch.setattr(watch, "_disk_usage", lambda path: seen.append(path) or (1000 << 30, 0, 900 << 30))
+    assert watch._disk_findings(config, watch.TEXTS["en"]) == []
+    assert seen == [tmp_path]
+
+
+def test_the_disk_notice_goes_out_once_and_its_end_is_announced(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    disk(monkeypatch, total_gb=1000, free_mb=300)
+    notifier = FakeNotifier()
+    code, text = run_check(config, now=NOW, notifier=notifier, fetch=lambda url: True)
+    assert code == 0 and text == "Personal agent needs a look: disk nearly full: only 300 MB free, saving state and backups will fail"
+    beat(config.state_dir, now=NOW + 290)
+    assert run_check(config, now=NOW + 300, notifier=notifier, fetch=lambda url: True) == (0, None)
+    disk(monkeypatch, total_gb=1000, free_mb=500 * 1024)
+    beat(config.state_dir, now=NOW + 3570)
+    code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
+    assert text == "Personal agent is fine again (was: disk space; 60 min)"
+    assert len(notifier.sent) == 2
+
+
 # --- O-01: background threads of serve that stopped coming round --------------------------------------------------
 
 def ticked(config, marks, *, now=NOW):
