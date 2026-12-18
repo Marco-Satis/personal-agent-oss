@@ -3,7 +3,11 @@
 Writes are atomic: a unique temp file in the same directory, mode 0600, fsync, then
 os.replace. Reads refuse symbolic links (O_NOFOLLOW), anything that is not a regular
 file owned by this user, files over a size cap and JSON objects of another version.
-Every failure is reported as "missing", never as an exception.
+Every failure is reported as "missing", never as an exception. A caller whose fresh state would
+overwrite an unusable file (broken JSON, over the cap, another version) can ask for it to be set
+aside under a new name first (set_aside=True, see read_private_json). The default leaves the
+file where it is, because callers such as the spend ledger or the account store rely on an
+unreadable file staying in place and blocking.
 """
 
 from __future__ import annotations
@@ -13,13 +17,17 @@ import fcntl
 import json
 import logging
 import os
+import re
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+KEEP_ASIDE = 5
+_ASIDE_NAME = re.compile(r"^(?P<base>.+)\.(?:corrupt|v\d+)-(?P<stamp>\d+)$")
 
 
 def write_private_json(directory: Path, name: str, payload: dict, *, prefix: str = ".state-") -> bool:
@@ -61,33 +69,107 @@ def persist_or_warn(directory: Path, name: str, payload: dict, *, what: str, pre
     return ok
 
 
-def read_private_json(directory: Path, name: str, cap: int, version: int | tuple[int, ...]) -> dict | None:
-    """directory/<name> as a JSON object of the given version(s), or None (missing or invalid)."""
-    versions = (version,) if isinstance(version, int) else tuple(version)
+def _set_aside(path: Path, seen: os.stat_result, kind: str) -> None:
+    """Rename a file this reader judged unusable to <name>.<kind>-<epoch>. Never raises.
+
+    The caller treats the file as missing and usually writes fresh state; without this the
+    unreadable or newer-version file would be overwritten and its content lost (an older build
+    after a rollback would destroy what the newer one saved). Only the file that was judged is
+    moved: if the path was replaced since the read, nothing happens. At most KEEP_ASIDE set-aside
+    files per name are kept, so a file that breaks again and again cannot fill the disk.
+    """
     try:
-        fd = os.open(Path(directory) / name, _READ_FLAGS)
+        now = os.lstat(path)
+        if (now.st_dev, now.st_ino, now.st_mtime_ns) != (seen.st_dev, seen.st_ino, seen.st_mtime_ns):
+            return
+        stamp = int(time.time())
+        target = path.with_name(f"{path.name}.{kind}-{stamp}")
+        while target.exists() and stamp < int(time.time()) + 50:
+            stamp += 1
+            target = path.with_name(f"{path.name}.{kind}-{stamp}")
+        os.rename(path, target)
+    except OSError as exc:
+        log.warning("state file %s is unusable (%s) and could not be set aside: %s", path.name, kind, type(exc).__name__)
+        return
+    log.warning("state file %s is unusable (%s); set aside as %s", path.name, kind, target.name)
+    _prune_aside(path)
+
+
+def aside_files(directory: Path, name: str | None = None) -> list[tuple[int, Path]]:
+    """(epoch, path) of set-aside files in the directory, oldest first; of one state file if name is given."""
+    found: list[tuple[int, Path]] = []
+    try:
+        entries = list(Path(directory).iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        match = _ASIDE_NAME.match(entry.name)
+        if match and (name is None or match.group("base") == name):
+            found.append((int(match.group("stamp")), entry))
+    return sorted(found, key=lambda item: (item[0], item[1].name))
+
+
+def _prune_aside(path: Path) -> None:
+    for _stamp, old in aside_files(path.parent, path.name)[:-KEEP_ASIDE]:
+        try:
+            os.unlink(old)
+        except OSError:
+            pass
+
+
+def read_private_json(directory: Path, name: str, cap: int, version: int | tuple[int, ...], *,
+                      set_aside: bool = False) -> dict | None:
+    """directory/<name> as a JSON object of the given version(s), or None (missing or unusable).
+
+    Default: an unusable file (not JSON, not an object, over the cap, another version) is only
+    reported as None and stays where it is. Callers that treat None as "start fresh and
+    overwrite" pass set_aside=True: the file is then renamed to <name>.corrupt-<epoch> or
+    <name>.v<found>-<epoch> and logged, so the fresh state cannot destroy it (an older build
+    after a rollback would otherwise erase what the newer one saved). Callers that fail closed on
+    an unreadable file (ledger, accounts, send logs, locks) must NOT set it: their protection is
+    that the file is still there. Symbolic links and files of another owner are only ignored.
+    """
+    versions = (version,) if isinstance(version, int) else tuple(version)
+    path = Path(directory) / name
+    try:
+        fd = os.open(path, _READ_FLAGS)
     except OSError:
         return None
+    problem: str | None = None
+    raw = b""
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > cap:
+        if not stat.S_ISREG(info.st_mode):
             return None
         if hasattr(os, "getuid") and info.st_uid != os.getuid():
             return None
-        raw = os.read(fd, cap + 1)
+        if info.st_size > cap:
+            problem = "corrupt"
+        else:
+            raw = os.read(fd, cap + 1)
+            if len(raw) > cap:
+                problem = "corrupt"
     except OSError:
         return None
     finally:
         os.close(fd)
-    if len(raw) > cap:
+    data: object = None
+    if problem is None:
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            problem = "corrupt"
+    if problem is None:
+        found = data.get("version") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            problem = "corrupt"
+        elif isinstance(found, bool) or found not in versions:
+            problem = f"v{found}" if isinstance(found, int) and not isinstance(found, bool) and found >= 0 else "corrupt"
+    if problem is not None:
+        if set_aside:
+            _set_aside(path, info, problem)
         return None
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return None
-    if not isinstance(data, dict) or data.get("version") not in versions or isinstance(data.get("version"), bool):
-        return None
-    return data
+    return data  # type: ignore[return-value]
 
 
 @contextlib.contextmanager

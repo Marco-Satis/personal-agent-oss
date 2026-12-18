@@ -331,7 +331,8 @@ _UNSAVED: dict[str, dict] = {}
 def _load_state(directory: Path, day: str) -> dict:
     data = _UNSAVED.get(str(directory))
     if data is None:
-        data = read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1)
+        # an unusable file is set aside: the fresh state below is written over it on the next save
+        data = read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1, set_aside=True)
     state: dict = {"version": 1, "day": day, "modes": {MODE_DRY: _empty_bucket(), MODE_ON: _empty_bucket()}}
     if not data or not isinstance(data.get("modes"), dict):
         return state

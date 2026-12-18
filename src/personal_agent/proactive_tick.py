@@ -144,7 +144,7 @@ class ProactiveScheduler:
     # --- state ---
 
     def _read(self) -> dict:
-        data = read_private_json(Path(self.config.state_dir), STATE_FILE, STATE_CAP, STATE_VERSION)
+        data = read_private_json(Path(self.config.state_dir), STATE_FILE, STATE_CAP, STATE_VERSION, set_aside=True)
         return data if isinstance(data, dict) else {}
 
     def _write(self, payload: dict) -> None:

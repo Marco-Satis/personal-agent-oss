@@ -402,7 +402,7 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
                        sleep=sleep)
     keys = [f.key for f in current]
     state_dir = Path(config.state_dir)
-    saved = read_private_json(state_dir, WATCH_FILE, 16 * 1024, VERSION) or {}
+    saved = read_private_json(state_dir, WATCH_FILE, 16 * 1024, VERSION, set_aside=True) or {}
     before = [k for k in saved.get("bad", []) if k in ORDER] if isinstance(saved.get("bad"), list) else []
     since = saved.get("since") if isinstance(saved.get("since"), int) else round(now)
     sent = saved.get("sent") if isinstance(saved.get("sent"), int) else 0

@@ -209,8 +209,10 @@ class MailPoller:
     # --- state ---
 
     def _load(self) -> dict:
-        # missing or unreadable: one check only notes where INBOX stands (no push), then it goes on
-        return _clean_state(read_private_json(self.config.state_dir, POLL_STATE, POLL_STATE_CAP, POLL_STATE_VERSION))
+        # missing or unreadable: one check only notes where INBOX stands (no push), then it goes on;
+        # an unusable file is set aside, because the next save would overwrite it
+        return _clean_state(read_private_json(self.config.state_dir, POLL_STATE, POLL_STATE_CAP, POLL_STATE_VERSION,
+                                              set_aside=True))
 
     def _save(self, state: dict) -> None:
         if not write_private_json(self.config.state_dir, POLL_STATE, {"version": POLL_STATE_VERSION, **state},
