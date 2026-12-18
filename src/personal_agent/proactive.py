@@ -444,6 +444,34 @@ def digest_line(state_dir: Path | str, now: datetime, language: str = "en") -> s
     return DIGEST_TEXTS.get(language, DIGEST_TEXTS["en"]).format(n=n) if n > 0 else ""
 
 
+# --- pause (P1c) ------------------------------------------------------------------------------------------
+
+PAUSED_FILE = "proactive_paused.json"
+PAUSED_VERSION = 1
+PAUSED_CAP = 16 * 1024
+
+
+def read_paused(state_dir: Path | str) -> dict[str, dict]:
+    """The pause table written by `proactive_outcome` ({rule id: {since, until, accepted, ignored}}), {} if none.
+
+    Read only here: the writer lives in `proactive_outcome`, which imports this module, not the other way round.
+    """
+    data = read_private_json(Path(state_dir), PAUSED_FILE, PAUSED_CAP, PAUSED_VERSION)
+    rules = data.get("rules") if data else None
+    if not isinstance(rules, dict):
+        return {}
+    return {str(k): v for k, v in rules.items() if isinstance(v, dict)}
+
+
+def is_paused(state_dir: Path | str, rule_id: str, now_ts: float) -> bool:
+    """True while the rule is paused for a low acceptance rate. An unreadable table means not paused."""
+    entry = read_paused(state_dir).get(rule_id)
+    if entry is None:
+        return False
+    until = entry.get("until")
+    return isinstance(until, (int, float)) and not isinstance(until, bool) and now_ts < until
+
+
 # --- evaluation -----------------------------------------------------------------------------------------
 
 def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, key: str, state_dir: Path | str,
@@ -475,6 +503,8 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
         return done("dry" if dry else "suppressed", "rule_disabled")
     if rule.existing:
         return done("dry" if dry else "suppressed", "existing_timer")
+    if is_paused(directory, rule.id, now.timestamp()):
+        return done("dry" if dry else "suppressed", "rule_paused")
     if in_quiet_hours(now, config.quiet):
         return done("dry" if dry else "suppressed", "quiet_hours")
     if is_low_time_day(directory, now.date()):

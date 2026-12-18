@@ -700,7 +700,7 @@ While wiring the screen, a race in `Catalog.set_root` was found and fixed: two s
 set by environment each registered a new random root id, so ids from the first answer returned 404 on the second. The
 registration is now serialized by a lock (regression test with six threads).
 
-### 3f-9. Proactive rules (stages P0 and P1a)
+### 3f-9. Proactive rules (stages P0, P1a to P1c-1)
 
 `proactive.py` holds a register of trigger rules, a shared throttle and a journal. The default mode of the module is
 `dry`: it decides and journals, `on` calls an injected delivery function, `off` does nothing. Only the classes notify
@@ -730,6 +730,16 @@ of the rhythm carry one line with the number of notices that the daily limit hel
 "On its own"). The line is a bare number: no rule id, no item and no text from the journal. Only journal lines with the
 decision `collected` count, which the mode `on` writes when the limit is reached; the line is left out when the number is
 zero. The midday and weekly slots do not carry it.
+
+Stage P1c-1 measures whether a rule is worth its noise, without any model. Every day the clock first decides the
+suggestions sent earlier: an open focus item that was closed, dropped or given a new date counts as taken up, one that is
+still overdue three days after the suggestion counts as ignored, and an undecided one stays open for the next run. The
+verdicts (rule id, send time, result; no text, no item) live in `proactive_outcomes.json`. A rule with at least five
+decided suggestions in the last 14 days, a first verdict at least 14 days old and fewer than 30 % taken up is paused for
+30 days (`proactive_paused.json`): the pause is checked in the shared throttle, so it holds in `dry` and in `on`, and the
+owner gets exactly one fixed-template notice with the rule id and the numbers. In `dry` the notice stays pending and goes
+out once when the mode becomes `on`. When a pause ends, the rule is measured anew from that day, so old verdicts never
+pause it a second time. A failing measurement is logged by its error type only and never stops the suggestions.
 
 ### 3g. Telegram
 

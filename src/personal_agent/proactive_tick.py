@@ -13,17 +13,22 @@ only once in 24 h) and journals the decision. The first source is "waiting overd
 Facts and text hold numbers only (item number, days overdue). The text of an item, a name or any foreign
 text never enters a notice, so nothing a third party wrote can steer what the agent says (stage P0 rule).
 A suggestion triggers no action. A failed source or trigger never stops the clock; only the error type is logged.
+
+Stage P1c-1 adds the acceptance measurement (`proactive_outcome`): before the sources run, earlier sent
+suggestions are decided from structured data (taken up or ignored), and a rule that is taken up less than 30 %
+of the time over 14 days is paused for 30 days; the pause is reported once with the rule id and three numbers.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
 
-from . import proactive, settings
+from . import proactive, proactive_outcome, settings
 from .focus import DB_FILE, OWNER_ID, FocusStore, Person
 from .notify import Notifier, watch_notice
 from .statefiles import read_private_json, write_private_json
@@ -63,6 +68,7 @@ def build_registry(language: str) -> proactive.Registry:
     registry = proactive.default_registry()
     registry.register(proactive.Rule(RULE_WAIT_OVERDUE, "focus", "V", TEMPLATES.get(language, TEMPLATES["en"]),
                                      throttle=proactive.RuleThrottle(window_s=WAIT_REPEAT_DAYS * proactive.DAY_SECONDS)))
+    registry.register(proactive_outcome.pause_rule(language))
     return registry
 
 
@@ -89,16 +95,47 @@ def wait_overdue_triggers(config: "Config", now_ts: float) -> list[Trigger]:
 
 SOURCES: tuple[tuple[str, Source], ...] = ((RULE_WAIT_OVERDUE, wait_overdue_triggers),)
 
+_ITEM_KEY = re.compile(r"item(\d+)")
+
+
+def wait_overdue_outcome(config: "Config", key: str, sent_ts: float, now_ts: float) -> str | None:
+    """Was a "waiting overdue" suggestion taken up? Structured data only, never the item text (read only).
+
+    Taken up: the item is no longer open on the focus list (done, dropped or moved), or its waiting date is gone
+    or lies ahead again. Ignored: still overdue three days after the suggestion. Otherwise undecided (None).
+    """
+    match = _ITEM_KEY.fullmatch(key)
+    if match is None or "focus" not in config.modules or not (Path(config.state_dir) / DB_FILE).is_file():
+        return None
+    store = FocusStore(config.state_dir, clock=lambda: now_ts)
+    item = next((i for i in store.items(Person(OWNER_ID), "focus") if i.id == int(match.group(1))), None)
+    if item is None:
+        return proactive_outcome.ACCEPTED
+    try:
+        due = date.fromisoformat(item.waiting_until) if item.waiting_for and item.waiting_until else None
+    except ValueError:
+        due = None
+    if due is None or due >= datetime.fromtimestamp(now_ts).date():
+        return proactive_outcome.ACCEPTED
+    if now_ts - sent_ts >= proactive_outcome.OUTCOME_WAIT_DAYS * proactive.DAY_SECONDS:
+        return proactive_outcome.IGNORED
+    return None
+
+
+CHECKERS: dict[str, proactive_outcome.Checker] = {RULE_WAIT_OVERDUE: wait_overdue_outcome}
+
 
 class ProactiveScheduler:
     """Decides on every tick whether today's proactive run is due; runs it at most once per day."""
 
     def __init__(self, config: "Config", notifier: Notifier | None = None, clock: Callable[[], float] = time.time,
-                 sources: tuple[tuple[str, Source], ...] | None = None) -> None:
+                 sources: tuple[tuple[str, Source], ...] | None = None,
+                 checkers: dict[str, proactive_outcome.Checker] | None = None) -> None:
         self.config = config
         self.clock = clock
         self._notifier = notifier
         self._sources = SOURCES if sources is None else sources
+        self._checkers = CHECKERS if checkers is None else checkers
         self._done_day: str | None = None
         self._day: str | None = None
         self._attempts = 0
@@ -124,6 +161,37 @@ class ProactiveScheduler:
             raise RuntimeError("no channel")
         self._notifier.send("info", watch_notice(text), key=f"proactive_{rule.id}_{key}")
 
+    # --- measuring ---
+
+    def _measure(self, registry: proactive.Registry, pconfig: proactive.ProactiveConfig, now: float,
+                 local: datetime, counts: dict[str, int]) -> None:
+        """Decide earlier suggestions, pause rules that are rarely taken up and report each new pause once.
+
+        A failure here is logged by type and counted; it never stops the run. The notice of a pause that could
+        not be delivered (quiet hours, daily limit, no channel) is tried again on the next run.
+        """
+        state_dir = Path(self.config.state_dir)
+        try:
+            proactive_outcome.update_outcomes(self.config, now, self._checkers)
+            proactive_outcome.review(state_dir, now)
+            pending = proactive_outcome.pending_reports(state_dir, now)
+        except Exception as exc:  # noqa: BLE001 - measuring is a bonus, the suggestions still go out
+            log.warning("proactive measurement failed: %s", type(exc).__name__)
+            counts["measure_failed"] = counts.get("measure_failed", 0) + 1
+            return
+        for report in pending:
+            try:
+                decision = proactive.evaluate(registry, proactive_outcome.RULE_PAUSE,
+                                              proactive_outcome.pause_facts(report), key=report["rule"],
+                                              state_dir=state_dir, config=pconfig, now=local, deliver=self._deliver)
+                if decision.decision == "sent":
+                    proactive_outcome.mark_reported(state_dir, report["rule"])
+            except Exception as exc:  # noqa: BLE001 - one bad entry skips only its own notice
+                log.warning("proactive pause notice skipped: %s", type(exc).__name__)
+                counts["trigger_failed"] = counts.get("trigger_failed", 0) + 1
+                continue
+            counts[decision.decision] = counts.get(decision.decision, 0) + 1
+
     # --- the run ---
 
     def run(self, now: float, day: str, mode: str) -> dict:
@@ -134,6 +202,7 @@ class ProactiveScheduler:
         pconfig = proactive.load_config(state_dir)
         local = datetime.fromtimestamp(now)
         counts: dict[str, int] = {}
+        self._measure(registry, pconfig, now, local, counts)
         for rule_id, source in self._sources:
             try:
                 triggers = list(source(config, now))
@@ -185,4 +254,5 @@ class ProactiveScheduler:
             log.error("proactive run failed: %s", type(exc).__name__)
 
 
-__all__ = ["ProactiveScheduler", "RULE_WAIT_OVERDUE", "active_mode", "build_registry", "wait_overdue_triggers"]
+__all__ = ["CHECKERS", "ProactiveScheduler", "RULE_WAIT_OVERDUE", "active_mode", "build_registry",
+           "wait_overdue_outcome", "wait_overdue_triggers"]
