@@ -82,7 +82,8 @@ def test_totp_allows_one_step_of_drift_and_each_step_once():
 # --- accounts ------------------------------------------------------------------------------------------
 
 
-def test_setup_link_works_once_and_expires(tmp_path):
+def test_setup_link_works_once_and_expires(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # this test is about owners(), not about the block
     clock = Clock()
     accounts = Accounts(tmp_path, clock)
     token = accounts.start_setup("marco")
@@ -104,6 +105,23 @@ def test_setup_link_works_once_and_expires(tmp_path):
     assert accounts.setup_user(late) is None  # expired
     assert accounts.people() == [("anna", "owner", False, False, 0), ("marco", "owner", True, True, 10)]
     assert accounts.owners() == 1  # anna has not finished her setup: she cannot sign in, so she does not count
+
+
+def test_a_second_owner_is_refused_until_the_two_person_chain_exists(tmp_path, monkeypatch):
+    accounts = Accounts(tmp_path, Clock())
+    accounts.start_setup("marco")  # created, not set up: it blocks a second owner as well
+    with pytest.raises(AuthError, match="second owner"):
+        accounts.start_setup("anna")  # the default role is owner
+    with pytest.raises(AuthError, match="second owner"):
+        accounts.start_setup("anna", "owner")
+    assert [row[0] for row in accounts.people()] == ["marco"]  # nothing was written
+    accounts.start_setup("anna", auth.Role.OFFICE)  # other roles are not affected
+    accounts.start_setup("tablet", auth.Role.DEVICE)
+    accounts.start_setup("marco", reset=True)  # a reset keeps the single owner
+    assert [row[0] for row in accounts.people()] == ["anna", "marco", "tablet"]
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)
+    accounts.start_setup("lena", auth.Role.OWNER)  # the switch is the one place Part B lifts
+    assert dict((row[0], row[1]) for row in accounts.people())["lena"] == "owner"
 
 
 def test_totp_and_recovery_codes_work_once(tmp_path):

@@ -240,8 +240,9 @@ def test_the_audit_line_names_the_operation_and_id_but_never_the_text(app):
     assert all(l["person"] == "me" for l in lines)  # the sole owner acts as the assistant's person (OWNER_ID)
 
 
-def test_a_device_account_may_only_add_inbox_thoughts(app):
+def test_a_device_account_may_only_add_inbox_thoughts(app, monkeypatch):
     """roles.py: a tablet adds to the inbox and nothing else (no focus list, no ticking, no moving)."""
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # set_up() makes the tablet an owner first
     _, base, config, _ = app
     _, _, done, headers = set_up(base, config, user="tablet")
     auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["tablet"].update(role="device"))
@@ -280,8 +281,9 @@ def test_a_broken_store_answers_503_without_a_traceback(app):
     assert code == 503 and body == {"error": "unavailable"}
 
 
-def test_a_second_person_acts_under_their_own_id(app):
+def test_a_second_person_acts_under_their_own_id(app, monkeypatch):
     """With two owners the web account name is the person; an item of the first is not the second's to change."""
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)
     _, base, config, session = app
     store = FocusStore(config.state_dir)
     item, _ = store.add(ME, "Marcos Ding", "focus")

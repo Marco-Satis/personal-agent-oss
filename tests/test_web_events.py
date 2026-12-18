@@ -112,6 +112,7 @@ def test_a_device_stream_gets_no_approval_events(app, monkeypatch):
     """Tiefen-Audit T-02: approval ids open /approve/<id>, so only roles that may decide see them."""
     server, base, config, inbox, owner = app
     monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # set_up creates an owner first, the role changes after
     _, _, _, headers = set_up(base, config, user="tablet")
     auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["tablet"].update(role="device"))
     device_conn, device = _stream(base, {"Cookie": jar(headers)})

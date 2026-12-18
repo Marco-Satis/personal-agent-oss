@@ -58,6 +58,7 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * 1024 * 1024
 SETUP_TTL_S = 15 * 60
+SECOND_OWNER_READY = False  # flips to True with the two-person chain for level 3 (MB334/MB352); tests set it
 PENDING_TTL_S = 5 * 60
 PENDING_MAX_FAILS = 5  # wrong second factors before a passed password is discarded (review W-M2)
 SESSION_IDLE_S = 12 * 3600
@@ -348,6 +349,12 @@ class Accounts:
                 raise AuthError("this account exists already; use reset")
             if user not in users and reset:
                 raise AuthError("no such account")
+            if (user not in users and role == Role.OWNER.value and not SECOND_OWNER_READY
+                    and any(isinstance(e, dict) and e.get("role") == Role.OWNER.value for e in users.values())):
+                # Two owners need the two-person chain for level 3 (MB334/MB352); until it exists a second owner
+                # would leave every level-3 approval waiting for nobody. An account that is created but not yet
+                # set up counts here as well, so it cannot be slipped in before the first owner's setup ends.
+                raise AuthError("a second owner needs the two-person approval chain, which is not built yet")
             users[user] = {"role": role if not reset else users[user].get("role", role), "password": None,
                            "totp": None, "recovery": [], "created": users.get(user, {}).get("created", now),
                            "setup": {"hash": _sha256("setup:" + token), "expires": now + SETUP_TTL_S}}

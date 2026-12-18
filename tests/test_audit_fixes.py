@@ -711,6 +711,7 @@ def test_an_employee_sees_only_their_own_level_2_approvals(app, monkeypatch):
 
     server, base, config, inbox, owner = app
     monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # set_up creates an owner first, the role changes after
     _, _, done, headers = set_up(base, config, user="anna")
     auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["anna"].update(role="employee"))
     anna = {"Cookie": jar(headers), "X-CSRF-Token": done["csrf"]}
@@ -797,6 +798,7 @@ def test_review2_resolved_events_reach_office_and_ids_move_on(app, monkeypatch):
     server, base, config, inbox, owner = app
     monkeypatch.setattr(live, "HEARTBEAT_S", 0.2)
     hub = server.RequestHandlerClass.web.events
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # set_up creates an owner first, the role changes after
     _, _, done, headers = set_up(base, config, user="buero")
     auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["buero"].update(role="office"))
     office = {"Cookie": jar(headers)}

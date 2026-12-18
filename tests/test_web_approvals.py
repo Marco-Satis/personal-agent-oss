@@ -70,7 +70,8 @@ def test_a_single_owner_approves_level_3_right_after_signing_in(app):
     assert call(base + f"/api/approvals/{entry.id}", "POST", {"decision": "allow"}, session)[0] == 200  # MB334 (a)
 
 
-def test_with_a_second_owner_the_own_level_3_request_needs_the_other(app):
+def test_with_a_second_owner_the_own_level_3_request_needs_the_other(app, monkeypatch):
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # the sign-up block is not the subject here
     _, base, config, inbox, session = app
     accounts = auth.Accounts(config.state_dir)
     token = accounts.start_setup("anna")
@@ -96,7 +97,8 @@ def test_bad_decisions_and_csrf(app):
     assert call(base + "/api/approvals/" + "x" * 32, "POST", {"decision": "allow"}, session)[0] == 404
 
 
-def test_a_device_account_sees_no_approvals(app):
+def test_a_device_account_sees_no_approvals(app, monkeypatch):
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # set_up() makes the tablet an owner first
     _, base, config, inbox, _ = app
     inbox.register("Write", 2, "x", 300)
     _, _, done, headers = set_up(base, config, user="tablet")
@@ -113,9 +115,11 @@ def test_system_names_states_never_secrets(app):
     assert "token" not in str(body).lower().replace("telegram", "")
 
 
-def test_a_second_session_of_the_same_person_is_still_the_same_person(app):
+def test_a_second_session_of_the_same_person_is_still_the_same_person(app, monkeypatch):
     """Four-eyes is bound to the login id, not to the session: signing in again does not help."""
     import time
+
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)
 
     _, base, config, inbox, _ = app
     accounts = auth.Accounts(config.state_dir)

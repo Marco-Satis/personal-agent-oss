@@ -271,7 +271,8 @@ def _people(config):
     accounts.start_setup("omar", Role.OWNER)
 
 
-def test_a_notice_reaches_the_person_and_every_owner_and_no_one_else(secure):
+def test_a_notice_reaches_the_person_and_every_owner_and_no_one_else(secure, monkeypatch):
+    monkeypatch.setattr("personal_agent.web.auth.SECOND_OWNER_READY", True)  # this test needs a second owner
     _, _, config, sender, _, _ = secure()
     _people(config)
     for n, person in enumerate(("marco", "pia", "lena", "omar")):
