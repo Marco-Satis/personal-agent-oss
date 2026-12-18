@@ -40,6 +40,22 @@ def test_b_and_h_are_refused_in_p0():
     assert _registry(klass="V").get("mail.waiting").klass == "V"
 
 
+def test_a_caller_cannot_widen_the_class_set_beyond_the_stage():
+    # C4-05: the lock is not just a default argument; only raising ALLOWED_CLASSES switches a class on.
+    for widened in (frozenset({"B"}), frozenset({"H"}), frozenset({"M", "V", "B"}), proactive.ALL_CLASSES):
+        with pytest.raises(proactive.ProactiveError):
+            Registry(widened)
+    with pytest.raises(proactive.ProactiveError):
+        Registry(frozenset({"X"}))
+    # narrowing stays possible
+    narrow = Registry(frozenset({"M"}))
+    narrow.register(Rule("mail.waiting", "mailpoll", "M", "{count} mails wait since {days} days"))
+    with pytest.raises(ClassNotAllowed):
+        narrow.register(Rule("other.rule", "mailpoll", "V", "x"))
+    # a Registry given the full stage set behaves like the default
+    assert Registry(proactive.ALLOWED_CLASSES).register(Rule("a.b", "mailpoll", "V", "x")).klass == "V"
+
+
 def test_duplicate_and_bad_rule_ids_are_refused():
     registry = _registry()
     with pytest.raises(proactive.ProactiveError):

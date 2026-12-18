@@ -191,9 +191,14 @@ class Registry:
     """The rule register. Registering checks class, ids and the template once, so evaluation can trust a rule."""
 
     def __init__(self, allowed_classes: frozenset[str] = ALLOWED_CLASSES) -> None:
-        if not allowed_classes <= ALL_CLASSES:
+        allowed = frozenset(allowed_classes)
+        if not allowed <= ALL_CLASSES:
             raise ProactiveError("unknown class")
-        self._allowed = frozenset(allowed_classes)
+        # Stage lock: a caller may narrow the classes, never widen them. A class is switched on only by raising
+        # ALLOWED_CLASSES in its own commit (with a test), not by an argument.
+        if not allowed <= ALLOWED_CLASSES:
+            raise ProactiveError("class is not switched on in this stage")
+        self._allowed = allowed
         self._rules: dict[str, Rule] = {}
 
     def register(self, rule: Rule) -> Rule:
