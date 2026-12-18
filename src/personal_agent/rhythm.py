@@ -13,6 +13,12 @@ answered: numbers about the process, never about a person.
 Each slot is sent at most once per day (the weekly once per week), within
 GRACE_S after its time; state_dir/rhythm.json records what went out, so a restart
 never repeats a message and a server that was down does not send a stale one.
+
+An update that no channel took (a channel down, the 10-minute budget used up) is not
+lost: its marker is taken back and the slot is tried again after RETRY_AFTER_S, at most
+MAX_TRIES times and only inside the grace window. The attempt counter lives in this
+process: a restart starts counting again, the window still ends the tries. After the
+last failed try one info notice per day says so; the slot is then not sent again.
 """
 
 from __future__ import annotations
@@ -36,6 +42,9 @@ log = logging.getLogger(__name__)
 STATE_FILE = "rhythm.json"
 STATE_VERSION = 1
 GRACE_S = 60 * 60
+MAX_TRIES = 3
+# As the brief. Kind "brief" has no key window and no budget in the notifier, so nothing swallows a retry.
+RETRY_AFTER_S = 5 * 60
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 NEEDS_PERSON = ("call", "deadline", "complaint", "request")
 
@@ -202,6 +211,9 @@ class RhythmScheduler:
         # Slots marked by this process. Newer than the file when its last write failed (C4-03): without this the
         # slot would stay due and go out again on every 30 s tick until the grace window ends.
         self._marked: dict[str, dict] = {}
+        # Slots whose update no channel took: {"key", "tries", "next" (earliest new try)}. The grace window ends them.
+        self._retry: dict[str, dict] = {}
+        self._gave_up_day: str | None = None
 
     @property
     def active(self) -> bool:
@@ -245,16 +257,23 @@ class RhythmScheduler:
                 continue
             at = datetime(today.year, today.month, today.day, hm[0], hm[1]).timestamp()
             key = f"{slot}:{today.isoformat()}"
-            if at <= now < at + GRACE_S and state["sent"].get(slot, {}).get("key") != key:
+            if (at <= now < at + GRACE_S and state["sent"].get(slot, {}).get("key") != key
+                    and not self._waiting(slot, key, now)):
                 out.append((slot, key, at))
         weekly = self.config.rhythm_weekly
         if weekly is not None and today.weekday() == weekly[0]:
             at = datetime(today.year, today.month, today.day, weekly[1], weekly[2]).timestamp()
             year, week, _ = today.isocalendar()
             key = f"weekly:{year}-W{week:02d}"
-            if at <= now < at + GRACE_S and state["sent"].get("weekly", {}).get("key") != key:
+            if (at <= now < at + GRACE_S and state["sent"].get("weekly", {}).get("key") != key
+                    and not self._waiting("weekly", key, now)):
                 out.append(("weekly", key, at))
         return out
+
+    def _waiting(self, slot: str, key: str, now: float) -> bool:
+        """True while a failed update waits for its next try."""
+        entry = self._retry.get(slot)
+        return bool(entry and entry.get("key") == key and now < entry["next"])
 
     def _messenger(self) -> "Notifier":
         if self._notifier is None:
@@ -267,8 +286,6 @@ class RhythmScheduler:
         """The slots sent on this tick."""
         if not self.active:
             return []
-        from .notify import rhythm_notice
-
         sent: list[str] = []
         language = self.config.language
         t = TEXTS.get(language, TEXTS["en"])
@@ -292,12 +309,59 @@ class RhythmScheduler:
                         lines.append(snap.proactive)
             # Marked before sending: a crash mid-send must not repeat the message on restart.
             self._mark(state, slot, key, now)
-            try:
-                self._messenger().send_now("brief", rhythm_notice(title, lines), key=key)
+            if self._deliver(slot, key, title, lines):
+                self._retry.pop(slot, None)
                 sent.append(slot)
-            except Exception as exc:  # noqa: BLE001 - one failed update never stops the loop
-                log.warning("rhythm %s failed: %s", slot, type(exc).__name__)
+                continue
+            tries = self._tries(slot, key) + 1
+            if tries < MAX_TRIES:
+                # Nothing took the update: take the marker back so the slot is due again after the pause.
+                self._retry[slot] = {"key": key, "tries": tries, "next": now + RETRY_AFTER_S}
+                self._unmark(state, slot)
+                log.warning("rhythm %s: not delivered (try %d of %d), next try in %d min", slot, tries, MAX_TRIES,
+                            RETRY_AFTER_S // 60)
+            else:
+                # The marker stays: the slot is not sent again. One notice per day says so.
+                self._retry.pop(slot, None)
+                log.warning("rhythm %s: not delivered after %d tries, given up", slot, MAX_TRIES)
+                self._note_gave_up(today)
         return sent
+
+    def _deliver(self, slot: str, key: str, title: str, lines: list[str]) -> bool:
+        """True when a channel took the update. strict: a channel named by the route that is not ready, or
+        the 10-minute budget, reads False. need_all=False: a second channel that is down must not make the
+        working one repeat the update."""
+        from .notify import rhythm_notice
+
+        try:
+            return bool(self._messenger().send_now("brief", rhythm_notice(title, lines), key=key, strict=True,
+                                                   need_all=False))
+        except Exception as exc:  # noqa: BLE001 - one failed update never stops the loop
+            log.warning("rhythm %s failed: %s", slot, type(exc).__name__)
+            return False
+
+    def _tries(self, slot: str, key: str) -> int:
+        entry = self._retry.get(slot)
+        return int(entry["tries"]) if entry and entry.get("key") == key else 0
+
+    def _unmark(self, state: dict, slot: str) -> None:
+        state["sent"].pop(slot, None)
+        self._marked.pop(slot, None)
+        persist_or_warn(Path(self.config.state_dir), STATE_FILE, state,
+                        what="rhythm retry is not kept: a failed update is not tried again")
+
+    def _note_gave_up(self, today: date) -> None:
+        """One info notice per day when an update could not be delivered at all."""
+        day = today.isoformat()
+        if self._gave_up_day == day:
+            return
+        self._gave_up_day = day
+        try:
+            from .notify import info_notice
+
+            self._messenger().send("info", info_notice("rhythm_gave_up", self.config.language), key="rhythm_gave_up")
+        except Exception as exc:  # noqa: BLE001 - the notice is best effort
+            log.warning("rhythm: give-up notice failed: %s", type(exc).__name__)
 
 
 __all__ = ["RhythmScheduler", "Snapshot", "parse_slot_time", "parse_weekly", "update_lines", "weekly_lines"]

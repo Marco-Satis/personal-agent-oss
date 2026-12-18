@@ -36,11 +36,21 @@ class Clock:
 
 class FakeNotifier:
     def __init__(self):
-        self.sent = []
+        self.sent = []      # every send_now attempt: (kind, text, key)
+        self.flags = []     # (need_all, strict) of each attempt
+        self.infos = []     # notices sent with send(): (kind, text, key)
+        self.results = []   # answer per attempt, in order; an exception is raised; empty = delivered
 
-    def send_now(self, kind, build, key=None, exclude=()):
+    def send_now(self, kind, build, key=None, exclude=(), need_all=True, strict=False):
         self.sent.append((kind, build(None), key))
-        return True
+        self.flags.append((need_all, strict))
+        result = self.results.pop(0) if self.results else True
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def send(self, kind, build, *, key=None, exclude=()):
+        self.infos.append((kind, build(None), key))
 
 
 @pytest.fixture
@@ -158,6 +168,107 @@ def test_weekly_only_on_its_day(env):
 def test_inactive_scheduler_does_nothing(env):
     sched, notifier = make(env, Clock(ts(29, 12, 30)))
     assert not sched.active and sched.tick() == []
+
+
+# --- ML-01 (review 17.12.2026): an update that no channel took is tried again ---------------------------------
+
+def test_an_undelivered_update_is_tried_again_after_the_pause(env):
+    from personal_agent.rhythm import RETRY_AFTER_S
+
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30", PA_BRIEF_TIME="07:30")
+    notifier.results = [False, True]
+    assert sched.tick() == [] and len(notifier.sent) == 1
+    assert notifier.flags[0] == (False, True)                 # strict: a channel that is down reads False
+    clock.now += 30
+    assert sched.tick() == [] and len(notifier.sent) == 1    # still inside the pause
+    clock.now += RETRY_AFTER_S
+    assert sched.tick() == ["midday"] and len(notifier.sent) == 2
+    assert notifier.sent[0] == notifier.sent[1] and notifier.infos == []
+    clock.now += 60
+    assert sched.tick() == [] and len(notifier.sent) == 2    # delivered now: not again
+    restarted, notifier2 = make(env, clock)
+    assert restarted.tick() == [] and notifier2.sent == []   # and the marker is back in the file
+
+
+def test_a_restart_during_the_pause_tries_again_at_once(env):
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30")
+    notifier.results = [False]
+    assert sched.tick() == []
+    clock.now += 60
+    restarted, notifier2 = make(env, clock)                   # the marker was taken back and persisted
+    assert restarted.tick() == ["midday"] and len(notifier2.sent) == 1
+
+
+def test_an_exception_counts_as_not_delivered(env):
+    from personal_agent.rhythm import RETRY_AFTER_S
+
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30")
+    notifier.results = [RuntimeError("boom"), True]
+    assert sched.tick() == []
+    clock.now += RETRY_AFTER_S
+    assert sched.tick() == ["midday"] and len(notifier.sent) == 2
+
+
+def test_it_gives_up_after_three_tries_with_one_notice_a_day(env):
+    from personal_agent.rhythm import MAX_TRIES, RETRY_AFTER_S
+
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30", PA_RHYTHM_EVENING="18:00")
+    notifier.results = [False] * (2 * MAX_TRIES)
+    for _ in range(MAX_TRIES):
+        assert sched.tick() == []
+        clock.now += RETRY_AFTER_S
+    assert len(notifier.sent) == MAX_TRIES
+    assert len(notifier.infos) == 1 and notifier.infos[0][0] == "info" and notifier.infos[0][2] == "rhythm_gave_up"
+    assert "3 attempts" in notifier.infos[0][1]
+    clock.now += 600
+    assert sched.tick() == [] and len(notifier.sent) == MAX_TRIES   # the marker stays: the slot is not sent again
+    clock.now = ts(29, 18, 0)                                       # the evening update fails the same way
+    for _ in range(MAX_TRIES):
+        assert sched.tick() == []
+        clock.now += RETRY_AFTER_S
+    assert len(notifier.sent) == 2 * MAX_TRIES
+    assert len(notifier.infos) == 1                                 # one notice per day, not per slot
+    clock.now = ts(30, 12, 30)                                      # next day: a new update, a new count
+    notifier.results = [True]
+    assert sched.tick() == ["midday"]
+
+
+def test_the_pause_lies_inside_the_grace_window_for_every_try(env):
+    from personal_agent.rhythm import GRACE_S, MAX_TRIES, RETRY_AFTER_S
+
+    assert (MAX_TRIES - 1) * RETRY_AFTER_S < GRACE_S
+
+
+def test_a_failed_give_up_notice_does_not_stop_the_loop(env):
+    from personal_agent.rhythm import MAX_TRIES, RETRY_AFTER_S
+
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30")
+    notifier.results = [False] * MAX_TRIES
+
+    def broken(*args, **kwargs):
+        raise OSError("down")
+
+    notifier.send = broken
+    for _ in range(MAX_TRIES):
+        assert sched.tick() == []
+        clock.now += RETRY_AFTER_S
+    assert len(notifier.sent) == MAX_TRIES
+
+
+def test_the_weekly_review_is_tried_again_too(env):
+    from personal_agent.rhythm import RETRY_AFTER_S
+
+    clock = Clock(ts(30, 16, 31))
+    sched, notifier = make(env, clock, PA_RHYTHM_WEEKLY="fri 16:30")
+    notifier.results = [False, True]
+    assert sched.tick() == []
+    clock.now += RETRY_AFTER_S
+    assert sched.tick() == ["weekly"] and len(notifier.sent) == 2
 
 
 # --- steward V3: tomorrow's block in the evening update ---------------------------------------------------

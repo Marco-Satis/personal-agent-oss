@@ -312,12 +312,14 @@ ALERT_TEXTS = {
 INFO_TEXTS = {
     "en": {
         "brief_gave_up": "The morning brief could not be sent today (3 attempts failed). Run personal-agent brief --send to retry.",
+        "rhythm_gave_up": "A midday, evening or weekly update could not be sent (3 attempts failed). The next one follows its schedule.",
         "safety_stop": "The Telegram assistant was stopped by a safety stop. Check the logs, then run personal-agent safety clear in a terminal and restart serve.",
         "telegram_rejected": "The Telegram bot token was rejected: Telegram notices are off until the token is fixed and serve restarts.",
         "telegram_hijack": "Another client receives this bot's updates: the token may be leaked; revoke it with the bot owner tools and set a new PA_TELEGRAM_TOKEN. Telegram is off until serve restarts.",
     },
     "de": {
         "brief_gave_up": "Der Morgen-Brief konnte heute nicht gesendet werden (3 Versuche fehlgeschlagen). Erneut senden: personal-agent brief --send",
+        "rhythm_gave_up": "Ein Mittags-, Abend- oder Wochen-Update konnte nicht gesendet werden (3 Versuche fehlgeschlagen). Das nächste kommt zum geplanten Zeitpunkt.",
         "safety_stop": "Der Telegram-Assistent wurde durch einen Sicherheitsstopp angehalten. Logs prüfen, dann im Terminal personal-agent safety clear ausführen und serve neu starten.",
         "telegram_rejected": "Das Telegram-Bot-Token wurde abgelehnt: Telegram-Meldungen sind aus, bis das Token korrigiert und serve neu gestartet ist.",
         "telegram_hijack": "Ein anderer Client empfängt die Nachrichten dieses Bots: das Token ist womöglich bekannt geworden. Token mit den Bot-Verwaltungswerkzeugen widerrufen und ein neues PA_TELEGRAM_TOKEN setzen. Telegram ist aus, bis serve neu startet.",

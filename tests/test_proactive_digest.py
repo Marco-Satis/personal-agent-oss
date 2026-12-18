@@ -201,7 +201,7 @@ class FakeNotifier:
     def __init__(self):
         self.sent = []
 
-    def send_now(self, kind, build, key=None, exclude=()):
+    def send_now(self, kind, build, key=None, exclude=(), need_all=True, strict=False):
         self.sent.append((kind, build(None), key))
         return True
 

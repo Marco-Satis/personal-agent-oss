@@ -392,6 +392,8 @@ def test_alert_and_info_texts_are_inert():
     plain = alert_notice(event, alert_outcome(True, "x"))(FakeTelegram())
     assert plain == "Alert (critical) disk_*full*: see https[:]//e.vil @everyone — calling you now"
     assert info_notice("brief_gave_up")(FakeTelegram()).startswith("The morning brief could not be sent today")
+    assert "3 attempts failed" in info_notice("rhythm_gave_up")(FakeTelegram())
+    assert "3 Versuche" in info_notice("rhythm_gave_up", "de")(FakeTelegram())
     with pytest.raises(ValueError):
         info_notice("anything else")
 
