@@ -529,18 +529,21 @@ def probe_backup(path: Path, *, now: float | None = None, max_age_h: float = DEF
 
 
 def record_probe(target_dir: Path, result: ProbeResult | None, *, now: float | None = None,
-                 reason: str | None = None) -> None:
-    """Keep the last probe outcome for the watcher (0600, atomic). None: no archive to probe."""
+                 reason: str | None = None) -> bool:
+    """Keep the last probe outcome for the watcher (0600, atomic, flushed to disk). None: no archive
+    to probe. False if it could not be written (like record_created); the watcher then keeps the
+    older record and reports a probe that is overdue."""
+    from .statefiles import write_private_json
+
     target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        return False
     data = {"version": 1, "time": round(time.time() if now is None else now),
             "archive": result.archive if result else None, "ok": bool(result and result.ok),
             "problems": list(result.problems if result else (reason or "no backup found",))[:10]}
-    tmp = target_dir / f".{PROBE_FILE}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        json.dump(data, out)
-    os.replace(tmp, target_dir / PROBE_FILE)
+    return write_private_json(target_dir, PROBE_FILE, data)
 
 
 def record_created(target_dir: Path, archive: str, ok: bool, unreadable: int, problems: tuple[str, ...], *,

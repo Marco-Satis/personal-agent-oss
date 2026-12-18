@@ -152,6 +152,44 @@ def test_the_spend_guard_of_the_api_mode_marks_too(tmp_path):
     assert read_login(state) is None
 
 
+QUOTA_INFO = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.4}}}
+
+
+def test_quota_json_is_written_private_flushed_and_without_a_fixed_temp_name(tmp_path, monkeypatch):
+    """O-16: a power cut must not leave an empty quota.json (it reads as "no data" = allowed)."""
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    state = tmp_path / "state"
+    guard = quota_guard(state, Clock())
+    guard.observe(QUOTA_INFO)
+    path = state / "quota.json"
+    assert len(synced) == 1
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert sorted(p.name for p in state.iterdir()) == ["quota.json"]
+    assert json.loads(path.read_text(encoding="utf-8"))["observed_at"] == NOW
+    reread = QuotaGuard(0.9, path, clock=Clock())  # a second process reads it back
+    assert reread._data["windows"]["five_hour"]["utilization"] == 0.4
+
+
+def test_quota_save_creates_the_folder_and_a_failed_write_keeps_the_memory_state(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "new" / "state" / "quota.json"
+    guard = QuotaGuard(0.9, path, clock=Clock())
+    guard.observe(QUOTA_INFO)
+    assert path.exists()
+    before = path.read_text(encoding="utf-8")
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", broken)
+    guard.observe({"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.8}}})
+    assert path.read_text(encoding="utf-8") == before  # the old file stays whole
+    assert sorted(p.name for p in path.parent.iterdir()) == ["quota.json"]
+    assert "quota usage is memory-only" in caplog.text
+    assert guard._data["windows"]["five_hour"]["utilization"] == 0.8  # memory has the newer reading
+
+
 def test_a_guard_without_a_state_file_writes_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     guard = QuotaGuard(0.9, None, clock=Clock())

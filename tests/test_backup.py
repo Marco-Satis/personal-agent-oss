@@ -371,6 +371,48 @@ def test_probe_record_is_private_and_readable(tmp_path):
     assert read_probe(tmp_path) is None
 
 
+def test_probe_record_is_flushed_and_leaves_no_fixed_temp_file(tmp_path, monkeypatch):
+    """O-16: probe.json goes through the shared writer (unique temp name, fsync), not a fixed .tmp name."""
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    assert record_probe(tmp_path, None, now=NOW, reason="no backup found") is True
+    assert len(synced) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["probe.json"]
+    assert not (tmp_path / ".probe.json.tmp").exists()
+
+
+def test_probe_record_reports_a_failed_write_instead_of_raising(tmp_path, monkeypatch):
+    assert record_probe(tmp_path, None, now=NOW, reason="first") is True
+    first = read_probe(tmp_path)
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", broken)
+    assert record_probe(tmp_path, None, now=NOW + 60, reason="second") is False
+    assert read_probe(tmp_path) == first  # the older record stays, no half-written file
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["probe.json"]
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    assert record_probe(blocker / "backups", None, now=NOW) is False  # the folder cannot be created
+
+
+def test_cli_probe_notes_a_probe_result_that_could_not_be_recorded(tmp_path, monkeypatch, capsys):
+    state = tmp_path / "state"
+    _state_with_db(state)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(state))
+    monkeypatch.delenv("PA_VAULT_DIR", raising=False)
+    assert main(["backup", "create"]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr("personal_agent.backup.record_probe", lambda *a, **k: False)
+    assert main(["backup", "probe"]) == 0  # the probe itself passed; only the record is missing
+    captured = capsys.readouterr()
+    assert captured.out.startswith("probe ok: pa-backup-")
+    assert "the probe result could not be recorded" in captured.err
+
+
 def test_cli_probe(tmp_path, monkeypatch, capsys):
     state = tmp_path / "state"
     _state_with_db(state)

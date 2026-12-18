@@ -757,14 +757,13 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
 
         path = Path(args.path) if args.path else newest_complete(target)
         if path is None:
-            record_probe(target, None, reason="no backup found")
+            if not record_probe(target, None, reason="no backup found"):
+                print("note: the probe result could not be recorded", file=sys.stderr)
             print(f"probe FAILED: no backups in {target}", file=sys.stderr)
             return 1
         result = probe_backup(path, max_age_h=args.max_age_h)
-        try:
-            record_probe(target, result)
-        except OSError as exc:
-            print(f"note: the probe result could not be recorded ({type(exc).__name__})", file=sys.stderr)
+        if not record_probe(target, result):
+            print("note: the probe result could not be recorded", file=sys.stderr)
         age = "-" if result.age_h is None else f"{result.age_h:.1f} h old"
         if result.ok:
             print(f"probe ok: {result.archive}, {age}, {result.files} files, {result.databases} databases, "
