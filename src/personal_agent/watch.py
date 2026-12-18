@@ -17,6 +17,8 @@ A service cannot report its own death, so there are two parts:
   round for 30 minutes or three of its intervals (O-01: the beat comes from the session-watch loop, so a dead
   thread beside it would not stop the beat).
 - The check also measures the volume of the state folder and names it once less than 1 GiB or 5 % is free (O-07).
+- A state file that was unreadable or came from a newer version is set aside next to itself (`<name>.corrupt-<epoch>`,
+  `<name>.v<N>-<epoch>`); the check names such a file for a week, so the loss does not stay unseen (O-06b).
 
 Texts are fixed sentences without paths or contents. When no alert channel is ready or delivery
 fails, the check exits 2 and keeps the old state, so the next run tries again and the job's own
@@ -39,7 +41,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from . import __version__
-from .statefiles import read_private_json, write_private_json
+from .statefiles import aside_files, read_private_json, write_private_json
 
 if TYPE_CHECKING:
     from .config import Config
@@ -66,7 +68,10 @@ _TICK_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")  # the fixed thread names of se
 _TICK_NAMES_MAX = 16
 DISK_MIN_FREE_BYTES = 1 << 30  # O-07: a full disk makes every state write fail quietly, so warn below 1 GiB ...
 DISK_MIN_FREE_PERCENT = 5.0  # ... or below 5 % of the volume, whichever comes first
-ORDER = ("health", "web", "alive", "ticks", "login", "disk", "backup", "probe", "brief", "rhythm", "metrics")
+ASIDE_WINDOW_DAYS = 7  # O-06b: a set-aside state file is news for a week, then it stays for a look without an alarm
+_ASIDE_SHOWN = 4  # names in the text; more are counted
+_ASIDE_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")  # the state files' own names; anything else shows as "?"
+ORDER = ("health", "web", "alive", "ticks", "login", "disk", "aside", "backup", "probe", "brief", "rhythm", "metrics")
 
 TEXTS = {
     "en": {
@@ -80,6 +85,8 @@ TEXTS = {
         "ticks": "background jobs stopped coming round: {items}",
         "login": "Claude login refused for {age}: background tasks, briefs and chat fail until it is renewed",
         "disk": "disk nearly full: only {free} free, saving state and backups will fail",
+        "aside": "state file set aside as unusable: {items} (latest {age} ago); its content is kept next to it, "
+                 "look at it before it is cleaned up",
         "decimal": ".",
         "backup": "newest backup is {hours} h old",
         "backup_bad": "last backup is incomplete or failed its check",
@@ -93,7 +100,7 @@ TEXTS = {
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
         "label_ticks": "background jobs", "label_login": "Claude login", "label_disk": "disk space",
-        "label_backup": "backup age",
+        "label_aside": "set-aside state files", "label_backup": "backup age",
         "label_probe": "restore test", "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
     },
     "de": {
@@ -107,6 +114,8 @@ TEXTS = {
         "ticks": "Hintergrund-Aufgaben melden sich nicht mehr: {items}",
         "login": "Claude-Login seit {age} abgelehnt: Hintergrundaufgaben, Briefe und Chat scheitern, bis er erneuert ist",
         "disk": "Festplatte fast voll: nur noch {free} frei, Speichern und Sicherungen scheitern",
+        "aside": "Zustandsdatei als unbrauchbar beiseitegelegt: {items} (zuletzt vor {age}); der Inhalt liegt daneben, "
+                 "vor dem Aufräumen ansehen",
         "decimal": ",",
         "backup": "neueste Sicherung ist {hours} h alt",
         "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
@@ -120,7 +129,7 @@ TEXTS = {
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
         "label_ticks": "Hintergrund-Aufgaben", "label_login": "Claude-Login", "label_disk": "Plattenplatz",
-        "label_backup": "Alter der Sicherung",
+        "label_aside": "beiseitegelegte Zustandsdateien", "label_backup": "Alter der Sicherung",
         "label_probe": "Wiederherstellungsprobe", "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
     },
 }
@@ -249,6 +258,7 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
         found.extend(_tick_findings(alive, now, t))
     found.extend(_login_findings(config, now, t))
     found.extend(_disk_findings(config, t))
+    found.extend(_aside_findings(config, now, t))
     target = backup_dir(config.state_dir)
     archives = list_backups(target)
     created = read_created(target)
@@ -359,6 +369,32 @@ def _disk_findings(config: "Config", t: dict) -> list[Finding]:
     if free < DISK_MIN_FREE_BYTES or free * 100 < total * DISK_MIN_FREE_PERCENT:
         return [Finding("disk", t["disk"].format(free=_size_text(free, t)))]
     return []
+
+
+def _aside_findings(config: "Config", now: float, t: dict) -> list[Finding]:
+    """State files that were set aside as unusable lately (O-06b).
+
+    `read_private_json(set_aside=True)` and the task board move an unreadable or too-new state file next to itself
+    instead of overwriting it (O-06), and the program then runs as if it were empty. Nothing else would tell Marco
+    that something was lost, so the check names the file for ASIDE_WINDOW_DAYS days after the newest set-aside.
+    Older files stay in the folder for a look but raise no alarm, so the finding ends by itself and the end is
+    announced. Only the state folder itself is listed (every set-aside file lies there); the text carries the names
+    of the state files and an age, never a path or a content.
+    """
+    found = aside_files(Path(config.state_dir))
+    names: list[str] = []
+    latest = 0
+    for stamp, path in found:
+        if now - stamp > ASIDE_WINDOW_DAYS * 86400:
+            continue
+        base = path.name.rsplit(".", 1)[0]
+        names.append(base if _ASIDE_BASE.fullmatch(base) else "?")
+        latest = max(latest, stamp)
+    if not names:
+        return []
+    unique = sorted(set(names))
+    shown = ", ".join(unique[:_ASIDE_SHOWN]) + (f" +{len(unique) - _ASIDE_SHOWN}" if len(unique) > _ASIDE_SHOWN else "")
+    return [Finding("aside", t["aside"].format(items=shown, age=_tick_age(max(0.0, now - latest), t)))]
 
 
 def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:

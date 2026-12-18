@@ -12,6 +12,7 @@ from personal_agent import watch
 from personal_agent.backup import create_backup, record_probe
 from personal_agent.cli import main
 from personal_agent.config import Config
+from personal_agent.statefiles import read_private_json
 from personal_agent.watch import beat, findings, read_alive, run_check
 
 NOW = time.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1))
@@ -382,6 +383,106 @@ def test_the_disk_notice_goes_out_once_and_its_end_is_announced(tmp_path, monkey
     beat(config.state_dir, now=NOW + 3570)
     code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
     assert text == "Personal agent is fine again (was: disk space; 60 min)"
+    assert len(notifier.sent) == 2
+
+
+# --- O-06b: state files that were set aside as unusable ----------------------------------------------------------
+
+def aside(config, name, at, kind="corrupt"):
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    (config.state_dir / f"{name}.{kind}-{int(at)}").write_text("{broken")
+
+
+def test_a_set_aside_state_file_is_named_without_paths(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    aside(config, "proactive.json", NOW - 5400)
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [("aside", (
+        "state file set aside as unusable: proactive.json (latest 90 min ago); its content is kept next to it, "
+        "look at it before it is cleaned up"))]
+    assert str(tmp_path) not in found[0].text and "aside" in watch.ORDER
+
+
+def test_the_german_text_names_the_task_board_and_a_too_new_file(tmp_path):
+    config = make_config(tmp_path, language="de")
+    healthy(tmp_path, config)
+    aside(config, "tasks.json", NOW - 3 * 3600)  # the task board renames its own file this way
+    aside(config, "settings.json", NOW - 4 * 3600, kind="v2")  # written by a newer version
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [("aside", (
+        "Zustandsdatei als unbrauchbar beiseitegelegt: settings.json, tasks.json (zuletzt vor 3 h); "
+        "der Inhalt liegt daneben, vor dem Aufräumen ansehen"))]
+
+
+@pytest.mark.parametrize(("age_s", "named"), [
+    (0, True),
+    (-600, True),  # a stamp from the future (clock step) counts as new
+    (7 * 86400 - 1, True),
+    (7 * 86400, True),  # the window is "longer than seven days"
+    (7 * 86400 + 1, False),
+    (30 * 86400, False),
+])
+def test_only_a_week_of_set_aside_files_counts_as_news(tmp_path, age_s, named):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    aside(config, "proactive.json", NOW - age_s)
+    assert (keys(config) == ["aside"]) is named
+
+
+def test_many_files_are_counted_once_per_name_and_the_list_is_short(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    for name in ("a.json", "b.json", "c.json", "d.json", "e.json", "f.json"):
+        aside(config, name, NOW - 7200)
+    aside(config, "a.json", NOW - 3 * 86400)  # a second set-aside of the same file adds no name
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [f.key for f in found] == ["aside"]
+    assert found[0].text.startswith("state file set aside as unusable: a.json, b.json, c.json, d.json +2 (latest 2 h ago)")
+
+
+def test_a_name_outside_the_state_file_pattern_is_shown_as_a_question_mark(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    aside(config, "bad name; rm -rf.json", NOW - 600)
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert found[0].text.startswith("state file set aside as unusable: ? (latest 10 min ago)")
+
+
+def test_other_files_and_a_missing_folder_are_no_trouble(tmp_path):
+    config = make_config(tmp_path)
+    assert watch._aside_findings(config, NOW, watch.TEXTS["en"]) == []  # the state folder does not exist yet
+    healthy(tmp_path, config)
+    for name in ("alive.json.corrupt", "x.corrupt-abc", "y.v2", "z.bak.corrupt-1"):
+        (config.state_dir / name).write_text("x")
+    sub = config.state_dir / "backups"
+    sub.mkdir(exist_ok=True)
+    (sub / f"nested.json.corrupt-{int(NOW)}").write_text("x")  # only the state folder itself is listed
+    assert keys(config) == []
+
+
+def test_a_file_set_aside_by_the_reader_is_found(tmp_path):
+    config = make_config(tmp_path)
+    now = time.time()
+    healthy(tmp_path, config, now=now)
+    (config.state_dir / "proactive.json").write_text("{broken")
+    assert read_private_json(config.state_dir, "proactive.json", 1024, 1, set_aside=True) is None
+    found = findings(config, now=now + 5, fetch=lambda url: True)
+    assert [f.key for f in found] == ["aside"] and "proactive.json" in found[0].text
+
+
+def test_the_aside_notice_goes_out_once_and_its_end_is_announced(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    aside(config, "proactive.json", NOW - 7 * 86400 + 1800)  # leaves the window half an hour after NOW
+    notifier = FakeNotifier()
+    code, text = run_check(config, now=NOW, notifier=notifier, fetch=lambda url: True)
+    assert code == 0 and text.startswith("Personal agent needs a look: state file set aside as unusable: proactive.json (latest 6 days ago)")
+    beat(config.state_dir, now=NOW + 290)
+    assert run_check(config, now=NOW + 300, notifier=notifier, fetch=lambda url: True) == (0, None)
+    beat(config.state_dir, now=NOW + 3570)
+    code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
+    assert text == "Personal agent is fine again (was: set-aside state files; 60 min)"
     assert len(notifier.sent) == 2
 
 
