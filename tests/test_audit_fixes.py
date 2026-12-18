@@ -17,7 +17,7 @@ from personal_agent.server import Agent
 from personal_agent.statefiles import append_capped_line
 from personal_agent.telephony import FakeProvider
 from personal_agent.watch import beat, findings
-from personal_agent.web.events import EventHub
+from personal_agent.web.events import MAX_STREAMS_PER_PERSON, EventHub
 
 CRITICAL = Event(key="disk", severity="critical", summary="disk full")
 root = pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions")
@@ -125,12 +125,14 @@ def test_an_old_probe_is_reported(tmp_path):
 # --- F14: live streams per person -----------------------------------------------------------------------------
 
 def test_one_person_cannot_take_every_live_stream():
-    hub = EventHub(max_streams=3)
-    assert hub.open_stream("anna") and hub.open_stream("anna")
-    assert not hub.open_stream("anna")  # at most two per person
-    assert hub.open_stream("marco") and not hub.open_stream("marco2")  # the global limit still holds
+    hub = EventHub(max_streams=MAX_STREAMS_PER_PERSON + 2)
+    for _ in range(MAX_STREAMS_PER_PERSON):
+        assert hub.open_stream("anna")
+    assert not hub.open_stream("anna")  # the per-person limit (C3-02: 4, not 2)
+    assert hub.open_stream("marco") and hub.open_stream("marco2")  # the others keep their slots
+    assert not hub.open_stream("marco3")  # the global limit still holds
     hub.close_stream("anna")
-    assert hub.open_stream("marco2")
+    assert hub.open_stream("marco3")
 
 
 # --- T-01 / M-N3: a compact IBAN reaches the payment guard -----------------------------------------------------

@@ -193,7 +193,7 @@
           </ul>
         </section>
       {/if}
-      <p class="small live-note">{live === 'on' ? 'Live verbunden, neue Freigaben erscheinen sofort.' : live === 'off' ? 'Live-Verbindung getrennt. Die Liste lädt beim Zurückkehren neu.' : 'Verbindung wird aufgebaut.'}</p>
+      <p class="small live-note">{live === 'on' ? 'Live verbunden, neue Freigaben erscheinen sofort.' : live === 'off' ? 'Live-Verbindung getrennt, sie wird neu aufgebaut. Die Liste lädt dann selbst neu.' : 'Verbindung wird aufgebaut.'}</p>
     {/if}
   {/if}
 </div>

@@ -36,6 +36,23 @@ def test_streams_are_limited():
     assert hub.open_stream()
 
 
+def test_one_person_has_a_limit_and_the_others_keep_their_slots():
+    """C3-02: the app shares one stream per tab, so a person may hold a few, but never every slot."""
+    hub = EventHub()
+    for _ in range(live.MAX_STREAMS_PER_PERSON):
+        assert hub.open_stream("marco")
+    assert not hub.open_stream("marco")  # the person's own limit, long before MAX_STREAMS
+    assert hub.open_stream("marina")  # another person is not locked out
+    hub.close_stream("marco")
+    assert hub.open_stream("marco")  # a closed stream frees a slot at once
+
+
+def test_a_person_may_hold_more_than_two_streams():
+    """C3-02: a second tab plus a screen whose old stream is still closing must not meet a 503."""
+    assert live.MAX_STREAMS_PER_PERSON >= 3
+    assert live.MAX_STREAMS_PER_PERSON < live.MAX_STREAMS  # one person can never take every slot
+
+
 def _stream(base, session, last_id=None):
     host, port = base[len("http://"):].split(":")
     conn = http.client.HTTPConnection(host, int(port), timeout=5)

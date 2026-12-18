@@ -1,6 +1,7 @@
 <script>
   import { api, ApiError, explain } from '../lib/api.js';
   import { session, signedOut } from '../lib/session.svelte.js';
+  import { listen } from '../lib/live.js';
   import { setOrbState, setPaused, prefersReducedMotion } from '../lib/orb.js';
   import OrbStage from '../layout/OrbStage.svelte';
   import OpenPoints from '../components/OpenPoints.svelte';
@@ -186,13 +187,10 @@
 
   $effect(() => {
     refresh();
-    const source = new EventSource('/api/events');
-    source.onopen = () => { live = 'on'; };
-    source.onerror = () => { live = source.readyState === EventSource.CLOSED ? 'off' : 'connecting'; };
-    for (const kind of ['approval.new', 'approval.resolved', 'reset']) source.addEventListener(kind, () => { loadToday(); loadApprovals(); });
+    const stop = listen(['approval.new', 'approval.resolved', 'reset'], () => { loadToday(); loadApprovals(); }, (s) => { live = s; });
     const visible = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange', visible);
-    return () => { source.close(); document.removeEventListener('visibilitychange', visible); };
+    return () => { stop(); document.removeEventListener('visibilitychange', visible); };
   });
 
   $effect(() => { setOrbState(load === 'loading' ? 'think' : 'idle'); });
@@ -207,7 +205,7 @@
   const stateSub = $derived(
     load === 'error' ? 'Die Übersicht lässt sich gerade nicht laden.'
       : live === 'on' ? 'Live verbunden, Änderungen erscheinen sofort.'
-        : live === 'off' ? 'Live-Verbindung getrennt. Die Seite lädt beim Zurückkehren neu.' : 'Verbindung wird aufgebaut.',
+        : live === 'off' ? 'Live-Verbindung getrennt, sie wird neu aufgebaut. Die Seite lädt dann selbst neu.' : 'Verbindung wird aufgebaut.',
   );
 </script>
 

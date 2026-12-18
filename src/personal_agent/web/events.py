@@ -19,7 +19,9 @@ import threading
 
 RING = 200
 MAX_STREAMS = 8
-MAX_STREAMS_PER_PERSON = 2  # one person cannot take every live slot (audit F14)
+# One person cannot take every live slot (audit F14). 4 and not 2: the app now shares one stream per tab,
+# and a second tab or the old stream of a screen that is still closing must not lock the person out (C3-02).
+MAX_STREAMS_PER_PERSON = 4
 HEARTBEAT_S = 15.0
 MAX_STREAM_S = 30 * 60
 
