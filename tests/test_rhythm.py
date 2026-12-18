@@ -116,6 +116,20 @@ def test_slot_is_sent_once_and_survives_a_restart(env):
     assert restarted.tick() == [] and notifier2.sent == []
 
 
+def test_a_failed_marker_write_does_not_resend_the_slot_in_this_process(env, monkeypatch, caplog):
+    # C4-03: when the marker cannot be written, the slot must still not go out again on every 30 s tick
+    monkeypatch.setattr("personal_agent.statefiles.write_private_json", lambda *a, **k: False)
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30", PA_BRIEF_TIME="07:30")
+    with caplog.at_level("ERROR"):
+        assert sched.tick() == ["midday"]
+    assert "state not persisted" in caplog.text
+    for _ in range(5):
+        clock.now += 30
+        assert sched.tick() == []
+    assert len(notifier.sent) == 1
+
+
 def test_slot_outside_the_grace_window_is_skipped(env):
     clock = Clock(ts(29, 14, 0))
     sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30")

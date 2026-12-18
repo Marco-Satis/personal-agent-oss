@@ -199,6 +199,9 @@ class RhythmScheduler:
         self.clock = clock
         self._notifier = notifier
         self._snapshot = snapshot
+        # Slots marked by this process. Newer than the file when its last write failed (C4-03): without this the
+        # slot would stay due and go out again on every 30 s tick until the grace window ends.
+        self._marked: dict[str, dict] = {}
 
     @property
     def active(self) -> bool:
@@ -207,10 +210,14 @@ class RhythmScheduler:
 
     def _state(self) -> dict:
         data = read_private_json(self.config.state_dir, STATE_FILE, 16 * 1024, STATE_VERSION) or {}
-        return {"version": STATE_VERSION, "sent": dict(data.get("sent") or {})}
+        sent = dict(data.get("sent") or {})
+        sent.update(self._marked)
+        return {"version": STATE_VERSION, "sent": sent}
 
     def _mark(self, state: dict, slot: str, key: str, now: float) -> None:
-        state["sent"][slot] = {"key": key, "at": now}
+        entry = {"key": key, "at": now}
+        state["sent"][slot] = entry
+        self._marked[slot] = entry
         Path(self.config.state_dir).mkdir(parents=True, exist_ok=True)
         persist_or_warn(Path(self.config.state_dir), STATE_FILE, state,
                         what="rhythm slot marker is not kept: the same update may be sent again after a restart")
