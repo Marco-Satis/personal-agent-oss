@@ -190,3 +190,117 @@ def test_two_silent_ports_share_one_wait(tmp_path, monkeypatch):
     asked.clear()
     found = findings(config, now=NOW, fetch=lambda url: asked.append(url) or "8788" not in url, sleep=waits.append)
     assert [f.key for f in found] == ["web"] and len(asked) == 3  # the answering port is not asked again
+
+
+# --- C4-16: jobs that silently stopped (brief, rhythm updates, daily metrics line) ---------------------------------
+
+
+def mark_brief(config, at):
+    from personal_agent.brief import save_state
+
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    assert save_state(config, {"date": "2026-11-30", "status": "sent", "attempts": 1, "last_attempt_at": at,
+                               "last_brief_at": at, "sent_by": "schedule"})
+
+
+def mark_rhythm(config, **slots):
+    from personal_agent.statefiles import write_private_json
+
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    sent = {slot: {"key": f"{slot}:2026-11-30", "at": at} for slot, at in slots.items()}
+    assert write_private_json(config.state_dir, "rhythm.json", {"version": 1, "sent": sent}, prefix=".rhythm-")
+
+
+def mark_metrics(config, at):
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    line = json.dumps({"ts": int(at), "day": "2026-11-29", "instance": "default"})
+    (config.state_dir / "metrics.jsonl").write_text(line + "\n")
+
+
+def keys(config, now=NOW):
+    return [f.key for f in findings(config, now=now, fetch=lambda url: True)]
+
+
+def test_a_brief_that_stopped_is_named_once_it_has_run(tmp_path):
+    config = make_config(tmp_path, brief_time=(7, 45))
+    healthy(tmp_path, config)
+    assert keys(config) == []  # switched on, but no brief yet: a fresh install is no trouble
+    mark_brief(config, NOW - 20 * 3600)
+    assert keys(config) == []
+    mark_brief(config, NOW - 40 * 3600)
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [("brief", "last brief is 40 h old")]
+    mark_brief(config, NOW - 5 * 86400)
+    assert findings(config, now=NOW, fetch=lambda url: True)[0].text == "last brief is 5 days old"
+
+
+def test_a_brief_that_is_switched_off_or_unreadable_is_no_trouble(tmp_path):
+    off = make_config(tmp_path)
+    healthy(tmp_path, off)
+    mark_brief(off, NOW - 10 * 86400)
+    assert keys(off) == []  # no PA_BRIEF_TIME: the old mark does not matter
+    on = make_config(tmp_path, brief_time=(7, 45))
+    (on.state_dir / "brief.json").write_text("{broken")
+    assert keys(on) == []  # a broken mark is the brief's own business, not an alarm here
+
+
+def test_rhythm_updates_are_checked_per_switched_on_slot(tmp_path):
+    config = make_config(tmp_path, rhythm_midday=(12, 0), rhythm_evening=(18, 0), rhythm_weekly=(4, 16, 30))
+    healthy(tmp_path, config)
+    assert keys(config) == []  # nothing sent yet
+    mark_rhythm(config, midday=NOW - 40 * 3600, evening=NOW - 10 * 3600, weekly=NOW - 9 * 86400)
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [("rhythm", "rhythm updates stopped: midday 40 h, weekly 9 days")]
+    mark_rhythm(config, midday=NOW - 20 * 3600, evening=NOW - 10 * 3600, weekly=NOW - 6 * 86400)
+    assert keys(config) == []
+
+
+def test_a_rhythm_slot_that_is_off_or_a_broken_mark_is_ignored(tmp_path):
+    config = make_config(tmp_path, rhythm_evening=(18, 0))
+    healthy(tmp_path, config)
+    mark_rhythm(config, midday=NOW - 30 * 86400)  # midday is not switched on
+    assert keys(config) == []
+    (config.state_dir / "rhythm.json").write_text("{broken")
+    assert keys(config) == []
+    mark_rhythm(config, evening="yesterday")
+    assert keys(config) == []
+
+
+def test_a_stale_metrics_line_is_named_only_once_one_exists(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    assert keys(config) == []
+    mark_metrics(config, NOW - 20 * 3600)
+    assert keys(config) == []
+    mark_metrics(config, NOW - 3 * 86400)
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [("metrics", "daily metrics line is 3 days old")]
+
+
+def test_job_findings_come_last_in_a_fixed_order_without_paths(tmp_path):
+    config = make_config(tmp_path, language="de", brief_time=(7, 45), rhythm_midday=(12, 0))
+    healthy(tmp_path, config, now=NOW - 40 * 3600)
+    mark_brief(config, NOW - 40 * 3600)
+    mark_rhythm(config, midday=NOW - 40 * 3600)
+    mark_metrics(config, NOW - 40 * 3600)
+    found = findings(config, now=NOW, fetch=lambda url: False)
+    assert [f.key for f in found] == ["health", "alive", "backup", "brief", "rhythm", "metrics"]
+    assert all(key in watch.ORDER for key in (f.key for f in found))
+    text = " ".join(f.text for f in found)
+    assert "Mittag 40 h" in text and "letzter Brief ist 40 h alt" in text and str(tmp_path) not in text
+
+
+def test_a_stopped_brief_is_one_notice_and_the_return_is_announced(tmp_path):
+    config = make_config(tmp_path, brief_time=(7, 45))
+    healthy(tmp_path, config)
+    mark_brief(config, NOW - 40 * 3600)
+    notifier = FakeNotifier()
+    code, text = run_check(config, now=NOW, notifier=notifier, fetch=lambda url: True)
+    assert code == 0 and text == "Personal agent needs a look: last brief is 40 h old"
+    beat(config.state_dir, now=NOW + 290)
+    assert run_check(config, now=NOW + 300, notifier=notifier, fetch=lambda url: True) == (0, None)
+    mark_brief(config, NOW + 600)
+    beat(config.state_dir, now=NOW + 3570)
+    code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
+    assert text == "Personal agent is fine again (was: brief; 60 min)"
+    assert len(notifier.sent) == 2

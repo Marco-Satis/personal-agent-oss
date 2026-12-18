@@ -7,7 +7,9 @@ A service cannot report its own death, so there are two parts:
   stops beating.
 - `run_check` (`personal-agent watch check`, every 5 minutes from cron or a timer) looks at /healthz
   on the local port (and the web port when PA_WEB=on), the age of alive.json, the age of the newest
-  backup and the last restore probe. It sends an alert only when the state changes (fine -> trouble,
+  backup and the last restore probe, and, once a job has left a mark, the age of the last morning
+  brief, of the rhythm updates and of the daily metrics line (C4-16: a job that silently stopped
+  must not wait for Marco to miss its message). It sends an alert only when the state changes (fine -> trouble,
   trouble -> other trouble, trouble -> fine) and at most one reminder every 6 hours. The state lives
   in state/watch.json.
 
@@ -47,7 +49,11 @@ REMIND_S = 6 * 3600
 PROBE_MAX_DAYS = 8  # the restore probe runs weekly
 HTTP_TIMEOUT_S = 5.0
 HEALTH_RETRY_S = 10.0  # silent ports are asked once more after one shared wait (restart ~4 s; unit limit 60 s)
-ORDER = ("health", "web", "alive", "backup", "probe")
+BRIEF_MAX_H = 36.0  # the brief is daily: a day and a half without a new one is a stopped job
+RHYTHM_DAILY_MAX_H = 36.0  # midday and evening updates are daily
+RHYTHM_WEEKLY_MAX_H = 8 * 24.0  # the weekly review comes once a week
+METRICS_MAX_H = 36.0  # one metrics line per day (metrics.SNAPSHOT_HOUR)
+ORDER = ("health", "web", "alive", "backup", "probe", "brief", "rhythm", "metrics")
 
 TEXTS = {
     "en": {
@@ -63,8 +69,14 @@ TEXTS = {
         "backup_unknown": "newest backup has no recorded check",
         "probe": "last restore test failed",
         "probe_old": "last restore test is {days} days old",
+        "brief": "last brief is {age} old",
+        "rhythm": "rhythm updates stopped: {items}",
+        "metrics": "daily metrics line is {age} old",
+        "slot_midday": "midday", "slot_evening": "evening", "slot_weekly": "weekly",
+        "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
         "label_backup": "backup age", "label_probe": "restore test",
+        "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
     },
     "de": {
         "trouble": "Personal Agent braucht einen Blick: {items}",
@@ -79,8 +91,14 @@ TEXTS = {
         "backup_unknown": "neueste Sicherung hat kein Prüfergebnis",
         "probe": "letzte Wiederherstellungsprobe fehlgeschlagen",
         "probe_old": "letzte Wiederherstellungsprobe ist {days} Tage alt",
+        "brief": "letzter Brief ist {age} alt",
+        "rhythm": "Rhythmus-Meldungen sind ausgeblieben: {items}",
+        "metrics": "Tageszeile der Messwerte ist {age} alt",
+        "slot_midday": "Mittag", "slot_evening": "Abend", "slot_weekly": "Woche",
+        "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
         "label_backup": "Alter der Sicherung", "label_probe": "Wiederherstellungsprobe",
+        "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
     },
 }
 
@@ -200,6 +218,58 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
             found.append(Finding("probe", t["probe"]))
         elif now - probe["time"] > PROBE_MAX_DAYS * 86400:  # the weekly probe stopped running (audit F11)
             found.append(Finding("probe", t["probe_old"].format(days=int((now - probe["time"]) // 86400))))
+    found.extend(_job_findings(config, now, t))
+    return found
+
+
+def _age(seconds: float, t: dict) -> str:
+    hours = int(seconds // 3600)
+    return t["age_d"].format(n=hours // 24) if hours >= 48 else t["age_h"].format(n=hours)
+
+
+def _stamp(value: object) -> float | None:
+    """A usable time stamp from a state file, else None (a missing or broken mark is no trouble here)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        return None
+    return float(value)
+
+
+def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:
+    """Jobs that ought to have run lately: the morning brief, the rhythm updates, the daily metrics line.
+
+    Same rule as the restore probe: only a job that is switched on and has left a mark can be late, so a fresh
+    install or an unconfigured job is no trouble. A rhythm slot is marked before it is sent, so this sees a stopped
+    scheduler, not a failed delivery. Texts carry fixed words and ages only, never paths or contents.
+    """
+    found: list[Finding] = []
+    if config.brief_time is not None:
+        from .brief import load_state
+
+        state, _corrupt = load_state(config)
+        last = _stamp(state.get("last_brief_at")) if state else None
+        if last is not None and now - last > BRIEF_MAX_H * 3600:
+            found.append(Finding("brief", t["brief"].format(age=_age(now - last, t))))
+    slots = [(slot, limit) for slot, on, limit in (
+        ("midday", config.rhythm_midday, RHYTHM_DAILY_MAX_H), ("evening", config.rhythm_evening, RHYTHM_DAILY_MAX_H),
+        ("weekly", config.rhythm_weekly, RHYTHM_WEEKLY_MAX_H)) if on]
+    if slots:
+        from .rhythm import STATE_FILE, STATE_VERSION
+
+        sent = (read_private_json(Path(config.state_dir), STATE_FILE, 16 * 1024, STATE_VERSION) or {}).get("sent")
+        late = []
+        for slot, limit_h in slots:
+            entry = sent.get(slot) if isinstance(sent, dict) else None
+            at = _stamp(entry.get("at")) if isinstance(entry, dict) else None
+            if at is not None and now - at > limit_h * 3600:
+                late.append(f"{t['slot_' + slot]} {_age(now - at, t)}")
+        if late:
+            found.append(Finding("rhythm", t["rhythm"].format(items=", ".join(late))))
+    from .metrics import read_metrics
+
+    newest = read_metrics(config.state_dir, 1)
+    stamp = _stamp(newest[-1].get("ts")) if newest else None
+    if stamp is not None and now - stamp > METRICS_MAX_H * 3600:
+        found.append(Finding("metrics", t["metrics"].format(age=_age(now - stamp, t))))
     return found
 
 
