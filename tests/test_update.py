@@ -48,6 +48,7 @@ class World:
         self.calls: list[str] = []
         self.serve_ok, self.backup_ok, self.real_backup = serve_ok, backup_ok, real_backup
         self.restarts = 0
+        self.old_schema: int | None = None  # what the old code answers when asked how many focus.db migrations it knows
         self.entry_by_unit: dict[str, Entry] = {}
 
     def clock(self) -> float:
@@ -75,6 +76,9 @@ class World:
                     (run / "alive.json").write_text(json.dumps({"version": 1, "time": int(self.now) + 1, "pid": 1,
                                                                 "agent": "0.1.0", "build": describe}))
             return 0, ""
+        if argv[1] == "-c":  # the schema probe run by the code that is checked out
+            self.calls.append("schema-probe")
+            return (1, "no answer") if self.old_schema is None else (0, f"{self.old_schema}\n")
         assert argv[1:4] == ["-m", "personal_agent", "backup"]
         self.calls.append("backup")
         if self.real_backup:
@@ -218,6 +222,83 @@ def test_rollback_succeeds_when_the_old_code_answers(tmp_path):
     text = "\n".join(out)
     assert "old code is back and alive" in text and "  -> rolled-back" in out
     assert git(entry.repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
+
+def broken_new_build(world: World, entry: Entry) -> None:
+    """The new build starts but reports a wrong build, so the update must roll back; the old code then answers."""
+    real = world.runner
+
+    def runner(argv, env, timeout):  # noqa: ANN001
+        code, out = real(argv, env, timeout)
+        if list(argv)[2:3] == ["restart"] and world.restarts == 1:
+            path = entry.state / "run" / "alive.json"
+            data = json.loads(path.read_text())
+            data["build"] = "something-else"
+            path.write_text(json.dumps(data))
+        return code, out
+
+    world.runner = runner
+
+
+def write_focus_schema(entry: Entry, version: int) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(entry.state / "focus.db")
+    conn.execute(f"PRAGMA user_version = {version}")
+    conn.close()
+
+
+def test_rollback_that_leaves_a_state_the_old_code_cannot_read_is_a_failure(tmp_path):
+    """C4-19: the new code migrated focus.db; the old code is alive but would refuse the database."""
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    broken_new_build(world, entry)
+    world.old_schema = 3
+    write_focus_schema(entry, 4)
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False
+    text = "\n".join(out)
+    assert "  -> failed" in out and "rolled-back" not in text
+    assert "STATE TOO NEW FOR THE OLD CODE" in text and "schema 4" in text and "knows 3" in text
+    assert "old code is back and alive" not in text
+    assert "Restore it now:" in text and "backup restore --archive" in text
+    assert "schema-probe" in world.calls
+
+
+def test_rollback_with_a_state_the_old_code_can_read_stays_a_success(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    broken_new_build(world, entry)
+    world.old_schema = 4
+    write_focus_schema(entry, 4)  # same schema as the old code: nothing was migrated
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False
+    text = "\n".join(out)
+    assert "old code is back and alive" in text and "  -> rolled-back" in out
+    assert "TOO NEW" not in text and "Only if the old code cannot read it:" in text
+
+
+def test_rollback_says_so_when_the_old_code_cannot_be_asked(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    broken_new_build(world, entry)
+    world.old_schema = None  # the probe fails
+    write_focus_schema(entry, 9)
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False
+    text = "\n".join(out)
+    assert "could not ask the old code which focus.db schema it reads" in text
+    assert "  -> rolled-back" in out  # unknown is not proof of damage; the operator is told to check
+
+
+def test_a_state_without_a_database_needs_no_schema_probe(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    broken_new_build(world, entry)
+    updater, out = world.updater(run=True, wait_s=10)
+    updater.update_all([entry])
+    assert "schema-probe" not in world.calls
+    assert not (entry.state / "focus.db").exists()  # reading the schema never creates the file
 
 
 def test_the_trial_instance_decides_and_the_others_stay_untouched(tmp_path):

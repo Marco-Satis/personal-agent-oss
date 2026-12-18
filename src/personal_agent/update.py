@@ -10,7 +10,9 @@ is fetched). With `--run` it works through the instances of a list file, one aft
 5. on any failure puts the code back on the old commit, restarts and checks again.
 
 The state is never rolled back automatically: the new code may have written to it, and a restore would lose
-everything written since the backup. The output prints the exact restore commands instead.
+everything written since the backup. The output prints the exact restore commands instead. One check is made
+before the rollback is called a success: if the new code migrated focus.db to a schema the old code does not
+know, the old code would refuse it, so the run ends as failed and says to restore the backup now.
 
 The first entry of the list is the trial instance; if it fails, no further instance is touched. Everything is
 stdlib; git and systemctl are called with argument lists (no shell) through one injectable runner.
@@ -22,6 +24,7 @@ import fcntl
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -29,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from .focus import DB_FILE
 from .instance_lock import is_locked
 from .mailconfig import check_instance
 from .watch import ALIVE_MAX_S, read_alive
@@ -41,6 +45,7 @@ POLL_S = 2.0
 GIT_TIMEOUT_S = 120.0
 BACKUP_TIMEOUT_S = 1800.0
 LIST_ENV = "PA_UPDATE_INSTANCES"
+SCHEMA_PROBE = "from personal_agent.focus import MIGRATIONS; print(len(MIGRATIONS))"
 
 Runner = Callable[[Sequence[str], "Mapping[str, str] | None", float], "tuple[int, str]"]
 
@@ -263,6 +268,18 @@ class Updater:
                 return False
             self._sleep(POLL_S)
 
+    def _old_code_schema(self, entry: Entry) -> int | None:
+        """How many focus.db migrations the code now checked out in the instance's repo knows; None if it cannot say."""
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        env["PYTHONPATH"] = str(entry.repo / "src")
+        code, out = self._cmd([sys.executable, "-c", SCHEMA_PROBE], 60.0, env)
+        if code != 0:
+            return None
+        try:
+            return int(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+
     def _rollback(self, entry: Entry, res: Result, old: str, branch: str, old_build: str, archive: Path, why: str) -> Result:
         say = res.lines.append
         say(f"FAILED: {why}; putting the old code back")
@@ -271,10 +288,21 @@ class Updater:
         since = int(self._clock())
         restarted = back and self._ctl("restart", entry.unit)[0] == 0
         ok = restarted and self._healthy(entry, since, old_build, strict=False)
-        res.status = "rolled-back" if ok else "failed"
-        say("old code is back and alive" if ok else "ROLLBACK DID NOT SUCCEED: look at the unit and the checkout now")
+        # The old code may be alive but unable to read a state that the new code migrated (focus.db only goes forward).
+        state_schema = _state_schema(entry.state)
+        code_schema = self._old_code_schema(entry) if back and state_schema is not None else None
+        too_new = state_schema is not None and code_schema is not None and state_schema > code_schema
+        res.status = "rolled-back" if ok and not too_new else "failed"
+        if too_new:
+            say(f"STATE TOO NEW FOR THE OLD CODE: focus.db is at schema {state_schema}, the old code knows {code_schema} "
+                "and will refuse it; restore the backup now")
+        else:
+            say("old code is back and alive" if ok else "ROLLBACK DID NOT SUCCEED: look at the unit and the checkout now")
+            if back and state_schema is not None and code_schema is None:
+                say("could not ask the old code which focus.db schema it reads; check that it opens the state")
         failed_dir = f"{entry.state}.failed-{int(self._clock())}"
-        say("the state was NOT rolled back (the new code may have written to it). Only if the old code cannot read it:")
+        say("the state was NOT rolled back automatically (the new code may have written to it). "
+            + ("Restore it now:" if too_new else "Only if the old code cannot read it:"))
         for line in (f"systemctl --user stop {shlex.quote(entry.unit)}",
                      f"mv {shlex.quote(str(entry.state))} {shlex.quote(failed_dir)}",
                      f"PA_STATE_DIR={shlex.quote(str(entry.state))} PYTHONPATH={shlex.quote(str(entry.repo / 'src'))} python3 -m personal_agent "
@@ -308,6 +336,20 @@ class Updater:
                 if self.run:
                     break
         return ok
+
+
+def _state_schema(state: Path) -> int | None:
+    """focus.db schema version of a state folder, read only (never migrates, never creates); None without a database."""
+    try:
+        conn = sqlite3.connect(f"{(state / DB_FILE).as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    finally:
+        conn.close()
 
 
 def _repo_lock(repo: Path) -> int | None:
