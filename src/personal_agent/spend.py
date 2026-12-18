@@ -13,7 +13,8 @@ cost per calendar day and month (local time) in state_dir/spend.json, written
 atomically under an flock, because chat, serve, briefs and helpers share it.
 
 A turn is refused before any model is called once the day or month cap is reached. The
-cap can be overrun by at most one turn: the cost is only known when the turn ends. A turn
+cap can be overrun by the turns that run at the same time: the cost is only known when a
+turn ends, and the check before a turn does not reserve anything (review C1-03). A turn
 that ends without a cost figure (deadline, crash, stop by a tripwire; bridge.py limits a turn
 in api mode to 15 minutes and 40 steps) is booked with a flat amount, record_aborted
 (Tiefen-Audit T-07, T-08). A ledger
@@ -69,9 +70,12 @@ class SpendGuard:
         cap_month_usd: float,
         state_dir: Path,
         clock: Callable[[], float] = time.time,
-        on_threshold: Callable[[int, dict], None] | None = None,
+        on_threshold: Callable[[int, dict], bool | None] | None = None,
         aborted_usd: float = ABORTED_TURN_USD,
     ) -> None:
+        """on_threshold(percent, ledger) reports a month threshold. It returns False (or raises) when the notice
+        reached nobody: the threshold then counts as not reported and fires again with the next booking
+        (review ML-02, 17.12.2026). None or True means delivered."""
         self.cap_day = cap_day_usd
         self.cap_month = cap_month_usd
         self.aborted_usd = aborted_usd
@@ -156,12 +160,38 @@ class SpendGuard:
                     self._paid_reason = UNSAVED
             finally:
                 os.close(fd)  # also releases the flock
+        if self.on_threshold is None:
+            return
+        undelivered: list[int] = []
         for percent, snapshot in warnings:
-            if self.on_threshold is not None:
-                try:
-                    self.on_threshold(percent, snapshot)
-                except Exception:  # a failing notice must never break the turn
-                    log.warning("spend notice failed")
+            try:
+                delivered = self.on_threshold(percent, snapshot)
+            except Exception:  # a failing notice must never break the turn
+                log.warning("spend notice failed")
+                delivered = False
+            if delivered is False:
+                undelivered.append(percent)
+        if undelivered:
+            self._unwarn(undelivered)
+
+    def _unwarn(self, percents: list[int]) -> None:
+        """Take thresholds whose notice reached nobody out of the ledger again, so the next booking repeats them.
+        Reloads under the flock: bookings of other processes since the first write stay."""
+        month = self._periods()[1]
+        with self._lock:
+            fd = os.open(self.state_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                ledger = self._load()
+                if ledger is None or ledger["month"] != month:
+                    return
+                kept = [p for p in ledger["warned"] if p not in percents]
+                if kept != ledger["warned"]:
+                    ledger["warned"] = kept
+                    if not write_private_json(self.state_dir, LEDGER_FILE, ledger):
+                        log.warning("spend: could not reopen the threshold notice; it stays marked as sent")
+            finally:
+                os.close(fd)
 
     # --- QuotaGuard interface -------------------------------------------------------------
 
@@ -201,14 +231,15 @@ class SpendGuard:
 def make_guard(config: "Config") -> QuotaGuard | SpendGuard:
     """The usage guard for the installation's access mode (a fresh one sees other processes' usage)."""
     if config.access_mode == "api":
-        def notify(percent: int, ledger: dict) -> None:
+        def notify(percent: int, ledger: dict) -> bool:
             from .notify import Notifier, spend_notice  # lazy: notify imports much of the package
 
-            Notifier.from_config(config, run_thread=False).send_now(
+            # strict: a route whose channel is down reads False, so the threshold is reported again later
+            return Notifier.from_config(config, run_thread=False).send_now(
                 "alert",
                 spend_notice(percent, ledger["day_usd"], config.spend_cap_day_usd,
                              ledger["month_usd"], config.spend_cap_month_usd, config.language),
-                key=f"spend-{percent}")
+                key=f"spend-{percent}", strict=True)
 
         return SpendGuard(config.spend_cap_day_usd, config.spend_cap_month_usd, config.state_dir,
                           on_threshold=notify)

@@ -142,6 +142,73 @@ def test_failing_threshold_notice_does_not_break_the_turn(tmp_path):
     assert not g.check().ok
 
 
+def test_an_undelivered_threshold_notice_is_repeated_with_the_next_booking(tmp_path):
+    """Review ML-02: a threshold that reached nobody must not count as reported."""
+    seen = []
+    state = {"up": False}
+
+    def notice(percent, ledger):
+        seen.append(percent)
+        return state["up"]
+
+    g = guard(tmp_path, day=100.0, month=10.0, on_threshold=notice)
+    s = Session()
+    g.record_cost(s, 6.0)                   # 60 %: 50 fires, nobody took it
+    assert seen == [50]
+    assert json.loads((tmp_path / LEDGER_FILE).read_text())["warned"] == []
+    g.record_cost(s, 6.5)                   # next booking repeats it
+    assert seen == [50, 50]
+    state["up"] = True
+    g.record_cost(s, 7.0)                   # delivered now
+    g.record_cost(s, 7.5)                   # and not again
+    assert seen == [50, 50, 50]
+    assert json.loads((tmp_path / LEDGER_FILE).read_text())["warned"] == [50]
+
+
+def test_a_raising_threshold_notice_is_repeated_too(tmp_path):
+    calls = []
+
+    def boom(percent, ledger):
+        calls.append(percent)
+        raise RuntimeError("no channel")
+
+    g = guard(tmp_path, day=100.0, month=10.0, on_threshold=boom)
+    s = Session()
+    g.record_cost(s, 6.0)
+    g.record_cost(s, 6.1)
+    assert calls == [50, 50]
+
+
+def test_only_the_undelivered_threshold_is_reopened(tmp_path):
+    """50 and 80 fire together; 50 is taken, 80 is not: 50 stays reported, 80 comes back."""
+    seen = []
+
+    def notice(percent, ledger):
+        seen.append(percent)
+        return percent == 50
+
+    g = guard(tmp_path, day=100.0, month=10.0, on_threshold=notice)
+    g.record_cost(Session(), 9.0)
+    assert seen == [50, 80]
+    assert json.loads((tmp_path / LEDGER_FILE).read_text())["warned"] == [50]
+    g.record_cost(Session(), 0.1)
+    assert seen == [50, 80, 80]
+
+
+def test_reopening_keeps_bookings_of_the_notice_window(tmp_path):
+    """The reopen reloads the ledger: a booking made while the notice was being sent is not lost."""
+    other = guard(tmp_path, day=100.0, month=10.0)
+
+    def notice(percent, ledger):
+        other.record_cost(Session(), 1.0)   # another process books during the delivery
+        return False
+
+    g = guard(tmp_path, day=100.0, month=10.0, on_threshold=notice)
+    g.record_cost(Session(), 6.0)
+    data = json.loads((tmp_path / LEDGER_FILE).read_text())
+    assert data["month_usd"] == pytest.approx(7.0) and data["warned"] == []
+
+
 def test_reset_never_lifts_the_cap(tmp_path):
     g = guard(tmp_path, day=1.0)
     g.record_cost(Session(), 1.0)
@@ -302,8 +369,8 @@ def test_factory_guard_sends_threshold_notices(env, monkeypatch):
         def from_config(cls, config, **kw):
             return cls()
 
-        def send_now(self, kind, build, key=None, exclude=()):
-            sent.append((kind, build(None), key))
+        def send_now(self, kind, build, key=None, exclude=(), need_all=True, strict=False):
+            sent.append((kind, build(None), key, strict))
             return True
 
     import personal_agent.notify as notify
@@ -315,3 +382,4 @@ def test_factory_guard_sends_threshold_notices(env, monkeypatch):
     g = make_guard(Config.from_env())
     g.record_cost(Session(), 1.2)
     assert sent and sent[0][0] == "alert" and "50 %" in sent[0][1] and sent[0][2] == "spend-50"
+    assert sent[0][3] is True  # strict: a channel that is down must read as not delivered (ML-02)

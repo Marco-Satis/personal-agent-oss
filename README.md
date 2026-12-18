@@ -84,7 +84,7 @@ Each installation uses **exactly one access path** (`PA_ACCESS_MODE`):
 
 Setting both credentials in `api` mode is a configuration error. A subscription login is for your own
 use; anything you run for a business or for other people needs an API key under Anthropic's commercial
-terms. Also set a workspace spend limit in the Claude Console: the guard can overrun its cap by one turn,
+terms. Also set a workspace spend limit in the Claude Console: the guard can overrun its cap by the turns that run at the same time,
 because a turn's cost is known only when it ends. To keep that turn bounded, every turn in `api` mode runs
 under a total limit of 15 minutes and `--max-turns 40`. A turn that ends without a cost figure (limit hit,
 crash, stopped by a safety check) is booked with a flat $0.50, so nothing stays outside the caps.
