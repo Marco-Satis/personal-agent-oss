@@ -336,12 +336,58 @@ def extract_backup(path: Path, dest: Path) -> int:
     return files
 
 
-def restore_backup(path: Path, dest: Path) -> tuple[int, bool]:
-    """Restore an archive as the state folder `dest` (the future PA_STATE_DIR): (files, archive has a vault).
+def _check_private(root: Path) -> None:
+    """Every restored folder is 0700 and every file 0600, all owned by this user; then `root` itself is 0700."""
+    me = os.getuid()
+    for current, dirs, names in os.walk(root):
+        for name in dirs:
+            info = os.lstat(Path(current, name))
+            if info.st_uid != me or stat.S_IMODE(info.st_mode) != 0o700:
+                raise BackupError("a restored folder is not private and owned by this user")
+        for name in names:
+            info = os.lstat(Path(current, name))
+            if info.st_uid != me or stat.S_IMODE(info.st_mode) != 0o600:
+                raise BackupError("a restored file is not private and owned by this user")
+    os.chmod(root, 0o700)
+
+
+def _device_of(path: Path) -> int:
+    """st_dev of the nearest existing folder at or above `path` (the disk a new folder would land on)."""
+    probe = path
+    while not probe.exists():
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    return os.stat(probe).st_dev
+
+
+def _check_vault_target(vault_dest: Path, dest: Path) -> Path:
+    """The vault target is judged before anything is unpacked: new or empty, private, apart from `dest`, same disk."""
+    vault_dest = Path(vault_dest).absolute()
+    if vault_dest.is_symlink() or (vault_dest.exists() and (not vault_dest.is_dir() or any(vault_dest.iterdir()))):
+        raise BackupError("the vault target folder must be new or empty")
+    if vault_dest.exists() and vault_dest.stat().st_uid != os.getuid():
+        raise BackupError("the vault target folder belongs to another user")
+    here, there = vault_dest.resolve(), dest.resolve()
+    if here == there or there in here.parents or here in there.parents:
+        raise BackupError("the vault target folder must lie apart from the state folder (neither inside the other)")
+    if _device_of(vault_dest) != _device_of(dest.parent):  # the work folder lies next to `dest`
+        raise BackupError("the vault target folder must be on the same disk as the state folder "
+                          "(the restore is a rename, so it stays atomic)")
+    return vault_dest
+
+
+def restore_backup(path: Path, dest: Path, vault_dest: Path | None = None) -> tuple[int, bool]:
+    """Restore an archive as the state folder `dest` (the future PA_STATE_DIR): (files, a vault was left behind).
 
     `dest` must be missing or empty and no running instance may hold it (S1 lock). The archive is unpacked
     into a hidden folder next to `dest` first, checked (owner, 0700/0600), then renamed onto `dest` in one
     step, so a failed restore leaves no half-filled state folder. Nothing is ever overwritten.
+
+    An archive can hold a vault kept apart from the state folder. Without `vault_dest` it is not restored
+    (the second value tells so; `extract_backup` can fetch it). With `vault_dest` (missing or empty, apart
+    from `dest`, same disk) it is restored the same way, after the state folder; the target is judged before
+    anything is unpacked. If only the vault step fails, the state folder is already in place: the error says so.
     """
     from .instance_lock import is_locked
 
@@ -352,26 +398,34 @@ def restore_backup(path: Path, dest: Path) -> tuple[int, bool]:
         raise BackupError("the target folder must be new or empty")
     if dest.exists() and dest.stat().st_uid != os.getuid():
         raise BackupError("the target folder belongs to another user")
+    if vault_dest is not None:
+        vault_dest = _check_vault_target(vault_dest, dest)
+        if "vault" not in verify_backup(path).roots:
+            raise BackupError("the archive holds no separate vault folder (it lives inside the state folder or is absent)")
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     work = Path(tempfile.mkdtemp(prefix=".restore-", dir=dest.parent))  # 0700, same disk: the rename is atomic
     try:
-        files = extract_backup(path, work)
-        state = work / "state"
+        extract_backup(path, work)
+        state, vault = work / "state", work / "vault"
         if not state.is_dir():
             raise BackupError("the archive holds no state directory")
-        me = os.getuid()
-        for current, dirs, names in os.walk(state):
-            for name in dirs:
-                info = os.lstat(Path(current, name))
-                if info.st_uid != me or stat.S_IMODE(info.st_mode) != 0o700:
-                    raise BackupError("a restored folder is not private and owned by this user")
-            for name in names:
-                info = os.lstat(Path(current, name))
-                if info.st_uid != me or stat.S_IMODE(info.st_mode) != 0o600:
-                    raise BackupError("a restored file is not private and owned by this user")
-        os.chmod(state, 0o700)
+        _check_private(state)
+        if vault_dest is not None and vault.is_dir():
+            _check_private(vault)  # also before the state folder moves: a bad vault must not leave a half restore
         os.replace(state, dest)  # onto a missing or empty folder; fails if an instance filled it meanwhile
-        return sum(1 for p in dest.rglob("*") if p.is_file()), (work / "vault").exists()
+        left_behind = vault.exists()
+        if vault_dest is not None and vault.is_dir():
+            try:
+                vault_dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.replace(vault, vault_dest)
+            except OSError as exc:
+                raise BackupError("the state folder is restored, but the vault could not be put in place "
+                                  f"({type(exc).__name__}); fetch it with `backup extract`") from exc
+            left_behind = False
+        count = sum(1 for p in dest.rglob("*") if p.is_file())
+        if vault_dest is not None and not left_behind:
+            count += sum(1 for p in vault_dest.rglob("*") if p.is_file())
+        return count, left_behind
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

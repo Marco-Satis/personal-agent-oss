@@ -788,13 +788,16 @@ def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
         from .backup import restore_backup
 
         try:
-            count, extra = restore_backup(path, args.to)
+            count, extra = restore_backup(path, args.to, args.vault_to)
         except (BackupError, OSError) as exc:
             print(f"restore failed: {exc}", file=sys.stderr)
             return 1
         print(f"{path.name}: {count} files restored into {args.to}")
+        if args.vault_to is not None:
+            print(f"the separate vault folder was restored into {args.vault_to}; set PA_VAULT_DIR to it")
         if extra:
-            print("note: the archive also holds a separate vault folder; it was not restored (use `backup extract`)")
+            print("note: the archive also holds a separate vault folder; it was not restored "
+                  "(add `--vault-to <folder>` or use `backup extract`)")
         print("to use it: set PA_STATE_DIR to this folder, run `claude setup-token`, start `serve`")
         return 0
     if args.backup_command == "extract":
@@ -1083,6 +1086,9 @@ def build_parser() -> argparse.ArgumentParser:
     restore = backup_sub.add_parser("restore", help="restore an archive as the state folder of an instance "
                                                     "(--to must be new or empty and not in use)")
     restore.add_argument("--to", type=Path, required=True, help="the future PA_STATE_DIR: missing or empty")
+    restore.add_argument("--vault-to", dest="vault_to", type=Path, default=None,
+                         help="also restore a separate vault folder of the archive here (missing or empty, "
+                              "apart from --to, same disk)")
     restore.add_argument("--archive", dest="path", default=None, help="archive (default: the newest)")
     probe = backup_sub.add_parser("probe", help="restore test: unpack beside the archive, check, remove again")
     probe.add_argument("--archive", dest="path", default=None, help="archive to probe (default: the newest)")

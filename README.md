@@ -1131,7 +1131,7 @@ personal-agent backup create            # pack state + vault, check the archive,
 personal-agent backup list
 personal-agent backup verify [ARCHIVE]  # read every file of an archive (default: the newest)
 personal-agent backup extract NEW_DIR [ARCHIVE]  # unpack into a new or empty folder
-personal-agent backup restore --to STATE_DIR [--archive ARCHIVE]  # restore as the state folder of an instance
+personal-agent backup restore --to STATE_DIR [--vault-to VAULT_DIR] [--archive ARCHIVE]  # restore as the state folder of an instance
 personal-agent backup probe [--archive ARCHIVE] [--max-age-h 30]  # restore test, see below
 ```
 
@@ -1149,8 +1149,11 @@ then reports that the newest backup has no recorded check. To restore,
 empty folder only (never over live data); then stop the agent, point `PA_STATE_DIR` at the `state/` folder
 in there and run `claude setup-token`. `personal-agent backup restore --to <folder>` does the move in one
 step: it unpacks beside the target, checks owner and modes and renames onto the target, which must be new or
-empty and not used by a running instance. `serve` takes a lock on its state folder, so a second instance on
-the same folder refuses to start, and it requires `PA_STATE_DIR` to be set explicitly.
+empty and not used by a running instance. If the vault lived outside the state folder, the archive holds it
+as a separate folder: `--vault-to <folder>` puts it back (new or empty, apart from `--to`, on the same disk;
+then point `PA_VAULT_DIR` at it). Without `--vault-to` the command restores the state only and says that a
+vault was left behind; `backup extract` still brings it out. `serve` takes a lock on its state folder, so a
+second instance on the same folder refuses to start, and it requires `PA_STATE_DIR` to be set explicitly.
 
 `backup probe` is the regular restore test (run it weekly): it unpacks the newest complete archive into a
 scratch folder beside it, checks the file count, 0600 on every file, every SQLite database

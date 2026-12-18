@@ -830,7 +830,9 @@ servers. Discord keeps counts by default.
 - Request bodies are capped at 8 KiB.
 - One state folder, one `serve`: the process holds an exclusive lock on `run/instance.lock` and requires
   `PA_STATE_DIR` to be set explicitly, so two instances never share accounts and sessions by accident.
-  `backup restore --to <folder>` moves an instance by restoring an archive into a new or empty, unused folder.
+  `backup restore --to <folder>` moves an instance by restoring an archive into a new or empty, unused folder;
+  a vault that lives outside the state folder comes back only with `--vault-to <folder>` (otherwise the command
+  says it was left behind).
 - Several instances on one host: `PA_INSTANCE` (process environment only, never editable in the app) names an
   instance. A single function (`mailconfig.worker_paths`) derives its hardened mail worker's user, config, send
   code, state, root-owned copy, socket and systemd units by appending `-<name>` to fixed prefixes, so the names

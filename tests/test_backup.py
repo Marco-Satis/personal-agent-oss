@@ -6,6 +6,7 @@ import socket
 import stat
 import tarfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -192,6 +193,104 @@ def test_cli_extract(tmp_path, monkeypatch, capsys):
     assert main(["backup", "extract", str(tmp_path / "copy")]) == 0
     assert "unpacked" in capsys.readouterr().out and (tmp_path / "copy" / "state" / "wiki" / "note.md").exists()
     assert main(["backup", "extract", str(tmp_path / "copy")]) == 1  # not empty any more
+
+
+# --- restore with a separate vault (C4-22) -------------------------------------------------------------
+
+def _separate(tmp_path):
+    """An archive of a state folder and a vault kept apart from it; returns (archive, workdir for the targets)."""
+    state, vault = tmp_path / "old-state", tmp_path / "old-vault"
+    fill(state, vault)
+    (vault / "notes").mkdir()
+    (vault / "notes" / "idea.md").write_text("an idea")
+    result = create_backup(state, vault, now=NOW)
+    assert verify_backup(result.path).roots == ("state", "vault")
+    return result.path, tmp_path / "new"
+
+
+def test_restore_with_vault_to_brings_the_separate_vault_back_privately(tmp_path):
+    from personal_agent.backup import restore_backup
+
+    archive, work = _separate(tmp_path)
+    count, left_behind = restore_backup(archive, work / "state", work / "vault")
+    assert not left_behind and count == 4  # two state files, two vault files
+    assert (work / "state" / "wiki" / "note.md").read_text() == "hello"
+    assert (work / "vault" / "heute.md").read_text() == "# heute"
+    assert (work / "vault" / "notes" / "idea.md").read_text() == "an idea"
+    me = os.getuid()
+    for root in (work / "state", work / "vault"):
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        for current, dirs, files in os.walk(root):
+            assert all(stat.S_IMODE(Path(current, d).stat().st_mode) == 0o700 for d in dirs)
+            for name in files:
+                info = Path(current, name).stat()
+                assert stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == me
+    assert not [p for p in work.iterdir() if p.name.startswith(".restore-")]  # scratch folder is gone
+
+
+def test_restore_without_vault_to_says_the_vault_was_left_behind(tmp_path):
+    from personal_agent.backup import restore_backup
+
+    archive, work = _separate(tmp_path)
+    count, left_behind = restore_backup(archive, work / "state")
+    assert left_behind and count == 2
+    assert not (work / "vault").exists()
+    assert [p.name for p in work.iterdir()] == ["state"]  # the vault does not linger in a scratch folder either
+
+
+def test_restore_judges_the_vault_target_before_it_unpacks_anything(tmp_path):
+    from personal_agent.backup import restore_backup
+
+    archive, work = _separate(tmp_path)
+    used = work / "vault"
+    used.mkdir(parents=True)
+    (used / "keep.txt").write_text("mine")
+    with pytest.raises(BackupError, match="vault target folder must be new or empty"):
+        restore_backup(archive, work / "state", used)
+    assert not (work / "state").exists() and [p.name for p in used.iterdir()] == ["keep.txt"]
+    assert not [p for p in work.iterdir() if p.name.startswith(".restore-")]
+    link = work / "link"
+    link.symlink_to(tmp_path)
+    with pytest.raises(BackupError, match="new or empty"):
+        restore_backup(archive, work / "state", link)
+    assert not (work / "state").exists()
+
+
+def test_restore_refuses_a_vault_target_inside_or_around_the_state_folder(tmp_path):
+    from personal_agent.backup import restore_backup
+
+    archive, work = _separate(tmp_path)
+    state = work / "state"
+    for vault_to in (state, state / "vault", work):
+        with pytest.raises(BackupError, match="apart from the state folder"):
+            restore_backup(archive, state, vault_to)
+    assert not state.exists() and not (state / "vault").exists()
+
+
+def test_restore_with_vault_to_needs_a_separate_vault_in_the_archive(tmp_path):
+    from personal_agent.backup import restore_backup
+
+    state = tmp_path / "old-state"
+    fill(state)
+    archive = create_backup(state, tmp_path / "no-vault", now=NOW).path
+    with pytest.raises(BackupError, match="no separate vault"):
+        restore_backup(archive, tmp_path / "new" / "state", tmp_path / "new" / "vault")
+    assert not (tmp_path / "new" / "state").exists()
+
+
+def test_cli_restore_with_vault_to(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "unrelated-state"))
+    monkeypatch.delenv("PA_VAULT_DIR", raising=False)
+    archive, work = _separate(tmp_path)
+    assert main(["backup", "restore", "--to", str(work / "state"), "--vault-to", str(work / "vault"),
+                 "--archive", str(archive)]) == 0
+    out = capsys.readouterr().out
+    assert "vault folder was restored" in out and "PA_VAULT_DIR" in out and "not restored" not in out
+    assert (work / "vault" / "heute.md").exists()
+    other = tmp_path / "other"
+    assert main(["backup", "restore", "--to", str(other / "state"), "--archive", str(archive)]) == 0
+    assert "--vault-to" in capsys.readouterr().out and not (other / "vault").exists()
 
 
 # --- restore probe (AOS-PA-06) -------------------------------------------------------------------------
