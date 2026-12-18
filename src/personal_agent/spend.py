@@ -33,7 +33,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from .quota import QuotaCheck, QuotaGuard
+from .quota import QuotaCheck, QuotaGuard, note_login
 from .statefiles import read_private_json, write_private_json
 
 if TYPE_CHECKING:
@@ -126,6 +126,10 @@ class SpendGuard:
         would leave them outside the caps (audit T-07). `reason` is a fixed word, never text of the model."""
         log.warning("spend: a turn ended without a cost report (%s); booking a flat $%.2f", reason, self.aborted_usd)
         self._book(self.aborted_usd)
+
+    def note_turn(self, result: object) -> None:
+        """Called by guarded_send after every finished turn: lets the watcher see a refused login (O-02)."""
+        note_login(self.state_dir, result, self.clock())
 
     def _book(self, delta: float) -> None:
         """Add an amount to the day and month of the ledger (under the flock) and fire the notices."""

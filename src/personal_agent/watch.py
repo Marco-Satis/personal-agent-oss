@@ -62,7 +62,7 @@ TICK_LATE_MIN_S = 1800  # a brief with a model polish or an API run takes minute
 TICK_LATE_FACTOR = 3  # ... or three of its own intervals, whichever is longer
 _TICK_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")  # the fixed thread names of serve; anything else is not reported
 _TICK_NAMES_MAX = 16
-ORDER = ("health", "web", "alive", "ticks", "backup", "probe", "brief", "rhythm", "metrics")
+ORDER = ("health", "web", "alive", "ticks", "login", "backup", "probe", "brief", "rhythm", "metrics")
 
 TEXTS = {
     "en": {
@@ -74,6 +74,7 @@ TEXTS = {
         "alive": "no sign of life for {minutes} min",
         "alive_never": "no sign of life yet",
         "ticks": "background jobs stopped coming round: {items}",
+        "login": "Claude login refused for {age}: background tasks, briefs and chat fail until it is renewed",
         "backup": "newest backup is {hours} h old",
         "backup_bad": "last backup is incomplete or failed its check",
         "backup_unknown": "newest backup has no recorded check",
@@ -85,8 +86,8 @@ TEXTS = {
         "slot_midday": "midday", "slot_evening": "evening", "slot_weekly": "weekly",
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
-        "label_ticks": "background jobs", "label_backup": "backup age", "label_probe": "restore test",
-        "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
+        "label_ticks": "background jobs", "label_login": "Claude login", "label_backup": "backup age",
+        "label_probe": "restore test", "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
     },
     "de": {
         "trouble": "Personal Agent braucht einen Blick: {items}",
@@ -97,6 +98,7 @@ TEXTS = {
         "alive": "kein Lebenszeichen seit {minutes} min",
         "alive_never": "noch kein Lebenszeichen",
         "ticks": "Hintergrund-Aufgaben melden sich nicht mehr: {items}",
+        "login": "Claude-Login seit {age} abgelehnt: Hintergrundaufgaben, Briefe und Chat scheitern, bis er erneuert ist",
         "backup": "neueste Sicherung ist {hours} h alt",
         "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
         "backup_unknown": "neueste Sicherung hat kein Prüfergebnis",
@@ -108,8 +110,8 @@ TEXTS = {
         "slot_midday": "Mittag", "slot_evening": "Abend", "slot_weekly": "Woche",
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
-        "label_ticks": "Hintergrund-Aufgaben", "label_backup": "Alter der Sicherung", "label_probe": "Wiederherstellungsprobe",
-        "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
+        "label_ticks": "Hintergrund-Aufgaben", "label_login": "Claude-Login", "label_backup": "Alter der Sicherung",
+        "label_probe": "Wiederherstellungsprobe", "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
     },
 }
 
@@ -235,6 +237,7 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
         found.append(Finding("alive", t["alive"].format(minutes=int((now - alive["time"]) // 60))))
     else:  # a stale sign of life already says everything; the thread marks only matter while the beat itself runs
         found.extend(_tick_findings(alive, now, t))
+    found.extend(_login_findings(config, now, t))
     target = backup_dir(config.state_dir)
     archives = list_backups(target)
     created = read_created(target)
@@ -295,6 +298,21 @@ def _tick_findings(alive: dict, now: float, t: dict) -> list[Finding]:
 
 def _tick_age(seconds: float, t: dict) -> str:
     return t["age_min"].format(n=int(seconds // 60)) if seconds < 7200 else _age(seconds, t)
+
+
+def _login_findings(config: "Config", now: float, t: dict) -> list[Finding]:
+    """A Claude login that every background turn is refused for (O-02).
+
+    quota.note_login keeps a mark that the next turn which goes through removes again, so the finding clears
+    itself once the login is renewed. A subscription that is used up is deliberately no finding: it heals itself
+    and the reset time is known. The text carries a fixed sentence and an age, never the error text of a turn.
+    """
+    from .quota import read_login
+
+    mark = read_login(config.state_dir)
+    if mark is None:
+        return []
+    return [Finding("login", t["login"].format(age=_tick_age(max(0.0, now - mark["since"]), t)))]
 
 
 def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:

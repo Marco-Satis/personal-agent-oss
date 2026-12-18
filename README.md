@@ -1187,6 +1187,13 @@ minutes or three of its own intervals, whichever is longer, raises one notice th
 long they have been quiet. A thread that died or hangs inside a round is found this way even though the
 process still answers `/healthz`.
 
+When a turn of the background tasks (brief polish, helper tasks, chat) comes back as an error that says the
+Claude login is missing, rejected or expired, `serve` keeps a mark in `state/run/claude_login.json`. The watcher
+turns it into one notice with the age ("Claude login refused for 90 min"); the next turn that goes through removes
+the mark and the watcher announces that all is fine again. Only that error text is looked at, and it never reaches
+the notice. A used-up subscription is deliberately no notice: it lifts itself at the reset time that the status
+already shows.
+
 ### Updating instances
 
 One command updates one or several instances on a host, with a backup first and a way back. The code folder of

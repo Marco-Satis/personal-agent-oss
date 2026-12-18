@@ -472,6 +472,9 @@ def guarded_send(
     except Exception as exc:  # deadline, crashed process, or a stop from the stream watch above
         _book_aborted(guard, session, type(exc).__name__)
         raise
+    note = getattr(guard, "note_turn", None)  # both guards: a refused Claude login becomes a mark for the watcher (O-02)
+    if note is not None:
+        note(result)
     record = getattr(guard, "record_cost", None)  # spend.SpendGuard (access mode "api")
     if record is not None:
         if record(session, getattr(result, "cost_usd", None)) is False:  # a result without a usable figure

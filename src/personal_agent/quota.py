@@ -36,6 +36,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from .statefiles import persist_or_warn, read_private_json, remove_private
+
 log = logging.getLogger(__name__)
 
 PROBE_AFTER_S = 15 * 60
@@ -45,6 +47,13 @@ WINDOW_LABELS = {"five_hour": "five-hour window", "seven_day": "seven-day window
 SUBSCRIPTION_KEY_SOURCE = "none"  # init event `apiKeySource` when no API key is in use
 API_KEY_SOURCE = "ANTHROPIC_API_KEY"  # init event `apiKeySource` in access mode "api"  # pragma: allowlist secret
 RESET_COMMAND = "quota reset"     # chat command that clears the saved quota data
+LOGIN_FILE = "claude_login.json"  # in <state_dir>/run: the last turn was refused for its Claude login (O-02)
+LOGIN_VERSION = 1
+# Fragments of what Claude Code puts into the result of a turn whose login is missing, rejected or expired. Only
+# looked at when the result is an error; the finding built from the mark never repeats this text.
+AUTH_MARKERS = ("not logged in", "please run /login", "token has expired", "token expired", "invalid api key",
+                "authentication_error", "invalid authentication credentials", "failed to authenticate",
+                "api error: 401")
 
 
 @dataclass(frozen=True)
@@ -59,6 +68,55 @@ def _number(value: object) -> float | None:
         return None
     value = float(value)
     return value if math.isfinite(value) else None
+
+
+def is_auth_failure(text: object) -> bool:
+    """True when the text of a failed turn says that the Claude login is missing, rejected or expired."""
+    if not isinstance(text, str):
+        return False
+    lowered = text.lower()
+    return any(marker in lowered for marker in AUTH_MARKERS)
+
+
+def read_login(state_dir: Path | str | None) -> dict | None:
+    """The login mark of the last refused turn ({"since", "last"} as epoch seconds), else None.
+
+    A missing, broken or foreign-version file counts as "no mark": a damaged file must never raise an alarm.
+    """
+    if state_dir is None:
+        return None
+    data = read_private_json(Path(state_dir) / "run", LOGIN_FILE, 1024, LOGIN_VERSION)
+    since = _number(data.get("since")) if data and data.get("state") == "expired" else None
+    if since is None or since <= 0:
+        return None
+    last = _number(data.get("last"))
+    return {"since": since, "last": last if last is not None and last >= since else since}
+
+
+def note_login(state_dir: Path | str | None, result: object, now: float | None = None) -> None:
+    """Keep the login mark in step with one finished turn (O-02).
+
+    A turn that ended in an error whose text says "not logged in" or "token expired" sets the mark (`since` keeps
+    the time of the first refusal); a turn that went through clears it; every other error (turn limit, quota) leaves
+    it alone. The watcher turns the mark into one alarm. Best effort: a turn never fails because of its mark.
+    """
+    if state_dir is None:
+        return
+    try:
+        run = Path(state_dir) / "run"
+        if getattr(result, "is_error", False):
+            if not is_auth_failure(getattr(result, "text", None)):
+                return
+            at = time.time() if now is None else float(now)
+            old = read_login(state_dir)
+            run.mkdir(parents=True, exist_ok=True, mode=0o700)
+            persist_or_warn(run, LOGIN_FILE, {"version": LOGIN_VERSION, "state": "expired",
+                                              "since": old["since"] if old else at, "last": at},
+                            what="the watcher cannot report the refused Claude login", prefix=".login-")
+        elif os.path.lexists(run / LOGIN_FILE):
+            remove_private(run, LOGIN_FILE)
+    except Exception as exc:  # noqa: BLE001 - monitoring must not break a turn
+        log.warning("could not update the login mark: %s", type(exc).__name__)
 
 
 def parse_reset(value: object) -> float | None:
@@ -214,6 +272,11 @@ class QuotaGuard:
         with self._lock:
             self._data = {"observed_at": self.clock(), **summary}
             self._save()
+
+    def note_turn(self, result: object) -> None:
+        """Called by guarded_send after every finished turn: lets the watcher see a refused login (O-02)."""
+        if self.state_file is not None:
+            note_login(Path(self.state_file).parent, result, self.clock())
 
     def reset(self) -> None:
         """Forget the saved quota data (memory and file). A paid-usage block stays."""
