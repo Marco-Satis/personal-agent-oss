@@ -865,6 +865,21 @@ def start_trash_thread(config: Config, stop: threading.Event,
     return thread
 
 
+def start_proactive_thread(config: Config, stop: threading.Event,
+                           notifier: Notifier | None = None) -> threading.Thread | None:
+    """The daily proactive run (proactive_tick.py): idle until PA_PROACTIVE is explicitly dry or on."""
+    if "focus" not in config.modules:
+        log.info("proactive clock off (the module focus is not enabled in PA_MODULES)")
+        return None
+    from .proactive_tick import ProactiveScheduler
+
+    thread = threading.Thread(target=_brief_loop, args=(ProactiveScheduler(config, notifier=notifier), stop, 300),
+                              daemon=True, name="proactive-clock")
+    thread.start()
+    log.info("proactive clock on (idle until PA_PROACTIVE is dry or on)")
+    return thread
+
+
 def serve(config: Config) -> None:
     config.validate_for_serve()
     if config.web_enabled:
@@ -923,6 +938,7 @@ def _serve_locked(config: Config) -> None:
     start_brief_thread(config, stop, notifier)
     start_rhythm_thread(config, stop, notifier)
     start_trash_thread(config, stop, notifier)
+    start_proactive_thread(config, stop, notifier)
     from .mailpoll import start_mail_poll_thread
 
     start_mail_poll_thread(config, stop, notifier)  # off unless PA_MAIL_POLL_MIN is set

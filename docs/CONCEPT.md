@@ -700,16 +700,24 @@ While wiring the screen, a race in `Catalog.set_root` was found and fixed: two s
 set by environment each registered a new random root id, so ids from the first answer returned 404 on the second. The
 registration is now serialized by a lock (regression test with six threads).
 
-### 3f-9. Proactive rules (stage P0, foundation only)
+### 3f-9. Proactive rules (stages P0 and P1a)
 
-`proactive.py` holds a register of trigger rules, a shared throttle and a journal. It is not wired into `serve`
-and delivers nothing by itself: the default mode `PA_PROACTIVE=dry` decides and journals, `on` calls an injected
-delivery function, `off` does nothing. Only the classes notify (M) and propose (V) can be registered; prepare and
-act are refused by the code. A rule receives structured facts only (numbers, timestamps, short identifiers) and
-its text comes from a fixed template, so mail, web or caller text can never become a message or an action.
-Throttle: quiet hours (default 23-7), days marked as low-time in the working plan, at most 5 messages per day
-(`PA_PROACTIVE_DAILY_LIMIT`; the rest is collected for the digest), the same message at most once per 24 hours.
-The journal `proactive.jsonl` (0600, capped) holds rule id, class, decision and reason, never any content.
+`proactive.py` holds a register of trigger rules, a shared throttle and a journal. The default mode of the module is
+`dry`: it decides and journals, `on` calls an injected delivery function, `off` does nothing. Only the classes notify
+(M) and propose (V) can be registered; prepare and act are refused by the code. A rule receives structured facts only
+(numbers, timestamps, short identifiers) and its text comes from a fixed template, so mail, web or caller text can never
+become a message or an action. Throttle: quiet hours (default 23-7), days marked as low-time in the working plan, at
+most 5 messages per day (`PA_PROACTIVE_DAILY_LIMIT`; the rest is collected for the digest), the same message at most
+once per 24 hours. The journal `proactive.jsonl` (0600, capped) holds rule id, class, decision and reason, never any
+content.
+
+`proactive_tick.py` wires the register into `serve` as a daily clock (thread `proactive-clock`, one run per day after
+08:00, retried a few times after a failure). The clock stays **idle until `PA_PROACTIVE` is explicitly `dry` or `on`**:
+unset, `off` or any other value means no run, no journal line, no state file. The first rule is `wait.overdue`
+(class V): an open focus item whose "waiting until" date has passed gets one suggestion to follow up, at most five per
+run and the same item at most once per week. The text names the item number and the number of days only, never the
+item text or the name it waits for. In `dry` the whole path runs and only the journal records what would be sent; in
+`on` a missing notification channel counts as a failed delivery and does not use up the daily budget.
 
 ### 3g. Telegram
 
