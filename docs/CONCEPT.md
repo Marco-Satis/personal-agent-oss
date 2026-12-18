@@ -719,6 +719,12 @@ run and the same item at most once per week. The text names the item number and 
 item text or the name it waits for. In `dry` the whole path runs and only the journal records what would be sent; in
 `on` a missing notification channel counts as a failed delivery and does not use up the daily budget.
 
+The three keys (`PA_PROACTIVE`, `PA_PROACTIVE_DAILY_LIMIT`, `PA_PROACTIVE_QUIET`) are editable in the app as the
+settings group "proactive". Changing them needs a fresh second factor because the module writes to the owner without
+being asked. The app checks a value strictly before it saves it (mode off, dry or on; limit 0 to 50; quiet hours as
+`start-end` with two different full hours, or `off`) and refuses anything else, whereas the loader falls back to the
+defaults for a bad value that came in through the environment. An unset switch shows as "Default" and stays idle.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

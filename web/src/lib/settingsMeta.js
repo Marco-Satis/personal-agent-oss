@@ -14,6 +14,7 @@ export const GROUP_TEXT = {
   modules: { title: 'Module', hint: 'Welche Bausteine laufen. Ändern braucht den Sende-Code und gilt nach einem Neustart.' },
   costs: { title: 'Kosten und Kontingent', hint: 'Grenzen, ab denen der Assistent anhält. Ändern braucht den Sende-Code.' },
   roots: { title: 'Dateibereich', hint: 'Wo die Dateiverwaltung arbeitet und wie der Papierkorb aufräumt. Ändern braucht den Sende-Code.' },
+  proactive: { title: 'Von sich aus melden', hint: 'Der Assistent weist dich auf Überfälliges hin, ohne dass du fragst. Er ändert dabei nichts und schreibt nie an Dritte. Ändern braucht den Sende-Code.' },
 };
 
 export const KEY_TEXT = {
@@ -34,5 +35,8 @@ export const KEY_TEXT = {
   PA_FILES_ROOT: { label: 'Ordner der Dateiverwaltung', hint: 'Absoluter Pfad auf dem Server. Nur dieser Ordner ist für die App sichtbar.', mode: 'text' },
   PA_FILES_ASSISTANT_CONTENT: { label: 'Assistent darf Dateiinhalte lesen', hint: 'Gelesene Inhalte bleiben auf dem Server und gehen nie an andere Modelle.', kind: 'select', options: [['on', 'Ja'], ['off', 'Nein']] },
   PA_FILES_PURGE: { label: 'Papierkorb nach 30 Tagen leeren', hint: 'Probelauf zählt nur und meldet, was am nächsten Tag gelöscht würde. Scharf löscht genau das, was am Vortag angekündigt war.', kind: 'select', options: [['dry', 'Probelauf, löscht nichts'], ['on', 'Scharf'], ['off', 'Aus']] },
+  PA_PROACTIVE: { label: 'Hinweise von sich aus', hint: 'Standard: aus. Probelauf schreibt nur ins Protokoll und meldet nichts; Ein sendet die Hinweise einmal am Tag.', kind: 'select', options: [['off', 'Aus'], ['dry', 'Probelauf, meldet nichts'], ['on', 'Ein']] },
+  PA_PROACTIVE_DAILY_LIMIT: { label: 'Höchstens so viele Hinweise am Tag', hint: 'Zahl von 0 bis 50. Standard: 5. Der Rest steht im Tagesüberblick.', mode: 'numeric' },
+  PA_PROACTIVE_QUIET: { label: 'Keine Hinweise von bis (volle Stunden)', hint: 'Zum Beispiel 23-7: von 23 bis 7 Uhr. off: keine Ruhezeit. Standard: 23-7.', placeholder: '23-7', mode: 'text' },
   PA_TASK_QUOTA_STOP: { label: 'Kontingent-Stopp für Hintergrundaufgaben', hint: 'Anteil von 0 bis 1, höchstens der Wert oben.', mode: 'decimal' },
 };

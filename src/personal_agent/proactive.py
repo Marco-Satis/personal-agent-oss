@@ -16,8 +16,8 @@ Limits enforced by the code, not by a prompt:
 
 Layers: PA_PROACTIVE (off|dry|on, default dry), PA_PROACTIVE_DAILY_LIMIT (default 5), PA_PROACTIVE_QUIET
 ("23-7" local hours, "off" disables). Read through `settings.merged_environ` (environment wins over
-state_dir/web/settings.json). The keys are not in `settings.EDITABLE` yet, so for now only the
-environment sets them.
+state_dir/web/settings.json). The three keys are editable in the app (settings group "proactive", fresh
+second factor); a saved value is checked strictly there, a bad value from the environment falls back.
 """
 
 from __future__ import annotations
@@ -260,6 +260,24 @@ def _parse_quiet(raw: str | None) -> tuple[int, int] | None:
     if start > 23 or end > 23 or start == end:
         return DEFAULT_QUIET
     return start, end
+
+
+def value_is_valid(key: str, value: str) -> bool:
+    """Strict check of a value the app is about to save; the loader above falls back instead of refusing."""
+    text = value.strip().lower()
+    if key == "PA_PROACTIVE":
+        return text in MODES
+    if key == "PA_PROACTIVE_DAILY_LIMIT":
+        return text.isdigit() and int(text) <= MAX_DAILY_LIMIT
+    if key == "PA_PROACTIVE_QUIET":
+        if text in ("off", "none", "-"):
+            return True
+        match = re.fullmatch(r"(\d{1,2})-(\d{1,2})", text)
+        if not match:
+            return False
+        start, end = int(match.group(1)), int(match.group(2))
+        return start <= 23 and end <= 23 and start != end
+    return True
 
 
 def load_config(state_dir: Path | str, environ: Mapping[str, str] | None = None) -> ProactiveConfig:
