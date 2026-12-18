@@ -725,6 +725,12 @@ being asked. The app checks a value strictly before it saves it (mode off, dry o
 `start-end` with two different full hours, or `off`) and refuses anything else, whereas the loader falls back to the
 defaults for a bad value that came in through the environment. An unset switch shows as "Default" and stays idle.
 
+Stage P1b makes the held-back messages visible without sending more of them: the morning brief and the evening update
+of the rhythm carry one line with the number of notices that the daily limit held back in the last 24 hours (section
+"On its own"). The line is a bare number: no rule id, no item and no text from the journal. Only journal lines with the
+decision `collected` count, which the mode `on` writes when the limit is reached; the line is left out when the number is
+zero. The midday and weekly slots do not carry it.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

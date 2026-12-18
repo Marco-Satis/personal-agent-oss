@@ -120,6 +120,7 @@ TEXTS = {
         "quota": "Quota",
         "mail": "Mail",
         "lists": "Lists",
+        "proactive": "On its own",
         "inbox": "Inbox",
         "empty": "(empty)",
         "none": "(none)",
@@ -139,6 +140,7 @@ TEXTS = {
         "quota": "Kontingent",
         "mail": "Mail",
         "lists": "Listen",
+        "proactive": "Von sich aus",
         "inbox": "Eingang",
         "empty": "(leer)",
         "none": "(keine)",
@@ -205,6 +207,7 @@ class BriefData:
     mail: str = ""  # one line from the mail cache (categories, mailbox problems); "" without mail
     lists: str = ""  # one line of counts from the focus lists (module "focus"); "" without
     list_lines: tuple[str, ...] = ()  # the focus lists with item texts (full mode only)
+    proactive: str = ""  # one count line: notices the agent held back by its daily limit; "" when none
 
 
 def mail_summary(config: "Config", now_ts: float) -> str:
@@ -258,6 +261,13 @@ def focus_summary(config: "Config", now_ts: float) -> tuple[str, tuple[str, ...]
     if hint:
         lines = [*lines, hint]
     return counts, tuple(lines)
+
+
+def proactive_summary(config: "Config", now: datetime) -> str:
+    """One count line of the notices the agent held back by its daily limit (journal only, no content)."""
+    from . import proactive
+
+    return proactive.digest_line(config.state_dir, now, config.language)
 
 
 HINTS_FILE = "steward_hints.json"
@@ -355,6 +365,8 @@ def render_markdown(data: BriefData, language: str = "en") -> str:
         lines += ["", f"## {t['mail']}", data.mail]
     if data.lists:
         lines += ["", f"## {t['lists']}", data.lists, *(f"- {line}" for line in data.list_lines)]
+    if data.proactive:
+        lines += ["", f"## {t['proactive']}", data.proactive]
     lines += ["", f"## {t['inbox']}"]
     if data.has_vault:
         lines.append(t["captures"].format(n=data.captures, since=data.since_text))
@@ -400,6 +412,7 @@ def render_discord(data: BriefData, language: str, mode: str, full_path: str,
             f"{t['quota']}: {_discord_plain(data.quota)}",
             *([f"{t['mail']}: {_discord_plain(data.mail)}"] if data.mail else []),
             *([f"{t['lists']}: {_discord_plain(data.lists)}"] if data.lists else []),
+            *([f"{t['proactive']}: {_discord_plain(data.proactive)}"] if data.proactive else []),
             f"{t['inbox']}: {inbox}",
             footer,
         ])
@@ -438,6 +451,8 @@ def render_discord(data: BriefData, language: str, mode: str, full_path: str,
     if data.lists:
         lines += ["", f"**{t['lists']}**", _discord_plain(data.lists)]
         lines += [f"- {discord_line(line, 300)}" for line in data.list_lines]
+    if data.proactive:
+        lines += ["", f"**{t['proactive']}**", _discord_plain(data.proactive)]
     lines += ["", f"**{t['inbox']}**"]
     lines.append(t["captures"].format(n=data.captures, since=data.since_text) if data.has_vault else t["no_vault"])
     lines.append(footer)
@@ -475,6 +490,7 @@ def render_plain(data: BriefData, language: str, mode: str, full_path: str, poli
             f"{t['quota']}: {_plain(data.quota)}",
             *([f"{t['mail']}: {_plain(data.mail)}"] if data.mail else []),
             *([f"{t['lists']}: {_plain(data.lists)}"] if data.lists else []),
+            *([f"{t['proactive']}: {_plain(data.proactive)}"] if data.proactive else []),
             f"{t['inbox']}: {inbox}",
             footer,
         ])
@@ -504,6 +520,8 @@ def render_plain(data: BriefData, language: str, mode: str, full_path: str, poli
     if data.lists:
         lines += ["", t["lists"], _plain(data.lists)]
         lines += [f"- {inert(line, 300)}" for line in data.list_lines]
+    if data.proactive:
+        lines += ["", t["proactive"], _plain(data.proactive)]
     lines += ["", t["inbox"]]
     lines.append(t["captures"].format(n=data.captures, since=data.since_text) if data.has_vault else t["no_vault"])
     lines.append(footer)
@@ -925,6 +943,9 @@ def _run_locked(config: "Config", now: datetime, send: bool, polish: bool, by: s
     lists, list_lines = focus_summary(config, ts)
     if lists:
         data = dataclasses.replace(data, lists=lists, list_lines=list_lines)
+    held_back = proactive_summary(config, now)
+    if held_back:
+        data = dataclasses.replace(data, proactive=held_back)
     text = render_markdown(data, config.language)
     name = f"brief-{today}.md"
     written = _write_output(vault, name, text, note)

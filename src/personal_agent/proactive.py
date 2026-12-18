@@ -403,6 +403,47 @@ def read_journal(state_dir: Path | str, limit: int = 100) -> list[dict]:
     return out
 
 
+# --- digest (P1b) -----------------------------------------------------------------------------------------
+
+DIGEST_WINDOW_S = 24 * 3600
+DIGEST_TEXTS = {
+    "en": "Held back by the daily limit: {n} notices the agent would have sent on its own (last 24 hours)",
+    "de": "Wegen Tageslimit zurückgehalten: {n} Hinweise, die der Agent von sich aus gesendet hätte "
+          "(letzte 24 Stunden)",
+}
+
+
+def collected_count(state_dir: Path | str, now: datetime, window_s: int = DIGEST_WINDOW_S) -> int:
+    """How many journal entries were decided `collected` (daily limit) in the window before `now`.
+
+    A pure count: the journal holds no content, so neither does the digest. Entries with an unreadable time are
+    skipped. Only mode `on` can produce `collected` (mode `dry` journals `dry`), so a switched-off agent counts 0.
+    """
+    until = now.timestamp()
+    since = until - window_s
+    n = 0
+    for item in read_journal(state_dir, JOURNAL_MAX_LINES):
+        if item.get("decision") != "collected":
+            continue
+        try:
+            at = datetime.fromisoformat(str(item.get("t"))).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        if since <= at <= until:
+            n += 1
+    return n
+
+
+def digest_line(state_dir: Path | str, now: datetime, language: str = "en") -> str:
+    """One line for the morning brief and the evening update, "" when nothing was held back. Never raises."""
+    try:
+        n = collected_count(state_dir, now)
+    except Exception as exc:  # noqa: BLE001 - a brief or an update never fails because of this line
+        log.warning("proactive digest unreadable (%s)", type(exc).__name__)
+        return ""
+    return DIGEST_TEXTS.get(language, DIGEST_TEXTS["en"]).format(n=n) if n > 0 else ""
+
+
 # --- evaluation -----------------------------------------------------------------------------------------
 
 def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, key: str, state_dir: Path | str,

@@ -83,6 +83,7 @@ class Snapshot:
     mails: list            # MessageMeta of the cached window
     health: list[str]      # health notes
     tasks: dict[str, int]  # task board counts by status
+    proactive: str = ""    # count line: notices the agent held back by its daily limit (P1b); "" when none
 
 
 def take_snapshot(config: "Config", now: float) -> Snapshot:
@@ -105,7 +106,10 @@ def take_snapshot(config: "Config", now: float) -> Snapshot:
             tasks = TaskBoard(config.state_dir).counts()
         except Exception as exc:  # noqa: BLE001
             log.warning("rhythm: task board unreadable (%s)", type(exc).__name__)
-    return Snapshot(mails, health, tasks)
+    from . import proactive  # digest_line never raises
+
+    held_back = proactive.digest_line(config.state_dir, datetime.fromtimestamp(now), config.language)
+    return Snapshot(mails, health, tasks, held_back)
 
 
 def _items(counts: list[tuple[str, int]], language: str) -> str:
@@ -277,6 +281,8 @@ class RhythmScheduler:
                 lines = update_lines(snap, since, datetime.fromtimestamp(since).strftime("%H:%M"), language)
                 if slot == "evening":
                     lines += focus_evening_lines(self.config, now)
+                    if snap.proactive:
+                        lines.append(snap.proactive)
             # Marked before sending: a crash mid-send must not repeat the message on restart.
             self._mark(state, slot, key, now)
             try:
