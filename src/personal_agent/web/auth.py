@@ -811,6 +811,7 @@ class Lockout:
 
 WRITES_PER_MINUTE = 60          # every writing route, per signed-in session (MB621)
 SENSITIVE_WRITES_PER_MINUTE = 10  # drop, settings and secrets: the narrower bucket
+PASSKEY_BEGINS_PER_MINUTE = 20  # public sign-in challenges per client address (C3-05)
 RATE_WINDOW_S = 60
 MAX_RATE_SESSIONS = 1_000
 

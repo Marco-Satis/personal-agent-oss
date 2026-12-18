@@ -36,8 +36,8 @@ from pathlib import Path
 
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
-    CODE_FAILS_PER_DAY, DEVICE_COOKIE, DEVICE_MAX_S, PENDING_COOKIE, PENDING_MAX_FAILS, PENDING_TTL_S, SESSION_COOKIE,
-    SESSION_MAX_S,
+    CODE_FAILS_PER_DAY, DEVICE_COOKIE, DEVICE_MAX_S, PASSKEY_BEGINS_PER_MINUTE, PENDING_COOKIE, PENDING_MAX_FAILS,
+    PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
     USER_RE, Accounts, AuthError, Busy, Lockout, Pending, RateLimit, Sessions, address_key, csrf_token, device_token, device_user,
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
@@ -172,7 +172,10 @@ class WebState:
         prepare()  # the dummy hash, so the first unknown account takes no longer (review N7)
         self.pending_login = Pending()           # password passed, second factor missing
         self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
-        self.pending_passkey = Pending()         # passkey challenges: one use, 5 minutes
+        self.pending_passkey = Pending()         # passkey registration challenges (signed in): one use, 5 minutes
+        # sign-in challenges are public: their own pot, so a flood of them cannot push out a registration (C3-05)
+        self.pending_passkey_login = Pending()
+        self.passkey_rate = RateLimit(general=PASSKEY_BEGINS_PER_MINUTE)  # begin calls per client address (C3-05)
         self.events = live.EventHub()
         self.push: PushSender  # set by make_web_server (needs the configuration)
         self.file_rate = RateLimit(general=FILE_READS_PER_MINUTE)  # file reads per session (D2)
@@ -1538,8 +1541,12 @@ class WebHandler(Handler):
         self._json(200, {"ok": True})
 
     def _web_login_passkey_begin(self, params: dict, query: str, body: bytes) -> None:
+        wait = self.web.passkey_rate.hit(self._address())  # public route: every call counts (C3-05)
+        if wait:
+            self._rate_limited(wait)
+            return
         challenge = b64url(secrets.token_bytes(32))
-        self.web.pending_passkey.put("login", key="login:" + challenge)
+        self.web.pending_passkey_login.put("login", key=challenge)
         self._json(200, {"publicKey": {"challenge": challenge, "rpId": self._rp_id(), "userVerification": "required",
                                        "timeout": 300000, "allowCredentials": []}})
 
@@ -1551,7 +1558,7 @@ class WebHandler(Handler):
                 raise WebAuthnError("malformed passkey response")
             client = unb64url(data.get("clientDataJSON"), 4096)
             sent = json.loads(client.decode("utf-8")).get("challenge")
-            if not isinstance(sent, str) or self.web.pending_passkey.get("login:" + sent, take=True) != "login":
+            if not isinstance(sent, str) or self.web.pending_passkey_login.get(sent, take=True) != "login":
                 raise WebAuthnError("the passkey challenge does not match")
             credential_id = unb64url(data.get("id"), 1024)
             found = self.web.accounts.find_passkey(credential_id)

@@ -106,6 +106,40 @@ def test_removing_a_passkey_ends_its_sign_ins(web):
     assert call(base + "/api/login/passkey/finish", "POST", assertion(base, sign, handle))[0] == 401
 
 
+def test_sign_in_challenges_are_braked_per_address_and_keep_their_own_pot(web):
+    """C3-05: /api/login/passkey/begin is public. A flood from one address gets 429 with a wait, and the sign-in
+    challenges never share a pot with the registration challenge of a signed-in person."""
+    server, base, config = web
+    session = signed_in(base, config)
+    cose, sign = es256()
+    code, _, options = call(base + "/api/passkeys/begin", "POST", {}, session)  # a registration challenge waits
+    assert code == 200
+    registration = options["publicKey"]["challenge"]
+    state = server.RequestHandlerClass.web
+    for _ in range(auth.PASSKEY_BEGINS_PER_MINUTE):
+        assert call(base + "/api/login/passkey/begin", "POST", {})[0] == 200
+    code, headers, body = call(base + "/api/login/passkey/begin", "POST", {})
+    assert code == 429 and body["error"] == "rate limited" and body["retry_after"] >= 1
+    assert int(headers["Retry-After"]) >= 1
+    # the public flood left the registration challenge alone: its pot is separate from the sign-in pot
+    assert state.pending_passkey.get("reg:" + parse_cookies(session["Cookie"])[auth.SESSION_COOKIE]) == registration
+    assert state.pending_passkey_login is not state.pending_passkey
+    assert state.pending_passkey.get("login:" + registration) is None
+
+
+def test_the_sign_in_brake_is_counted_per_address_and_a_v6_host_owns_its_whole_64(web):
+    server, base, _ = web
+    state = server.RequestHandlerClass.web
+    for _ in range(auth.PASSKEY_BEGINS_PER_MINUTE):
+        assert call(base + "/api/login/passkey/begin", "POST", {})[0] == 200
+    assert call(base + "/api/login/passkey/begin", "POST", {})[0] == 429  # this address (127.0.0.1) is spent
+    assert state.passkey_rate.hit(auth.address_key("203.0.113.9")) == 0  # another address starts fresh
+    spent = auth.address_key("2001:db8:1:2::1")
+    for _ in range(auth.PASSKEY_BEGINS_PER_MINUTE):
+        assert state.passkey_rate.hit(spent) == 0
+    assert state.passkey_rate.hit(auth.address_key("2001:db8:1:2:ffff::7")) >= 1  # same /64, same bucket
+
+
 def test_passkey_sign_in_needs_the_apps_origin(web):
     _, base, _ = web
     assert call(base + "/api/login/passkey/begin", "POST", {}, origin="https://evil.example")[0] == 403
