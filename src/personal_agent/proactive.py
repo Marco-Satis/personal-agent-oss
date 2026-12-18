@@ -22,6 +22,7 @@ second factor); a saved value is checked strictly there, a bad value from the en
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -322,8 +323,15 @@ def _empty_bucket() -> dict:
     return {"sent": 0, "last": {}}
 
 
+# State of a directory whose last write failed (C4-04). It is newer than the file, so the daily limit and the repeat
+# gap still hold in this process; the entry is dropped as soon as a write succeeds.
+_UNSAVED: dict[str, dict] = {}
+
+
 def _load_state(directory: Path, day: str) -> dict:
-    data = read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1)
+    data = _UNSAVED.get(str(directory))
+    if data is None:
+        data = read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1)
     state: dict = {"version": 1, "day": day, "modes": {MODE_DRY: _empty_bucket(), MODE_ON: _empty_bucket()}}
     if not data or not isinstance(data.get("modes"), dict):
         return state
@@ -346,8 +354,13 @@ def _save_state(directory: Path, state: dict, now_ts: float) -> None:
         live = {k: v for k, v in last.items() if now_ts - v < 7 * DAY_SECONDS}
         newest = sorted(live.items(), key=lambda item: item[1], reverse=True)[:MAX_KEYS]
         bucket["last"] = dict(newest)
-    persist_or_warn(directory, STATE_FILE, state, prefix=".proactive-",
-                    what="proactive throttle state is lost: daily limit and repeat gaps restart after a restart")
+    saved = persist_or_warn(directory, STATE_FILE, state, prefix=".proactive-",
+                            what="proactive throttle state is lost: daily limit and repeat gaps restart after a "
+                                 "restart")
+    if saved:
+        _UNSAVED.pop(str(directory), None)
+    else:
+        _UNSAVED[str(directory)] = copy.deepcopy(state)
 
 
 # --- journal --------------------------------------------------------------------------------------------

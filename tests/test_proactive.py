@@ -187,6 +187,32 @@ def test_failing_delivery_does_not_burn_the_budget(tmp_path):
     assert _eval(tmp_path, registry, key="x")[0].decision == "sent"
 
 
+def test_a_failed_state_write_does_not_deliver_the_same_message_twice(tmp_path, monkeypatch):
+    # C4-04: the throttle must hold in this process even when the state file cannot be written
+    monkeypatch.setattr("personal_agent.statefiles.write_private_json", lambda *a, **k: False)
+    monkeypatch.setattr(proactive, "_UNSAVED", {})
+    registry = _registry()
+    first, sent = _eval(tmp_path, registry, key="same")
+    assert first.decision == "sent" and len(sent) == 1
+    again, sent_again = _eval(tmp_path, registry, key="same", now=NOON.replace(hour=13))
+    assert (again.decision, again.reason) == ("suppressed", "duplicate_within_window") and not sent_again
+    # the daily budget also holds: counts carry over without the file
+    other, _ = _eval(tmp_path, registry, key="other", limit=1, now=NOON.replace(hour=14))
+    assert (other.decision, other.reason) == ("collected", "daily_limit")
+
+
+def test_the_unsaved_state_is_dropped_once_a_write_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(proactive, "_UNSAVED", {})
+    registry = _registry()
+    with monkeypatch.context() as broken:
+        broken.setattr("personal_agent.statefiles.write_private_json", lambda *a, **k: False)
+        assert _eval(tmp_path, registry, key="x")[0].decision == "sent"
+    # file write works again: the shadow is replaced by the real file, nothing is delivered twice
+    assert _eval(tmp_path, registry, key="y")[0].decision == "sent"
+    assert str(tmp_path) not in proactive._UNSAVED
+    assert _eval(tmp_path, registry, key="x", now=NOON.replace(hour=13))[0].reason == "duplicate_within_window"
+
+
 def test_on_without_deliver_function_sends_nothing(tmp_path):
     registry = _registry()
     result = proactive.evaluate(registry, "mail.waiting", {"count": 1, "days": 1}, key="k", state_dir=tmp_path,
