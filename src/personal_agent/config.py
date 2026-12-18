@@ -401,6 +401,9 @@ class Config:
     mail_keep_senders: tuple[str, ...] = ()  # PA_MAIL_KEEP_SENDERS: addresses or @domains never sorted away
     mail_keep_subjects: tuple[str, ...] = ()  # PA_MAIL_KEEP_SUBJECTS: subject markers never sorted away (case-folded)
     mail_sort: bool = False  # PA_MAIL_SORT: `mail sort` may change the mailbox (plus allow_sort per account)
+    # PA_MAIL_TO_POINTS: the mail check parks a fixed-text proposal in the steward for a deadline or payment date
+    # it finds in new important mail (never the mail's own words; the person has to take it over by hand)
+    mail_to_points: bool = False
     mail_send: bool = False  # PA_MAIL_SEND: `mail send` may send own drafts after a level-3 approval (plus allow_send)
     # PA_MAIL_WORKER_SERVICE: reach the mail worker through its systemd service (its own system user, root-owned
     # copy, config in /etc/personal-agent, socket in /run/personal-agent-mail): the hardened setup; sending needs it
@@ -755,6 +758,7 @@ class Config:
             mail_keep_senders=mail_keep_senders,
             mail_keep_subjects=mail_keep_subjects,
             mail_sort=_env_bool("PA_MAIL_SORT", False),
+            mail_to_points=_env_bool("PA_MAIL_TO_POINTS", False),
             mail_send=_env_bool("PA_MAIL_SEND", False),
             mail_worker_service=mail_worker_service,
             instance=instance,

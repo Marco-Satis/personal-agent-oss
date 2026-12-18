@@ -194,18 +194,37 @@ _SUSPICIOUS = ("name_domain", "mixed_script", "idn", "instructions", "hidden_tex
 _SOON = ("call", "deadline", "payment", "complaint")
 
 
-def _days_until(match: "re.Match[str]", today: date) -> int | None:
+def _due_on(match: "re.Match[str]", today: date) -> date | None:
     day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
     try:
         if year:
-            due = date(int(year) + (2000 if len(year) == 2 else 0), month, day)
-        else:
-            due = date(today.year, month, day)
-            if (due - today).days < -60:  # "bis 05.01." written in December means next year
-                due = date(today.year + 1, month, day)
+            return date(int(year) + (2000 if len(year) == 2 else 0), month, day)
+        due = date(today.year, month, day)
+        if (due - today).days < -60:  # "bis 05.01." written in December means next year
+            due = date(today.year + 1, month, day)
+        return due
     except ValueError:
         return None
-    return (due - today).days
+
+
+def _days_until(match: "re.Match[str]", today: date) -> int | None:
+    due = _due_on(match, today)
+    return None if due is None else (due - today).days
+
+
+DUE_WINDOW = (-3, 366)  # days from today: a date further away or long past is not a deadline to track
+
+
+def due_date(subject: str, text: str, signals: Iterable[str], today: date) -> date | None:
+    """The first date a mail names as its deadline ("bis 31.12.", "fällig am …", "due by …"), or None. A suspicious
+    mail names none: its dates are the sender's to steer. The date only; nothing else of the mail is taken over."""
+    if any(s in _SUSPICIOUS for s in signals):
+        return None
+    for match in _DUE_DATE.finditer(f"{subject}\n{text}"):
+        due = _due_on(match, today)
+        if due is not None and DUE_WINDOW[0] <= (due - today).days <= DUE_WINDOW[1]:
+            return due
+    return None
 
 
 _PAID = re.compile(r"war erfolgreich|erfolgreich (?:bezahlt|eingegangen)|zahlung(?:en)? (?:erhalten|eingegangen)|"

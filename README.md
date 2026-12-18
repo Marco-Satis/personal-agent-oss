@@ -1093,6 +1093,14 @@ With `PA_MAIL_SORT=on` as well, `serve` sorts INBOX after each check exactly lik
 cache and only in accounts with `allow_sort`; it has its own share of 12 worker starts per hour. A run that
 changed nothing is not logged; every other run goes into the log with its undo command.
 
+With `PA_MAIL_TO_POINTS=on` (off by default), the check also looks at new deadline and payment mail: when
+the subject or the start of the text names a date ("by 31.12.", "due 2027-01-15") within the next year, it
+parks one proposal in the steward. The proposal has a fixed wording made from the sender's domain and the
+date only ("Mail from <domain>: deadline <date> (sender not confirmed)"), never from the mail's own words, and
+it stays parked until you take it over by hand. A mail with warning signs (look-alike sender, hidden text,
+instructions) gives no proposal, and so does a mail without a clear date. At most 5 proposals wait at once. Reading the text costs one worker start per check
+(from the same hourly share as the full push).
+
 ### Voice messages
 
 Send the Telegram bot a voice message instead of typing. It is turned into text **on your own server** by a

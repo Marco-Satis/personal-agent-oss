@@ -30,11 +30,12 @@ import time
 from datetime import date
 from typing import TYPE_CHECKING, Callable
 
+from .focus import OWNER_ID, FocusStore, Person
 from .mail import CacheView, MailService, MessageMeta, config_stamp
 from .mailconfig import NAME_RE
 from .mailparse import clean_line, mask_codes, strip_css
 from .mailsum import INPUT_CHARS, PLACEHOLDER, SECRET_WORDS, LocalSummarizer
-from .mailtriage import IMPORTANT, classify, label, mask_ibans_in, urgency
+from .mailtriage import IMPORTANT, classify, due_date, label, mask_ibans_in, urgency
 from .notify import defang_domains, mail_notice, soft_defang
 from .statefiles import read_private_json, write_private_json
 
@@ -75,6 +76,19 @@ _BOILERPLATE = re.compile(r"\bApp\b.{0,40}\b(?:ansehen|herunterladen|öffnen)\b|
                           r"(?:your )?browser", re.IGNORECASE)
 _SUBJECT_LABEL = re.compile(r"^\s*(?:betreff|subject)\s*:\s*", re.IGNORECASE)
 URGENCY_ORDER = ("now", "check", "soon", "wait")
+# PA_MAIL_TO_POINTS: a deadline or payment date in new mail becomes a parked proposal of the steward. The text is
+# fixed, built from the sender's domain and the date only; nothing the mail says goes into it.
+POINT_CATEGORIES = ("deadline", "payment")
+POINTS_PER_TICK = 5
+POINTS_PARKED_MAX = 5  # at most this many mail proposals wait at once; more only after the person dealt with them
+_DOMAIN = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,58}[a-z0-9])?")
+POINT_TEXTS = {
+    "en": {"deadline": "Mail from {domain}: deadline {date} (sender not confirmed)",
+           "payment": "Mail from {domain}: payment due {date} (sender not confirmed)", "unknown": "unknown sender"},
+    "de": {"deadline": "Mail von {domain}: Frist {date} (Absender nicht bestätigt)",
+           "payment": "Mail von {domain}: Zahlung fällig {date} (Absender nicht bestätigt)",
+           "unknown": "unbekanntem Absender"},
+}
 
 TEXTS = {
     "en": {"new": "New important mail", "more": "… and {n} more", "in": "{n} in {account}",
@@ -289,8 +303,55 @@ class MailPoller:
                                          need_all=False, strict=True):
                 log.warning("mail poll: push about new mail not delivered; tried again after the next check")
                 return changed
+        if self.config.mail_to_points and found:
+            self._mail_points(found)
         state["inbox"].update(marks)
         return True
+
+    def _mail_points(self, found: list[tuple[str, list[MessageMeta]]]) -> None:
+        """PA_MAIL_TO_POINTS: park a proposal for the date a new deadline or payment mail names. Never raises:
+        the check must go on whatever the steward's file does."""
+        try:
+            self._park_points(found)
+        except Exception as exc:  # noqa: BLE001 - a broken steward file must not stop the mail check
+            log.warning("mail poll: proposals not saved: %s", type(exc).__name__)
+
+    def _park_points(self, found: list[tuple[str, list[MessageMeta]]]) -> None:
+        candidates = [m for _, messages in found for m in messages
+                      if classify(m.subject, is_list=m.is_list, is_auto=m.is_auto) in POINT_CATEGORIES]
+        if not candidates:
+            return
+        store = FocusStore(self.config.state_dir, clock=self.clock)
+        person = Person(OWNER_ID)
+        known = {p.text for status in ("parked", "open") for p in store.points(person, status=status, limit=1000)}
+        waiting = sum(1 for p in store.points(person, status="parked", limit=1000) if p.source == "mail")
+        room = min(POINTS_PER_TICK, POINTS_PARKED_MAX - waiting)
+        if room <= 0:
+            return
+        shown = candidates[-POINTS_PER_TICK:]
+        bodies = self.service.previews(shown)  # one worker start for all of them; {} when paused or over the limit
+        today = date.fromtimestamp(self.clock())
+        language = "de" if self.config.language == "de" else "en"
+        texts = POINT_TEXTS[language]
+        for m in shown:
+            if room <= 0:
+                break
+            item = bodies.get(tuple(m.key)) or {}
+            text = item.get("text") if isinstance(item.get("text"), str) and item.get("text") != UNREAD_TEXT else ""
+            signals = [s for s in item.get("signals") or [] if isinstance(s, str)]
+            due = due_date(m.subject, text, signals, today)
+            if due is None:
+                continue
+            category = classify(m.subject, is_list=m.is_list, is_auto=m.is_auto)
+            domain = (m.from_addr or "").rsplit("@", 1)[-1].lower() if "@" in (m.from_addr or "") else ""
+            domain = defang_domains(domain) if _DOMAIN.fullmatch(domain) else texts["unknown"]
+            shown_date = due.strftime("%d.%m.%Y") if language == "de" else due.isoformat()
+            line = texts[category].format(domain=domain, date=shown_date)
+            if line in known:
+                continue
+            store.add_point(person, line, due=due.isoformat(), source="mail", private=True)
+            known.add(line)
+            room -= 1
 
     def _new_lines(self, found: list[tuple[str, list[MessageMeta]]]) -> list[str]:
         t = _texts(self.config.language)
