@@ -292,6 +292,27 @@ def test_a_file_over_25_mb_is_refused_without_reading_it(app):
     assert code == 413 and json.loads(body) == {"error": "the file is too large"}
 
 
+def test_a_busy_file_area_is_a_503_and_not_a_too_large_413(app, monkeypatch):
+    # C3-04: files.Busy is a LimitError; the delivery caught it as "too large" and told the browser 413
+    from personal_agent import files
+    from personal_agent.filecatalog import FileService
+
+    web, base, config, folder, session = app
+    (folder / "a.png").write_bytes(PNG)
+    fid = ids(base, session)["a.png"]
+
+    def busy(self, *args, **kwargs):
+        raise files.Busy("the catalog is busy")
+
+    for method, extra in (("read", None), ("resolve", {"If-None-Match": '"anything"'})):
+        monkeypatch.setattr(FileService, method, busy)
+        code, headers, body = raw(base, session, fid, extra=extra)
+        assert code == 503 and headers["Retry-After"] == "2", method
+        assert json.loads(body) == {"error": "busy, try again"}, method
+    monkeypatch.undo()
+    assert raw(base, session, fid)[0] == 200  # once the area is free again the file comes out
+
+
 # --- who may ask ------------------------------------------------------------------------------------------
 
 

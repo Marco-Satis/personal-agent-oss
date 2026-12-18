@@ -1449,6 +1449,9 @@ class WebHandler(Handler):
         except RootError:
             self._json(409, {"error": "the file root is not available"})
             return
+        except FilesBusy:  # C3-04: Busy is a LimitError, but a busy area is no oversized file
+            self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
+            return
         except LimitError:
             self._json(413, {"error": "the file is too large"})
             return
