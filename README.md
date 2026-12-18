@@ -1181,6 +1181,12 @@ prints the notice and exits 2; the next round sends it again to every channel of
 already took it may get it twice). A watcher on the same machine cannot notice that the machine itself is down:
 check from a second place for that.
 
+The background loops of `serve` (morning brief, rhythm, mail poll, trash and proactive clocks) mark every
+round in memory and the minute beat copies the marks into `alive.json`. A loop that stays silent for 30
+minutes or three of its own intervals, whichever is longer, raises one notice that names the loops and how
+long they have been quiet. A thread that died or hangs inside a round is found this way even though the
+process still answers `/healthz`.
+
 ### Updating instances
 
 One command updates one or several instances on a host, with a backup first and a way back. The code folder of

@@ -20,6 +20,7 @@ NOW = time.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1))
 @pytest.fixture(autouse=True)
 def no_health_retry(monkeypatch):
     monkeypatch.setattr(watch, "HEALTH_RETRY_S", 0)  # the tests decide about retries themselves
+    monkeypatch.setattr(watch, "_TICKS", {})  # the thread marks live in the process: no leak between tests
 
 
 def make_config(tmp_path, **kw):
@@ -304,3 +305,138 @@ def test_a_stopped_brief_is_one_notice_and_the_return_is_announced(tmp_path):
     code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
     assert text == "Personal agent is fine again (was: brief; 60 min)"
     assert len(notifier.sent) == 2
+
+
+# --- O-01: background threads of serve that stopped coming round --------------------------------------------------
+
+def ticked(config, marks, *, now=NOW):
+    """Mark threads as (age in seconds, interval) and write the beat, so alive.json carries the marks."""
+    for name, (age_s, every_s) in marks.items():
+        watch.tick_mark(name, every_s, now=now - age_s)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    assert beat(config.state_dir, now=now - 30)
+
+
+def test_beat_carries_the_thread_marks_and_an_empty_process_writes_none(tmp_path):
+    state = tmp_path / "state"
+    assert beat(state, now=NOW) and "ticks" not in read_alive(state)
+    watch.tick_mark("morning-brief", 30, now=NOW - 60)
+    watch.tick_mark("mail-poll", 300, now=NOW - 10)
+    assert beat(state, now=NOW)
+    assert read_alive(state)["ticks"] == {"morning-brief": {"time": round(NOW - 60), "every": 30},
+                                          "mail-poll": {"time": round(NOW - 10), "every": 300}}
+
+
+def test_a_thread_that_stopped_is_named_with_its_age_and_without_paths(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    ticked(config, {"rhythm-clock": (3 * 3600, 30), "morning-brief": (20, 30)})
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [
+        ("ticks", "background jobs stopped coming round: rhythm-clock 3 h")]
+    assert str(tmp_path) not in found[0].text
+
+
+def test_the_german_text_and_a_minute_age_under_two_hours(tmp_path):
+    config = make_config(tmp_path, language="de")
+    healthy(tmp_path, config)
+    ticked(config, {"mail-poll": (45 * 60, 300)})
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [(f.key, f.text) for f in found] == [
+        ("ticks", "Hintergrund-Aufgaben melden sich nicht mehr: mail-poll 45 min")]
+
+
+def test_the_limit_is_thirty_minutes_or_three_intervals_whichever_is_longer(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    ticked(config, {"short": (1790, 30), "long-a": (2690, 900), "long-b": (2710, 900)})
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [f.text for f in found] == ["background jobs stopped coming round: long-b 45 min"]
+    ticked(config, {"short": (1810, 30)})
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert "short 30 min" in found[0].text and "long-a" not in found[0].text
+
+
+def test_one_notice_for_several_threads_in_a_fixed_order(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    ticked(config, {"trash-clock": (3 * 3600, 30), "morning-brief": (5 * 3600, 30)})
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [f.key for f in found] == ["ticks"]
+    assert found[0].text == "background jobs stopped coming round: morning-brief 5 h, trash-clock 3 h"
+
+
+def test_an_alive_file_from_an_older_build_without_ticks_is_no_trouble(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    assert "ticks" not in read_alive(config.state_dir)
+    assert keys(config) == []
+
+
+@pytest.mark.parametrize("ticks", [
+    "text", ["a"], 7, None,  # the whole entry is not a table
+    {"Bad Name": {"time": 1, "every": 30}},  # a name outside the fixed pattern never reaches the message
+    {"x" * 40: {"time": 1, "every": 30}},
+    {"../etc": {"time": 1, "every": 30}},
+    {"rhythm-clock": "old"}, {"rhythm-clock": {}}, {"rhythm-clock": {"time": "1", "every": 30}},
+    {"rhythm-clock": {"time": -5, "every": 30}}, {"rhythm-clock": {"time": 1}},
+    {"rhythm-clock": {"time": True, "every": 30}}, {"rhythm-clock": {"time": 1, "every": 0}},
+])
+def test_broken_tick_entries_are_ignored_not_an_alarm(tmp_path, ticks):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    path = config.state_dir / "run" / "alive.json"
+    data = json.loads(path.read_text())
+    data["ticks"] = ticks
+    path.write_text(json.dumps(data))
+    assert keys(config) == []
+
+
+def test_a_stale_beat_is_one_alive_finding_without_the_thread_marks(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config, now=NOW - 5 * 3600)
+    ticked(config, {"rhythm-clock": (9 * 3600, 30)}, now=NOW - 5 * 3600)
+    assert keys(config) == ["alive"]
+
+
+def test_tick_mark_never_raises_and_keeps_its_name_table_small(tmp_path):
+    watch.tick_mark("bad", "soon")
+    watch.tick_mark("bad", None)
+    watch.tick_mark("bad", float("inf"))
+    watch.tick_mark("bad", 30, now="later")
+    assert watch._TICKS == {}
+    for number in range(40):
+        watch.tick_mark(f"t{number}", 30, now=NOW)
+    assert len(watch._TICKS) == watch._TICK_NAMES_MAX == 16
+    watch.tick_mark("t0", 60, now=NOW + 1)  # a known name still updates when the table is full
+    assert watch._TICKS["t0"] == (NOW + 1, 60)
+    watch.tick_mark("t0", 0, now=NOW + 2)  # an interval of zero becomes one second, not a division by nothing
+    assert watch._TICKS["t0"][1] == 1
+
+
+def test_thread_marks_come_from_many_threads_without_loss(tmp_path):
+    def mark(number):
+        for _ in range(200):
+            watch.tick_mark(f"w{number}", 30, now=NOW)
+            beat(tmp_path / "state", now=NOW)  # a beat in the middle of other threads' marks must not break
+
+    workers = [threading.Thread(target=mark, args=(n,)) for n in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert beat(tmp_path / "state", now=NOW)
+    assert sorted(read_alive(tmp_path / "state")["ticks"]) == [f"w{n}" for n in range(8)]
+
+
+def test_the_return_of_a_stopped_thread_is_announced_with_its_label(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    ticked(config, {"rhythm-clock": (3 * 3600, 30)})
+    notifier = FakeNotifier()
+    code, text = run_check(config, now=NOW, notifier=notifier, fetch=lambda url: True)
+    assert code == 0 and text == "Personal agent needs a look: background jobs stopped coming round: rhythm-clock 3 h"
+    watch.tick_mark("rhythm-clock", 30, now=NOW + 3500)
+    beat(config.state_dir, now=NOW + 3570)
+    code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
+    assert text == "Personal agent is fine again (was: background jobs; 60 min)"

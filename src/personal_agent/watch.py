@@ -12,6 +12,10 @@ A service cannot report its own death, so there are two parts:
   must not wait for Marco to miss its message). It sends an alert only when the state changes (fine -> trouble,
   trouble -> other trouble, trouble -> fine) and at most one reminder every 6 hours. The state lives
   in state/watch.json.
+- The background threads of `serve` (brief, rhythm, trash clock, proactive clock, mail check) mark every round with
+  `tick_mark`; `beat` copies the marks into alive.json (`ticks`), and the check names a thread that has not come
+  round for 30 minutes or three of its intervals (O-01: the beat comes from the session-watch loop, so a dead
+  thread beside it would not stop the beat).
 
 Texts are fixed sentences without paths or contents. When no alert channel is ready or delivery
 fails, the check exits 2 and keeps the old state, so the next run tries again and the job's own
@@ -24,6 +28,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -53,7 +58,11 @@ BRIEF_MAX_H = 36.0  # the brief is daily: a day and a half without a new one is 
 RHYTHM_DAILY_MAX_H = 36.0  # midday and evening updates are daily
 RHYTHM_WEEKLY_MAX_H = 8 * 24.0  # the weekly review comes once a week
 METRICS_MAX_H = 36.0  # one metrics line per day (metrics.SNAPSHOT_HOUR)
-ORDER = ("health", "web", "alive", "backup", "probe", "brief", "rhythm", "metrics")
+TICK_LATE_MIN_S = 1800  # a brief with a model polish or an API run takes minutes, so a tick is late only after 30 min
+TICK_LATE_FACTOR = 3  # ... or three of its own intervals, whichever is longer
+_TICK_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")  # the fixed thread names of serve; anything else is not reported
+_TICK_NAMES_MAX = 16
+ORDER = ("health", "web", "alive", "ticks", "backup", "probe", "brief", "rhythm", "metrics")
 
 TEXTS = {
     "en": {
@@ -64,6 +73,7 @@ TEXTS = {
         "web": "web app not answering",
         "alive": "no sign of life for {minutes} min",
         "alive_never": "no sign of life yet",
+        "ticks": "background jobs stopped coming round: {items}",
         "backup": "newest backup is {hours} h old",
         "backup_bad": "last backup is incomplete or failed its check",
         "backup_unknown": "newest backup has no recorded check",
@@ -73,9 +83,9 @@ TEXTS = {
         "rhythm": "rhythm updates stopped: {items}",
         "metrics": "daily metrics line is {age} old",
         "slot_midday": "midday", "slot_evening": "evening", "slot_weekly": "weekly",
-        "age_h": "{n} h", "age_d": "{n} days",
+        "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
-        "label_backup": "backup age", "label_probe": "restore test",
+        "label_ticks": "background jobs", "label_backup": "backup age", "label_probe": "restore test",
         "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
     },
     "de": {
@@ -86,6 +96,7 @@ TEXTS = {
         "web": "Web-App antwortet nicht",
         "alive": "kein Lebenszeichen seit {minutes} min",
         "alive_never": "noch kein Lebenszeichen",
+        "ticks": "Hintergrund-Aufgaben melden sich nicht mehr: {items}",
         "backup": "neueste Sicherung ist {hours} h alt",
         "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
         "backup_unknown": "neueste Sicherung hat kein Prüfergebnis",
@@ -95,9 +106,9 @@ TEXTS = {
         "rhythm": "Rhythmus-Meldungen sind ausgeblieben: {items}",
         "metrics": "Tageszeile der Messwerte ist {age} alt",
         "slot_midday": "Mittag", "slot_evening": "Abend", "slot_weekly": "Woche",
-        "age_h": "{n} h", "age_d": "{n} Tage",
+        "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
-        "label_backup": "Alter der Sicherung", "label_probe": "Wiederherstellungsprobe",
+        "label_ticks": "Hintergrund-Aufgaben", "label_backup": "Alter der Sicherung", "label_probe": "Wiederherstellungsprobe",
         "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
     },
 }
@@ -128,6 +139,26 @@ def build_id(repo: Path | None = None) -> str | None:
     return _builds[key]
 
 
+_TICKS: dict[str, tuple[float, int]] = {}  # thread name -> (last round, its interval in seconds), this process only
+_TICKS_LOCK = threading.Lock()
+
+
+def tick_mark(name: str, every_s: float, *, now: float | None = None) -> None:
+    """A background thread of serve says it came round (O-01). Never raises.
+
+    The beat copies the marks into alive.json. Without them the file only proves that the session-watch loop lives:
+    the brief, rhythm, trash, proactive and mail-check threads could all be dead and the beat would go on.
+    """
+    try:
+        stamp = time.time() if now is None else float(now)
+        every = max(1, int(every_s))
+    except (TypeError, ValueError, OverflowError):
+        return
+    with _TICKS_LOCK:
+        if name in _TICKS or len(_TICKS) < _TICK_NAMES_MAX:
+            _TICKS[name] = (stamp, every)
+
+
 def beat(state_dir: Path, *, now: float | None = None) -> bool:
     """Write state/run/alive.json. Never raises; False when it could not be written."""
     run = Path(state_dir) / "run"
@@ -141,6 +172,10 @@ def beat(state_dir: Path, *, now: float | None = None) -> bool:
     build = build_id()
     if build:
         payload["build"] = build
+    with _TICKS_LOCK:
+        ticks = {name: {"time": round(at), "every": every} for name, (at, every) in _TICKS.items()}
+    if ticks:
+        payload["ticks"] = ticks
     return write_private_json(run, ALIVE_FILE, payload, prefix=".alive-")
 
 
@@ -198,6 +233,8 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
         found.append(Finding("alive", t["alive_never"]))
     elif now - alive["time"] > alive_max_s:
         found.append(Finding("alive", t["alive"].format(minutes=int((now - alive["time"]) // 60))))
+    else:  # a stale sign of life already says everything; the thread marks only matter while the beat itself runs
+        found.extend(_tick_findings(alive, now, t))
     target = backup_dir(config.state_dir)
     archives = list_backups(target)
     created = read_created(target)
@@ -232,6 +269,32 @@ def _stamp(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         return None
     return float(value)
+
+
+def _tick_findings(alive: dict, now: float, t: dict) -> list[Finding]:
+    """Background threads that stopped coming round (O-01), named with the time since their last round.
+
+    A thread is late after 30 minutes or three of its own intervals, whichever is longer: a brief with a model
+    polish takes minutes and must not alarm. An alive.json without `ticks` (written by an older build) and
+    entries that are not well formed are ignored, so a broken file is never a false alarm. Names are checked against
+    the fixed thread-name pattern, so nothing but known words and ages reaches the message.
+    """
+    ticks = alive.get("ticks")
+    if not isinstance(ticks, dict):
+        return []
+    late = []
+    for name in sorted(ticks, key=str)[:_TICK_NAMES_MAX]:
+        entry = ticks[name]
+        if not isinstance(name, str) or not _TICK_NAME.fullmatch(name) or not isinstance(entry, dict):
+            continue
+        at, every = _stamp(entry.get("time")), _stamp(entry.get("every"))
+        if at is not None and every is not None and now - at > max(TICK_LATE_MIN_S, TICK_LATE_FACTOR * every):
+            late.append(f"{name} {_tick_age(now - at, t)}")
+    return [Finding("ticks", t["ticks"].format(items=", ".join(late)))] if late else []
+
+
+def _tick_age(seconds: float, t: dict) -> str:
+    return t["age_min"].format(n=int(seconds // 60)) if seconds < 7200 else _age(seconds, t)
 
 
 def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:

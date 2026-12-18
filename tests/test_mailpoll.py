@@ -255,6 +255,60 @@ def test_the_loop_survives_a_failed_check_and_stops():
     assert len(calls) == 2
 
 
+def test_a_named_loop_marks_before_the_delay_and_after_every_round_even_a_failed_one(monkeypatch):
+    from personal_agent import watch
+
+    monkeypatch.setattr(watch, "_TICKS", {})
+    stop, seen = threading.Event(), []
+
+    class Broken:
+        def tick(self):
+            seen.append(dict(watch._TICKS))
+            if len(seen) == 2:
+                stop.set()
+            raise RuntimeError("boom")
+
+    _poll_loop(Broken(), stop, 0.01, first_delay_s=0, name="mail-poll")
+    assert len(seen) == 2 and seen[0]["mail-poll"][1] == 1  # marked before the first check (0.01 s -> 1 s)
+    assert watch._TICKS["mail-poll"][0] >= seen[0]["mail-poll"][0]  # and again after the failed round
+
+
+def test_a_named_loop_that_waits_for_its_first_round_is_not_silent(monkeypatch):
+    from personal_agent import watch
+
+    monkeypatch.setattr(watch, "_TICKS", {})
+    stopped = threading.Event()
+    stopped.set()  # stopped during the start delay: the check never runs
+    _poll_loop(object(), stopped, 600, first_delay_s=5, name="mail-poll")
+    assert watch._TICKS["mail-poll"][1] == 600
+
+
+def test_a_loop_without_a_name_leaves_no_mark(monkeypatch):
+    from personal_agent import watch
+
+    monkeypatch.setattr(watch, "_TICKS", {})
+    stop = threading.Event()
+
+    class Once:
+        def tick(self):
+            stop.set()
+
+    _poll_loop(Once(), stop, 0.01, first_delay_s=0)
+    assert watch._TICKS == {}
+
+
+def test_the_mail_thread_carries_its_name_for_the_sign_of_life(config, monkeypatch):
+    from personal_agent import mailpoll
+
+    seen = []
+    monkeypatch.setattr(mailpoll, "_poll_loop", lambda *args, **kwargs: seen.append((args[2], kwargs)))
+    stop = threading.Event()
+    thread = start_mail_poll_thread(config, stop, Notifier())
+    assert thread is not None and thread.name == "mail-poll"
+    thread.join(timeout=5)
+    assert seen == [(300.0, {"name": "mail-poll"})]
+
+
 def test_describe_runs_once_per_config_state_and_the_check_has_its_own_share(config):
     clock, worker, notifier = Clock(), Worker(scan([], uidnext=6), address=None), Notifier()
     p = poller(config, worker, notifier, clock)

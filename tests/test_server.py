@@ -236,6 +236,62 @@ def test_brief_loop_survives_errors_and_stops():
     assert not thread.is_alive() and len(calls) == 3
 
 
+def test_a_named_brief_loop_marks_every_round_even_a_failed_one(monkeypatch):
+    from personal_agent import watch
+    from personal_agent.server import _brief_loop
+
+    monkeypatch.setattr(watch, "_TICKS", {})
+    stop, seen = threading.Event(), []
+
+    class Scheduler:
+        def tick(self):
+            seen.append(dict(watch._TICKS))
+            if len(seen) == 3:
+                stop.set()
+            raise RuntimeError("boom")
+
+    thread = threading.Thread(target=_brief_loop, args=(Scheduler(), stop, 0.01), kwargs={"name": "rhythm-clock"})
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive() and len(seen) == 3
+    assert seen[0]["rhythm-clock"][1] == 1  # marked before the first tick: a fresh thread is not silent
+    assert watch._TICKS["rhythm-clock"][0] >= seen[0]["rhythm-clock"][0]  # and again after the failed one
+
+
+def test_a_brief_loop_without_a_name_leaves_no_mark(monkeypatch):
+    from personal_agent import watch
+    from personal_agent.server import _brief_loop
+
+    monkeypatch.setattr(watch, "_TICKS", {})
+    stop = threading.Event()
+
+    class Scheduler:
+        def tick(self):
+            stop.set()
+
+    _brief_loop(Scheduler(), stop, 0.01)
+    assert watch._TICKS == {}
+
+
+def test_every_clock_thread_of_serve_carries_its_name_for_the_sign_of_life(tmp_path, monkeypatch):
+    from personal_agent import server
+
+    seen = {}
+    monkeypatch.setattr(server, "_brief_loop",
+                        lambda scheduler, stop, interval=30, name=None: seen.update({threading.current_thread().name: name}))
+    cfg = Config(**{**config(tmp_path).__dict__, "brief_time": (6, 5), "rhythm_midday": (12, 0), "discord_webhook": HOOK,
+                    "vault_dir": tmp_path / "vault", "modules": ("brief", "files", "focus")})
+    stop = threading.Event()
+    stop.set()
+    started = [starter(cfg, stop) for starter in (server.start_brief_thread, server.start_rhythm_thread,
+                                                   server.start_trash_thread, server.start_proactive_thread)]
+    assert all(thread is not None for thread in started)
+    for thread in started:
+        thread.join(timeout=5)
+    assert seen == {thread.name: thread.name for thread in started}  # the mark name is the thread name
+    assert sorted(seen) == ["morning-brief", "proactive-clock", "rhythm", "trash-clock"]
+
+
 def test_brief_thread_only_with_brief_time(tmp_path, caplog, monkeypatch):
     import logging
 

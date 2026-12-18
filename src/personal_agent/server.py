@@ -806,13 +806,24 @@ def _watch_loop(agent: Agent, stop: threading.Event, interval_s: int = 60) -> No
         record_daily(agent.config)  # K1: one line of numbers per day; never raises
 
 
-def _brief_loop(scheduler: "BriefScheduler", stop: threading.Event, interval_s: float = 30) -> None:
-    """Tick the morning brief scheduler until stop is set. A failed tick never ends the loop."""
+def _brief_loop(scheduler: "BriefScheduler", stop: threading.Event, interval_s: float = 30,
+                name: str | None = None) -> None:
+    """Tick the morning brief scheduler until stop is set. A failed tick never ends the loop.
+
+    With a name, every round (also a failed one) is marked for the sign of life (watch.tick_mark, O-01), so a thread
+    that died or hangs shows up in `watch check`.
+    """
+    from .watch import tick_mark
+
     while not stop.is_set():
+        if name:
+            tick_mark(name, interval_s)
         try:
             scheduler.tick()
         except Exception as exc:  # noqa: BLE001 - log the type only, keep scheduling
             log.error("morning brief tick failed: %s", type(exc).__name__)
+        if name:
+            tick_mark(name, interval_s)
         if stop.wait(interval_s):
             break
 
@@ -828,7 +839,7 @@ def start_brief_thread(config: Config, stop: threading.Event,
     from .brief import BriefScheduler
 
     thread = threading.Thread(target=_brief_loop, args=(BriefScheduler(config, notifier=notifier), stop),
-                              daemon=True, name="morning-brief")
+                              kwargs={"name": "morning-brief"}, daemon=True, name="morning-brief")
     thread.start()
     hour, minute = config.brief_time
     log.info("morning brief daily at %02d:%02d (grace %d min)", hour, minute, config.brief_grace_min)
@@ -843,7 +854,8 @@ def start_rhythm_thread(config: Config, stop: threading.Event,
     scheduler = RhythmScheduler(config, notifier=notifier)
     if not scheduler.active:
         return None
-    thread = threading.Thread(target=_brief_loop, args=(scheduler, stop), daemon=True, name="rhythm")
+    thread = threading.Thread(target=_brief_loop, args=(scheduler, stop), kwargs={"name": "rhythm"}, daemon=True,
+                              name="rhythm")
     thread.start()
     log.info("rhythm updates on (midday %s, evening %s, weekly %s)", config.rhythm_midday,
              config.rhythm_evening, config.rhythm_weekly)
@@ -859,7 +871,7 @@ def start_trash_thread(config: Config, stop: threading.Event,
     from .filepurge import TrashScheduler
 
     thread = threading.Thread(target=_brief_loop, args=(TrashScheduler(config, notifier=notifier), stop, 300),
-                              daemon=True, name="trash-clock")
+                              kwargs={"name": "trash-clock"}, daemon=True, name="trash-clock")
     thread.start()
     log.info("trash clock on (a dry run unless PA_FILES_PURGE=on)")
     return thread
@@ -874,7 +886,7 @@ def start_proactive_thread(config: Config, stop: threading.Event,
     from .proactive_tick import ProactiveScheduler
 
     thread = threading.Thread(target=_brief_loop, args=(ProactiveScheduler(config, notifier=notifier), stop, 300),
-                              daemon=True, name="proactive-clock")
+                              kwargs={"name": "proactive-clock"}, daemon=True, name="proactive-clock")
     thread.start()
     log.info("proactive clock on (idle until PA_PROACTIVE is dry or on)")
     return thread

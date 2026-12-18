@@ -399,8 +399,16 @@ class MailPoller:
 
 
 def _poll_loop(poller: MailPoller, stop: threading.Event, interval_s: float,
-               first_delay_s: float = FIRST_DELAY_S) -> None:
-    """Check the mail until stop is set. A failed check never ends the loop."""
+               first_delay_s: float = FIRST_DELAY_S, name: str | None = None) -> None:
+    """Check the mail until stop is set. A failed check never ends the loop.
+
+    With a name, every round is marked for the sign of life (watch.tick_mark, O-01); the first mark comes before
+    the start delay, so a freshly started thread is never reported as silent.
+    """
+    from .watch import tick_mark
+
+    if name:
+        tick_mark(name, interval_s)
     if stop.wait(first_delay_s):
         return
     while True:
@@ -408,6 +416,8 @@ def _poll_loop(poller: MailPoller, stop: threading.Event, interval_s: float,
             poller.tick()
         except Exception as exc:  # noqa: BLE001 - log the type only, keep polling
             log.error("mail poll failed: %s", type(exc).__name__)
+        if name:
+            tick_mark(name, interval_s)
         if stop.wait(interval_s):
             return
 
@@ -423,7 +433,7 @@ def start_mail_poll_thread(config: "Config", stop: threading.Event,
         return None
     poller = MailPoller(config, service, notifier)
     thread = threading.Thread(target=_poll_loop, args=(poller, stop, config.mail_poll_min * 60.0),
-                              daemon=True, name="mail-poll")
+                              kwargs={"name": "mail-poll"}, daemon=True, name="mail-poll")
     thread.start()
     log.info("mail check every %d min (push: %s, sort: %s)", config.mail_poll_min, config.mail_push,
              "on" if config.mail_sort else "off")
