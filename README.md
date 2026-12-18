@@ -850,8 +850,9 @@ without one keeps its name.
 | `mail draft <id>` | puts the reply in `outputs/drafts/<id>.md` (the assistant writes it there, with your approval) into the account's drafts folder; you send it from your mail program, or with `mail send <id>` (off by default) |
 
 Over remote channels (Telegram, ntfy, the phone shortcut) `PA_MAIL_TELEGRAM` limits what is shown: `off`,
-`counts` (default), `subjects` or `full`; `mail show`, `search`, `draft` and `trust` need `full`, and one-time codes in
-subjects and bodies are masked there.
+`counts` (default), `subjects` or `full`; `mail show`, `search` and `draft` need `full`, and one-time codes in
+subjects and bodies are masked there. `mail trust` never runs over a remote channel, not even with `full`: confirming a
+bank account is a payment decision and works in the terminal or the app only.
 
 Sorting uses fixed rules, not a model, so a mail can never talk its way into another category. Mailbox
 health shows up in `mail` and in the morning brief: a failed login (often a changed app password), a check

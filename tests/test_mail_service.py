@@ -309,12 +309,40 @@ def test_draft_reports_worker_refusals(config):
     assert error and "timeout" in text
 
 
-def test_draft_and_trust_need_full_mode_on_telegram(config, monkeypatch):
+def test_draft_needs_full_mode_on_telegram(config, monkeypatch):
     monkeypatch.setenv("PA_MAIL_TELEGRAM", "subjects")
     svc = service(Config.from_env(), StubWorker(scan=scan_response([record(1, "x")])))
-    for kind in ("draft", "trust"):
-        text, error = svc.command(parse_mail_command(f"mail {kind} abcdef"), "telegram")
-        assert "PA_MAIL_TELEGRAM=full" in text
+    text, error = svc.command(parse_mail_command("mail draft abcdef"), "telegram")
+    assert "PA_MAIL_TELEGRAM=full" in text
+
+
+@pytest.mark.parametrize("mode", ["subjects", "full"])
+def test_trust_never_runs_over_telegram(config, monkeypatch, mode):
+    """Review C2-05: confirming a bank account is a payment decision. Even with PA_MAIL_TELEGRAM=full a Telegram
+    message must not confirm it, and nothing may be written to the payee store."""
+    monkeypatch.setenv("PA_MAIL_TELEGRAM", mode)
+    cfg = Config.from_env()
+    worker = StubWorker(scan=scan_response([record(1, "Rechnung", sender="bill@shop.example")]),
+                        body=body(f"IBAN {IBAN_A}"))
+    svc = service(cfg, worker)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    text, error = svc.command(parse_mail_command(f"mail trust {ref}"), "telegram")
+    assert "terminal or the app only" in text and "1 bank account" not in text
+    assert [c.status for c in PayeeStore(cfg.state_dir).check("bill@shop.example", [IBAN_A])] == ["new"]
+    shown, _ = svc.command(parse_mail_command(f"mail show {ref}"))
+    assert "known for this sender" not in shown
+    text, error = svc.command(parse_mail_command(f"mail trust {ref}"))
+    assert not error and "1 bank account" in text
+
+
+def test_telegram_usage_line_does_not_offer_trust(config, monkeypatch):
+    monkeypatch.setenv("PA_MAIL_TELEGRAM", "full")
+    svc = service(Config.from_env(), StubWorker(scan=scan_response([record(1, "x")])))
+    usage, _ = svc.command(parse_mail_command("mail draft nothex"), "telegram")
+    assert "mail draft <id>" in usage and "trust" not in usage
+    usage, _ = svc.command(parse_mail_command("mail draft nothex"), "console")
+    assert "mail trust <id>" in usage
 
 
 @pytest.mark.parametrize("text,kind", [

@@ -1234,7 +1234,9 @@ class MailService:
         mode = self.telegram_mode()
         if mode == "off":
             return False
-        if kind in ("mail_show", "mail_search", "mail_draft", "mail_trust"):
+        if kind == "mail_trust":
+            return False  # confirming a bank account is a payment decision: terminal or app only (review C2-05)
+        if kind in ("mail_show", "mail_search", "mail_draft"):
             return mode == "full"
         return True
 
@@ -1291,12 +1293,16 @@ class MailService:
         if not self.available(cmd.kind, channel):
             if self.telegram_mode() == "off":
                 return "Mail is not available over Telegram (PA_MAIL_TELEGRAM=off).", False
-            return "Not available over Telegram: mail show, search, draft and trust need PA_MAIL_TELEGRAM=full.", False
+            if cmd.kind == "mail_trust":
+                return "mail trust confirms a bank account and works in the terminal or the app only, not over Telegram.", False
+            return "Not available over Telegram: mail show, search and draft need PA_MAIL_TELEGRAM=full.", False
         if cmd.kind == "mail_usage":
             usage = "usage: mail · mail refresh"
             if self.available("mail_show", channel):
                 usage += (f" · mail search <text, {SEARCH_MIN}–{SEARCH_MAX} characters> · mail show <id>"
-                          " · mail draft <id> · mail trust <id>")
+                          " · mail draft <id>")
+                if self.available("mail_trust", channel):
+                    usage += " · mail trust <id>"
             return usage, False
         if cmd.kind == "mail_show":
             return self._show(cmd.arg, channel)
