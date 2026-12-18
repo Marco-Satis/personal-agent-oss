@@ -94,6 +94,7 @@ def test_scan_reads_headers_without_changing_anything(server, certs):
     assert first["from_addr"] == "alice@example.org" and first["subject"] == "Re: Budget"
     assert first["flags"] == {"seen": False, "answered": False} and second["flags"]["seen"] is True
     assert second["from_name"] == "Bob"
+    assert first["message_id"] == "<m1@example.org>"  # a reply draft threads on it (C2-06)
     assert any(c.startswith("EXAMINE") for c in srv.commands) and not any(c.startswith("SELECT") for c in srv.commands)
     assert "UID SEARCH SINCE 19-Sep-2026" in srv.commands
     assert_read_only(srv)

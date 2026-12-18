@@ -1107,7 +1107,7 @@ def message_record(uid: int, items: dict) -> dict:
         "uid": uid, "date": parse_internaldate(internal if isinstance(internal, bytes) else None),
         "flags": {"seen": seen, "answered": answered}, "size": _int_item(items.get("RFC822.SIZE")),
         "from_name": "", "from_addr": None, "subject": UNREADABLE, "list": False, "auto": False,
-        "to_count": 0, "cc_count": 0,
+        "to_count": 0, "cc_count": 0, "message_id": None,
     }
     header = items.get("HEADER")
     try:
@@ -1118,6 +1118,7 @@ def message_record(uid: int, items: dict) -> dict:
     record.update(
         from_name=sender.name, from_addr=sender.addr, subject=fields["subject"], list=fields["list"],
         auto=fields["auto"], to_count=fields["to_count"], cc_count=fields["cc_count"],
+        message_id=fields["message_id"],
     )
     if record["date"] is None:
         record["date"] = fields["date"]

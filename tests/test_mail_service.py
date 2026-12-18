@@ -280,6 +280,37 @@ def test_draft_sends_the_vault_file_to_the_worker(config):
     assert payload["subject"] == "Re: Anfrage Termin" and "danke" in payload["body"]
 
 
+def test_draft_threads_on_the_original_message_id(config):
+    rec = record(1, "Anfrage Termin")
+    rec["message_id"] = "<orig-1@example.org>"
+    worker = StubWorker(scan=scan_response([rec]), draft={"ok": True, "errors": [], "account": "work", "folder": "Drafts"})
+    svc = service(config, worker)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    write_draft(config, ref)
+    text, error = svc.command(parse_mail_command(f"mail draft {ref}"))
+    assert not error
+    [(_, payload)] = [c for c in worker.calls if c[0] == "draft"]
+    assert payload["in_reply_to"] == "<orig-1@example.org>"
+
+
+@pytest.mark.parametrize("message_id", [None, "no-brackets@example.org", "<a@x> <b@y>", "<bad id@x>",
+                                        "<" + "a" * 300 + "@x>", 42])
+def test_draft_without_a_usable_message_id_sends_no_in_reply_to(config, message_id):
+    # An old worker delivers no id, a hostile one could deliver anything: the cache must not pass it on.
+    rec = record(1, "Anfrage Termin")
+    rec["message_id"] = message_id
+    worker = StubWorker(scan=scan_response([rec]), draft={"ok": True, "errors": [], "account": "work", "folder": "Drafts"})
+    svc = service(config, worker)
+    svc.refresh(True, "console")
+    ref = first_ref(svc)
+    write_draft(config, ref)
+    text, error = svc.command(parse_mail_command(f"mail draft {ref}"))
+    assert not error
+    [(_, payload)] = [c for c in worker.calls if c[0] == "draft"]
+    assert "in_reply_to" not in payload
+
+
 def test_draft_refuses_a_symlink_out_of_the_vault(config, tmp_path):
     worker = StubWorker(scan=scan_response([record(1, "Anfrage")]), draft={"ok": True})
     svc = service(config, worker)

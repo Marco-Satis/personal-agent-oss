@@ -54,8 +54,8 @@ from .mailconfig import (
     worker_paths,
     worker_uid,
 )
-from .mailparse import SIGNAL_CODES, SIGNAL_TEXTS, clean_block, clean_line, display_subject, domain_of, \
-    mask_codes, message_ref
+from .mailparse import MESSAGE_ID_RE, SIGNAL_CODES, SIGNAL_TEXTS, clean_block, clean_line, display_subject, \
+    domain_of, mask_codes, message_ref
 from .mailtriage import PayeeStore, category_counts, classify, find_ibans, health_notes, mask_iban, payee_lines, \
     sort_action
 from .mailtriage import label as category_label
@@ -475,6 +475,7 @@ class MessageMeta:
     is_list: bool
     is_auto: bool
     size: int
+    message_id: str | None = None  # RFC 5322 id, only if well-formed; a reply draft threads on it (review C2-06)
 
     @property
     def key(self) -> tuple[str, str, int, int]:
@@ -555,6 +556,12 @@ def _address(value: object) -> str | None:
     return value.lower()
 
 
+def _message_id(value: object) -> str | None:
+    """The Message-ID of a mail if it is one well-formed id (no whitespace, no angle brackets inside), else None.
+    It comes from a header the sender controls and ends up in a header of our draft, so it is re-checked here."""
+    return value if isinstance(value, str) and MESSAGE_ID_RE.fullmatch(value) else None
+
+
 def clean_record(raw: object) -> dict | None:
     """One message record (from the cache file or the worker) re-validated and re-cleaned."""
     if not isinstance(raw, dict):
@@ -578,6 +585,7 @@ def clean_record(raw: object) -> dict | None:
         "list": is_list is True,
         "auto": is_auto is True,
         "size": _count(raw.get("size")) or 0,
+        "message_id": _message_id(raw.get("message_id")),
     }
 
 
@@ -664,7 +672,7 @@ def _view(data: dict) -> CacheView:
                 MessageMeta(ref=r["ref"], account=name, folder=folder, uidvalidity=info["uidvalidity"] or 0,
                             uid=r["uid"], date=r["date"], from_name=r["from_name"], from_addr=r["from_addr"],
                             subject=r["subject"], seen=r["seen"], answered=r["answered"], is_list=r["list"],
-                            is_auto=r["auto"], size=r["size"])
+                            is_auto=r["auto"], size=r["size"], message_id=r.get("message_id"))
                 for r in info["messages_window"])
             folders.append(FolderView(folder, info["uidvalidity"], info["uidnext"], info["messages"],
                                       info["unseen"], info["checked_at"], info["error"], window))
@@ -1999,7 +2007,7 @@ class MailService:
             meta = MessageMeta(ref="", account=account, folder="INBOX", uidvalidity=validity, uid=r["uid"],
                                date=r["date"], from_name=r["from_name"], from_addr=r["from_addr"],
                                subject=r["subject"], seen=r["seen"], answered=r["answered"], is_list=r["list"],
-                               is_auto=r["auto"], size=r["size"])
+                               is_auto=r["auto"], size=r["size"], message_id=r["message_id"])
             if self._is_handled(handled, meta):
                 continue
             action = sort_action(classify(meta.subject, is_list=meta.is_list, is_auto=meta.is_auto),
@@ -2381,9 +2389,11 @@ class MailService:
             return "draft not saved now (too many mail requests this hour; try later)", True
         subject = meta.subject if meta.subject.lower().startswith(("re:", "aw:")) else f"Re: {meta.subject}"
         try:
-            response = self.worker.call("draft", {"account": meta.account, "to": meta.from_addr,
-                                                  "subject": subject, "body": body,
-                                                  "forbidden_roots": self.forbidden_roots()})
+            request = {"account": meta.account, "to": meta.from_addr, "subject": subject, "body": body,
+                       "forbidden_roots": self.forbidden_roots()}
+            if meta.message_id:  # the draft threads with the mail it answers (In-Reply-To, References)
+                request["in_reply_to"] = meta.message_id
+            response = self.worker.call("draft", request)
         except WorkerError as exc:
             return f"draft not saved ({exc.code})", True
         if not response.get("ok"):

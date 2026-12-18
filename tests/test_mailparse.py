@@ -94,6 +94,22 @@ def test_parse_headers_flags():
     assert fields["list"] and fields["auto"] and fields["message_id_ok"]
 
 
+@pytest.mark.parametrize("header, expected", [
+    ("Message-ID: <abc@shop.example>\r\n", "<abc@shop.example>"),
+    ("Message-ID:   <spaced@shop.example>  \r\n", "<spaced@shop.example>"),
+    ("Message-ID: abc@shop.example\r\n", None),  # no angle brackets
+    ("Message-ID: <a@x> <b@y>\r\n", None),  # two ids in one header
+    ("Message-ID: <a b@x>\r\n", None),  # whitespace inside
+    ("Message-ID: <" + "a" * 300 + "@x>\r\n", None),  # longer than 250 characters
+    ("Message-ID: <x@y>\r\nX-Other: 1\r\n", "<x@y>"),
+    ("X-Other: 1\r\n", None),  # header missing
+])
+def test_parse_headers_exposes_only_a_well_formed_message_id(header, expected):
+    fields = parse_headers(("From: a@example.org\r\n" + header + "\r\n").encode())
+    assert fields["message_id"] == expected
+    assert fields["message_id_ok"] is (expected is not None)
+
+
 def test_plain_is_preferred_and_html_converted():
     body = extract_body(alternative("the plain part", "<p>the <b>html</b> part</p>"))
     assert body.source == "plain" and body.text == "the plain part"

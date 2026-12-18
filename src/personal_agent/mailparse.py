@@ -534,6 +534,7 @@ def parse_headers(raw: bytes) -> dict:
         "list": bool(fields.get("list-id") or fields.get("list-unsubscribe")) or precedence in ("list", "bulk"),
         "auto": bool(auto and auto != "no") or precedence in ("bulk", "junk", "auto_reply"),
         "message_id_ok": bool(MESSAGE_ID_RE.fullmatch(message_id)),
+        "message_id": message_id if MESSAGE_ID_RE.fullmatch(message_id) else None,
     }
 
 
