@@ -266,10 +266,10 @@ def focus_summary(config: "Config", now_ts: float) -> tuple[str, tuple[str, ...]
 
 
 def proactive_summary(config: "Config", now: datetime) -> str:
-    """One count line of the notices the agent held back by its daily limit (journal only, no content)."""
+    """The notices the agent held back: one count line and below it their texts (fixed templates, never mail text)."""
     from . import proactive
 
-    return proactive.digest_line(config.state_dir, now, config.language)
+    return proactive.held_back_summary(config.state_dir, now, config.language)
 
 
 HINTS_FILE = "steward_hints.json"
@@ -1217,6 +1217,7 @@ class BriefScheduler:
                 from . import proactive  # P0b: the brief went out; one journal line, never raises
 
                 proactive.observe_run(self.config.state_dir, "existing.brief", now=now_ts)
+                proactive.clear_collected(self.config.state_dir, now_ts)  # listed in this brief: nothing waits twice
                 return "sent"
             return "failed"
         finally:

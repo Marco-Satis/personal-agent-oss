@@ -464,6 +464,108 @@ def digest_line(state_dir: Path | str, now: datetime, language: str = "en") -> s
     return DIGEST_TEXTS.get(language, DIGEST_TEXTS["en"]).format(n=n) if n > 0 else ""
 
 
+# --- collected texts (P0b) --------------------------------------------------------------------------------
+#
+# A notice that mode `on` holds back (daily limit, quiet hours, low-time day) is not lost: its rendered text waits in
+# proactive_collected.json until the next morning brief or evening update lists and clears it. The text is only what
+# `render` made of checked facts and a fixed template, so no mail, chat or web text can get in here.
+
+COLLECTED_FILE = "proactive_collected.json"
+COLLECTED_VERSION = 1
+COLLECTED_CAP = 128 * 1024
+COLLECTED_MAX = 50
+COLLECTED_TEXT_MAX = 300
+
+
+def _load_collected(directory: Path) -> list[dict]:
+    """The stored items (oldest first); a missing or unusable file means none (an unusable one is set aside)."""
+    data = read_private_json(directory, COLLECTED_FILE, COLLECTED_CAP, COLLECTED_VERSION, set_aside=True)
+    items = data.get("items") if data else None
+    if not isinstance(items, list):
+        return []
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        t, text = item.get("t"), item.get("text")
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+            continue
+        if not isinstance(text, str) or not text:
+            continue
+        out.append({"t": float(t), "rule": str(item.get("rule", ""))[:64], "key": str(item.get("key", ""))[:64],
+                    "reason": str(item.get("reason", ""))[:32], "text": text[:COLLECTED_TEXT_MAX]})
+    return out
+
+
+def _store_collected(directory: Path, items: list[dict]) -> bool:
+    return persist_or_warn(directory, COLLECTED_FILE, {"version": COLLECTED_VERSION, "items": items},
+                           prefix=".proactive-collected-",
+                           what="held-back proactive notices are lost: the brief will not list them")
+
+
+def collect_text(state_dir: Path | str, now_ts: float, rule_id: str, key: str, reason: str, text: str) -> bool:
+    """Keep the rendered `text` of a held-back notice for the next brief or evening update.
+
+    At most COLLECTED_MAX items: a newer notice of the same rule and key replaces the older one, and when the file is
+    full the oldest item falls away. Never raises (a collector must not break an evaluation); True when stored.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        directory = Path(state_dir)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with file_lock(directory / COLLECTED_FILE):
+            items = [i for i in _load_collected(directory) if not (i["rule"] == rule_id and i["key"] == key)]
+            items.append({"t": float(now_ts), "rule": rule_id[:64], "key": key[:64], "reason": reason[:32],
+                          "text": text[:COLLECTED_TEXT_MAX]})
+            return _store_collected(directory, items[-COLLECTED_MAX:])
+    except Exception as exc:  # noqa: BLE001 - collecting is best effort by contract
+        log.warning("could not collect a held-back proactive notice (%s)", type(exc).__name__)
+        return False
+
+
+def collected_lines(state_dir: Path | str, now: datetime, window_s: int = DIGEST_WINDOW_S) -> list[str]:
+    """The held-back texts of the window before `now`, oldest first, each as "- text". Never raises."""
+    try:
+        until = now.timestamp()
+        since = until - window_s
+        items = _load_collected(Path(state_dir))
+        return [f"- {i['text']}" for i in items if since <= i["t"] <= until]
+    except Exception as exc:  # noqa: BLE001 - a brief never fails because of this
+        log.warning("held-back proactive notices unreadable (%s)", type(exc).__name__)
+        return []
+
+
+def clear_collected(state_dir: Path | str, upto_ts: float) -> None:
+    """Drop the items collected up to `upto_ts` (what a brief just listed); later ones stay. Never raises."""
+    try:
+        directory = Path(state_dir)
+        with file_lock(directory / COLLECTED_FILE):
+            items = _load_collected(directory)
+            keep = [i for i in items if i["t"] > upto_ts]
+            if len(keep) != len(items):
+                _store_collected(directory, keep)
+    except Exception as exc:  # noqa: BLE001 - clearing is best effort by contract
+        log.warning("could not clear the held-back proactive notices (%s)", type(exc).__name__)
+
+
+DIGEST_LISTED_TEXTS = {
+    "en": "Held back: {n} notices the agent would have sent on its own (last 24 hours)",
+    "de": "Zurückgehalten: {n} Hinweise, die der Agent von sich aus gesendet hätte (letzte 24 Stunden)",
+}
+
+
+def held_back_summary(state_dir: Path | str, now: datetime, language: str = "en") -> str:
+    """Brief and evening block: the count line of the digest and, below it, the held-back texts. "" if none."""
+    count = digest_line(state_dir, now, language)
+    lines = collected_lines(state_dir, now)
+    if not count and not lines:
+        return ""
+    if not count:
+        count = DIGEST_LISTED_TEXTS.get(language, DIGEST_LISTED_TEXTS["en"]).format(n=len(lines))
+    return "\n".join([count, *lines])
+
+
 # --- pause (P1c) ------------------------------------------------------------------------------------------
 
 PAUSED_FILE = "proactive_paused.json"
@@ -526,8 +628,12 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
     if is_paused(directory, rule.id, now.timestamp()):
         return done("dry" if dry else "suppressed", "rule_paused")
     if in_quiet_hours(now, config.quiet):
+        if not dry:
+            collect_text(directory, now.timestamp(), rule.id, key, "quiet_hours", text)
         return done("dry" if dry else "suppressed", "quiet_hours")
     if is_low_time_day(directory, now.date()):
+        if not dry:
+            collect_text(directory, now.timestamp(), rule.id, key, "low_time_day", text)
         return done("dry" if dry else "suppressed", "low_time_day")
 
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -541,6 +647,8 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
         if last is not None and now_ts - last < rule.throttle.window_s:
             return done("dry" if dry else "suppressed", "duplicate_within_window")
         if bucket["sent"] >= config.daily_limit:
+            if not dry:
+                collect_text(directory, now_ts, rule.id, key, "daily_limit", text)
             return done("dry" if dry else "collected", "daily_limit")
         if not dry:
             if deliver is None:

@@ -115,9 +115,9 @@ def take_snapshot(config: "Config", now: float) -> Snapshot:
             tasks = TaskBoard(config.state_dir).counts()
         except Exception as exc:  # noqa: BLE001
             log.warning("rhythm: task board unreadable (%s)", type(exc).__name__)
-    from . import proactive  # digest_line never raises
+    from . import proactive  # held_back_summary never raises
 
-    held_back = proactive.digest_line(config.state_dir, datetime.fromtimestamp(now), config.language)
+    held_back = proactive.held_back_summary(config.state_dir, datetime.fromtimestamp(now), config.language)
     return Snapshot(mails, health, tasks, held_back)
 
 
@@ -306,7 +306,7 @@ class RhythmScheduler:
                 if slot == "evening":
                     lines += focus_evening_lines(self.config, now)
                     if snap.proactive:
-                        lines.append(snap.proactive)
+                        lines.extend(snap.proactive.split("\n"))
             # Marked before sending: a crash mid-send must not repeat the message on restart.
             self._mark(state, slot, key, now)
             if self._deliver(slot, key, title, lines):
@@ -315,6 +315,8 @@ class RhythmScheduler:
                 from . import proactive  # P0b: the update went out; one journal line per slot, never raises
 
                 proactive.observe_run(self.config.state_dir, "existing.rhythm", f"{today.isoformat()}.{slot}", now=now)
+                if slot == "evening":
+                    proactive.clear_collected(self.config.state_dir, now)  # listed in this update: nothing waits twice
                 continue
             tries = self._tries(slot, key) + 1
             if tries < MAX_TRIES:
