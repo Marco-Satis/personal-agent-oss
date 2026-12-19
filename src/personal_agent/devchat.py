@@ -53,6 +53,7 @@ JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{16,32}")
 MAX_TEXT = 2000
 MAX_QUEUED = 5
 MAX_JOBS = 20
+MAX_JOBS_PER_DEVICE = 8  # one phone cannot fill the whole table and lock the others out (review C2-13)
 JOB_TTL_S = 600
 STALE_JOB_S = 3600  # a job not done after an hour (5 queued turns of at most 10 min) is dropped (T-29)
 WAIT_S = 25.0
@@ -226,6 +227,8 @@ class DeviceChat:
                 return 429, {"error": "too many messages, wait a minute"}
             recent.append(now)
             self._expire(now)
+            if sum(1 for open_job in self._jobs.values() if open_job.device == device) >= MAX_JOBS_PER_DEVICE:
+                return 429, {"error": "too many open replies, fetch them first"}
             if len(self._jobs) >= MAX_JOBS:
                 return 429, {"error": "too many open replies, fetch them first"}
             job = Job(secrets.token_urlsafe(16), device, text, now)

@@ -14,7 +14,8 @@ from personal_agent import assistant as assistant_mod
 from personal_agent.approval import MAIN_LABELS
 from personal_agent.cli import main
 from personal_agent.config import Config
-from personal_agent.devchat import DEVICES_FILE, DeviceChat, DeviceError, DeviceStore, DenyingDeviceChannel
+from personal_agent.devchat import (DEVICES_FILE, MAX_JOBS_PER_DEVICE, DeviceChat, DeviceError, DeviceStore,
+                                    DenyingDeviceChannel)
 from personal_agent.server import Agent, make_server
 from personal_agent.telephony import FakeProvider
 
@@ -126,6 +127,20 @@ def test_pins_are_never_handled(chat):
     for text in ("Termin am 12.03. um 14 Uhr", "Code Review für PR 1234", "Passwort-Manager 2026?",
                  "Rechnung 2024 über 499 Euro"):
         assert chat.submit("ipad", text)[0] == 202, text  # ordinary numbers still go through
+
+
+def test_one_device_cannot_fill_the_table_for_the_others(chat):
+    ids = []
+    for n in range(MAX_JOBS_PER_DEVICE):  # replies nobody fetches stay open
+        code, payload = chat.submit("iphone", f"fokus {n}")
+        assert code == 202
+        run(chat)
+        ids.append(payload["id"])
+    assert chat.submit("iphone", "fokus more") == (429, {"error": "too many open replies, fetch them first"})
+    assert chat.submit("ipad", "fokus other")[0] == 202  # the other phone is not locked out (C2-13)
+    assert chat.result("iphone", ids[0], 0)[0] == 200  # fetching a reply frees a slot
+    assert chat.submit("iphone", "fokus again")[0] == 202
+    run(chat)
 
 
 def test_rate_limits(chat):

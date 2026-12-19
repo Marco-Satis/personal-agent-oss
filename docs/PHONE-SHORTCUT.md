@@ -49,7 +49,8 @@ Add an **If** after step 3: when there is no `reply`, call **Get Contents of URL
 A reply can be fetched once and is kept for 10 minutes.
 
 If the answer has neither `reply` nor `id`, show its `error` field: at most 10 messages a minute per
-phone, and too many open replies or a full queue answer the same way.
+phone, and too many open replies (at most 8 per phone, 20 in total) or a full queue answer the same way.
+Fetching a reply frees its slot.
 
 ## Android
 
