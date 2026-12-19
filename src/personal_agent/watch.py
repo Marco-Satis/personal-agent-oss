@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from . import __version__
+from .notify_stats import NotifyStats, loss_counts
 from .statefiles import aside_files, read_private_json, write_private_json
 
 if TYPE_CHECKING:
@@ -97,6 +98,9 @@ TEXTS = {
         "rhythm": "rhythm updates stopped: {items}",
         "metrics": "daily metrics line is {age} old",
         "slot_midday": "midday", "slot_evening": "evening", "slot_weekly": "weekly",
+        "hint": "Delivery today: {items}",
+        "hint_lost": "{n} {kind} not delivered",
+        "hint_unrouted": "{n} {kind} without any channel",
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
         "label_ticks": "background jobs", "label_login": "Claude login", "label_disk": "disk space",
@@ -126,6 +130,9 @@ TEXTS = {
         "rhythm": "Rhythmus-Meldungen sind ausgeblieben: {items}",
         "metrics": "Tageszeile der Messwerte ist {age} alt",
         "slot_midday": "Mittag", "slot_evening": "Abend", "slot_weekly": "Woche",
+        "hint": "Zustellung heute: {items}",
+        "hint_lost": "{n} {kind} nicht zugestellt",
+        "hint_unrouted": "{n} {kind} ohne Kanal",
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
         "label_ticks": "Hintergrund-Aufgaben", "label_login": "Claude-Login", "label_disk": "Plattenplatz",
@@ -471,6 +478,15 @@ def status(config: "Config", *, now: float) -> dict:
     return {"agent": agent, "backup": backup, "probe": probe}
 
 
+def notice_hint(config: "Config", now: float, t: dict[str, str]) -> str | None:
+    """ML-C: one clause about today's lost notices, or None. Never an alarm of its own: `run_check` only
+    attaches it to a watcher line that goes out anyway. Reads numbers only; a broken counter file reads as none."""
+    lost, unrouted = loss_counts(NotifyStats(config.state_dir, clock=lambda: now).today())
+    parts = [t["hint_lost"].format(n=n, kind=kind) for kind, n in lost.items()]
+    parts += [t["hint_unrouted"].format(n=n, kind=kind) for kind, n in unrouted.items()]
+    return t["hint"].format(items=", ".join(parts)) if parts else None
+
+
 def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier | None" = None,
               fetch: Callable[[str], bool] = http_ok, alive_max_s: int = ALIVE_MAX_S,
               backup_max_h: float = BACKUP_MAX_H,
@@ -502,7 +518,13 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
         return 0, None
     notifier = notifier or Notifier.from_config(config, run_thread=False)
     if not notifier.targets_for("alert"):
+        note = getattr(notifier, "note", None)  # test fakes have no counter
+        if note:
+            note("alert", "no_route")
         return 2, text
+    hint = notice_hint(config, now, t)
+    if hint:
+        text = f"{text} [{hint}]"
     if not notifier.send_now("alert", watch_notice(text)):
         return 2, text
     if not write_private_json(state_dir, WATCH_FILE, {"version": VERSION, **state}, prefix=".watch-"):
@@ -510,4 +532,5 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
     return 0, text
 
 
-__all__ = ["ALIVE_FILE", "WATCH_FILE", "Finding", "beat", "findings", "http_ok", "read_alive", "run_check", "status"]
+__all__ = ["ALIVE_FILE", "WATCH_FILE", "Finding", "beat", "findings", "http_ok", "notice_hint", "read_alive",
+           "run_check", "status"]

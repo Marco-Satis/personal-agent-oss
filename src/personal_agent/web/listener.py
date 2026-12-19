@@ -48,6 +48,7 @@ from .. import filetrash, fileupload
 from ..fileorganize import ORIGIN, Organizer
 from ..files import (Busy as FilesBusy, Conflict, FilesError, InvalidName, LimitError, NotFound as FileNotFound, NotUndoable,
                      OpError, Precondition, QuotaError, RootError, StaleError, check_name)
+from ..notify_stats import NotifyStats
 from ..focus import (
     LISTS as FOCUS_LISTS, OWNER_ID, SHARED, FocusCommand, FocusError, FocusService, FocusStore,
     Person as FocusPerson, clean as clean_focus_text,
@@ -1712,7 +1713,7 @@ def make_web_server(agent: Agent, max_threads: int = MAX_THREADS) -> BoundedThre
 
     state.push = PushSender(Subscriptions(agent.config.state_dir), VapidKeys.load_or_create(agent.config.state_dir),
                             agent.config.web_origin or "", agent.config.language, may_receive,
-                            recipients=notice_recipients)
+                            recipients=notice_recipients, stats=NotifyStats(agent.config.state_dir))
     if agent.approvals is not None:
         agent.approvals.listeners.append(state.events.approval_listener)
         agent.approvals.listeners.append(state.push.approval_listener)

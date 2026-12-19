@@ -291,9 +291,10 @@ class PushSender:
 
     def __init__(self, subscriptions: Subscriptions, keys: VapidKeys, subject: str, language: str = "en",
                  may_receive=lambda person, ref="": True, opener=None, recipients=None,  # noqa: ANN001
-                 clock=time.monotonic) -> None:
+                 clock=time.monotonic, stats=None) -> None:  # noqa: ANN001 - notify_stats.NotifyStats
         import queue
 
+        self.stats = stats  # ML-C: counts the verdicts of `notice` (kind "push"); None keeps no numbers
         self.subscriptions, self.keys, self.subject = subscriptions, keys, subject
         self.language = language if language in TITLES else "en"
         self.title = TITLES[self.language]
@@ -372,10 +373,14 @@ class PushSender:
             if not targets:
                 return "none"
             if not self._allow(sorted(people), key or code + ":" + person):
+                if self.stats is not None:
+                    self.stats.count("push", "limited")
                 return "limited"
             when = time.strftime("%H:%M")
             self._queue.put_nowait(("notice", code, targets, when, fallback))
             self._start()
+            if self.stats is not None:
+                self.stats.count("push", "queued")
             return "queued"
         except Exception:  # noqa: BLE001 - a notice never blocks a sign-in
             return "none"

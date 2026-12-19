@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from .approval import LEVEL_LABELS, Level
 from .config import NOTIFY_KINDS, NOTIFY_TARGETS
+from .notify_stats import NotifyStats
 from .status import clean_text
 from .textsafe import strip_invisible
 
@@ -507,16 +508,20 @@ class Notifier:
     `send` is asynchronous (alert, info, task_done): a bounded queue and one sender
     thread, started on first use. `send_now` is synchronous and returns whether every
     resolved channel accepted every chunk.
+
+    `stats` (ML-C) counts what became of each notice (sent, deduped, dropped_rate, failed, no_route);
+    None counts nothing. Counting never changes a verdict and never runs under the limiter lock.
     """
 
     def __init__(self, config: "Config", targets: dict[str, Target] | None = None, *,
                  clock: Callable[[], float] = time.monotonic, run_thread: bool = True,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, stats: NotifyStats | None = None) -> None:
         self.config = config
         self.targets: dict[str, Target] = dict(targets or {})
         self.clock = clock
         self.run_thread = run_thread
         self.sleep = sleep
+        self.stats = stats
         self._lock = threading.Lock()
         self._sent: dict[str, list[float]] = {}
         self._keys: dict[tuple[str, str], float] = {}
@@ -549,7 +554,16 @@ class Notifier:
             telegram = TelegramTarget.from_config(config)
         if telegram is not None:
             targets["telegram"] = telegram
+        state_dir = getattr(config, "state_dir", None)
+        if state_dir is not None:
+            kwargs.setdefault("stats", NotifyStats(state_dir))
         return cls(config, targets, **kwargs)  # type: ignore[arg-type]
+
+    def note(self, kind: str, what: str, n: int = 1) -> None:
+        """Count one outcome of a notice (see notify_stats.WHATS); a no-op without stats, never raises."""
+        stats = self.stats
+        if stats is not None:
+            stats.count(kind, what, n)
 
     # --- resolution ---
 
@@ -615,8 +629,12 @@ class Notifier:
                 self._keys[(kind, key)] = now
         return None
 
-    def _allow(self, kind: str, key: str | None) -> bool:
-        return self._gate(kind, key) is None
+    def _gated(self, kind: str, key: str | None) -> str | None:
+        """_gate, and the verdict counted (outside the limiter lock)."""
+        verdict = self._gate(kind, key)
+        if verdict is not None:
+            self.note(kind, "deduped" if verdict == "key" else "dropped_rate")
+        return verdict
 
     def _release(self, kind: str, key: str | None) -> None:
         """A notice that reached no channel must not block its key for an hour (Tiefen-Audit T-18), but
@@ -636,7 +654,12 @@ class Notifier:
             delivered, total = self._deliver_count(kind, build, targets)
         except BaseException:
             self._release(kind, key)
+            self.note(kind, "failed")
             raise
+        if delivered:
+            self.note(kind, "sent")
+        if delivered < total:
+            self.note(kind, "failed")
         if total and not delivered:
             self._release(kind, key)
         return delivered == total if need_all else delivered > 0 or not total
@@ -680,8 +703,9 @@ class Notifier:
         window stay True: there nothing is meant to go, and the caller must not queue up."""
         targets = self.targets_for(kind, exclude)
         if not targets:
+            self.note(kind, "no_route")
             return not (strict and self._resolve(kind, exclude)[1])
-        verdict = self._gate(kind, key)
+        verdict = self._gated(kind, key)
         if verdict is not None:
             return not (strict and verdict == "rate")
         return self._deliver_keyed(kind, build, targets, key, need_all)
@@ -693,8 +717,12 @@ class Notifier:
             raise ValueError(f"{kind} notices are sent synchronously")
         if self._closed:
             log.warning("notify %s: dropped (closing)", kind)
+            self.note(kind, "failed")
             return
-        if not self.targets_for(kind, exclude) or not self._allow(kind, key):
+        if not self.targets_for(kind, exclude):
+            self.note(kind, "no_route")
+            return
+        if self._gated(kind, key) is not None:
             return
         if not self.run_thread:
             self._deliver_keyed(kind, build, self.targets_for(kind, exclude), key)
@@ -705,6 +733,7 @@ class Notifier:
             self._overflow_logged = False
         except queue.Full:
             self._release(kind, key)
+            self.note(kind, "dropped_rate")
             if not self._overflow_logged:
                 self._overflow_logged = True
                 log.warning("notify %s: dropped (queue full)", kind)

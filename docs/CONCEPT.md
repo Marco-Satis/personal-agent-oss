@@ -561,6 +561,13 @@ subscription takes it.
   | Notifier, no window | brief, approval, task | not rate limited by the Notifier; an approval has its own expiry |
   | Day rhythm (`rhythm.py`) | midday, evening and weekly updates (sent as brief) | a slot that reached no channel is retried every five minutes, at most three tries and only within one hour of its time; then one info notice per day |
   | Web push (`web/push.py`) | security notices | the same values as the Notifier (ten per ten minutes, one per key per hour), counted per person; a test keeps both sets equal |
+- **Delivery counters.** `notify_stats.json` in the state folder (private file, numbers only: no text, no channel
+  name, no address) counts per day and kind how many notices were `sent`, `deduped` (same key), `dropped_rate`
+  (rate window or full queue), `failed` (no channel took it), `no_route` (no channel configured for the kind) and,
+  for web push, `limited` and `queued`. Fourteen days are kept; a write error never blocks a notice. The numbers show in
+  `personal-agent metrics` (text and `--json` key `delivery`). The watch adds one hint to its own line
+  (`[Delivery today: 2 alert not delivered]`) when an alert, security or mail notice was dropped or failed today, or
+  when an alert or security notice had no channel at all. It is a hint, never a new alarm, and `status` is unchanged.
 - **Telegram** is the owner's default channel (3g); `telegram` routes are skipped until a bot is
   paired. Notices about Telegram itself (token rejected, bot hijacked) go only to the other channels.
   Every Telegram message is plain text (no parse mode, so nothing to escape and no markup injection)

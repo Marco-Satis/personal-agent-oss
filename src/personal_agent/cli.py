@@ -616,20 +616,27 @@ def _cmd_watch(config: Config, args: argparse.Namespace) -> int:
 def _cmd_metrics(config: Config, args: argparse.Namespace) -> int:
     """The daily numbers of this instance (state/metrics.jsonl): latest line and a short history."""
     from .metrics import format_line, read_metrics
+    from .notify_stats import NotifyStats, format_lines, recent_days
 
     entries = read_metrics(config.state_dir, max(1, min(args.last, 400)))
+    delivery = recent_days(NotifyStats(config.state_dir).read(), args.last)  # ML-C: numbers only
     if args.json:
-        print(json.dumps({"latest": entries[-1] if entries else None, "history": entries}, indent=2))
+        print(json.dumps({"latest": entries[-1] if entries else None, "history": entries, "delivery": delivery},
+                         indent=2))
         return 0
     if not entries:
         print("no measurements yet (serve takes one snapshot per day, from midday on)")
-        return 0
-    print("latest:")
-    print("  " + format_line(entries[-1]))
-    if len(entries) > 1:
-        print("history (oldest first):")
-        for entry in entries[:-1]:
-            print("  " + format_line(entry))
+    else:
+        print("latest:")
+        print("  " + format_line(entries[-1]))
+        if len(entries) > 1:
+            print("history (oldest first):")
+            for entry in entries[:-1]:
+                print("  " + format_line(entry))
+    if delivery:
+        print("delivery per day and kind (oldest first):")
+        for line in format_lines(delivery):
+            print("  " + line)
     return 0
 
 

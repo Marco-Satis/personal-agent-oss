@@ -17,6 +17,16 @@ def fresh_thread_marks(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def private_default_state(monkeypatch, tmp_path):
+    """A test that builds a Config without PA_STATE_DIR must not touch the real state folder.
+
+    The default state folder follows XDG_STATE_HOME. `Notifier.from_config` keeps its delivery
+    counters there (ML-C), so a test run would otherwise add its numbers to the production file.
+    """
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+
+
+@pytest.fixture(autouse=True)
 def roomy_disk(monkeypatch):
     """The watcher measures the real volume (O-07); a full runner must not fail tests that ask about other findings.
 
