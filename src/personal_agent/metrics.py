@@ -143,6 +143,8 @@ def _clean(raw: object) -> dict | None:
     """A line of the file reduced to the known fields; anything else is dropped."""
     if not isinstance(raw, dict) or not isinstance(raw.get("ts"), (int, float)) or isinstance(raw.get("ts"), bool):
         return None
+    if _number(raw["ts"]) is None:  # Infinity, NaN or absurd: int() would raise OverflowError (K-06)
+        return None
     day, instance = raw.get("day"), raw.get("instance")
     entry: dict = {"ts": int(raw["ts"]), "day": day if isinstance(day, str) and _DAY_RE.fullmatch(day) else "",
                    "instance": instance if isinstance(instance, str) and _INSTANCE_RE.fullmatch(instance) else ""}

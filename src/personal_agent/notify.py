@@ -73,6 +73,7 @@ RATE_WINDOW_S = 10 * 60       # alert, info and mail: at most RATE_LIMIT per win
 RATE_LIMIT = 10
 KEY_WINDOW_S = 60 * 60        # ... and the same key at most once per hour
 KEY_RETRY_S = 10 * 60         # a key whose notice reached no channel may try again after this (T-18)
+KEYS_PRUNE_AT = 256           # past this many remembered keys, those out of their window are forgotten
 REASON_LOG_EVERY_S = 10 * 60
 OVERFLOW_NOTE = "\n… (cut)"
 
@@ -626,6 +627,9 @@ class Notifier:
                 return "rate"
             recent.append(now)
             if key is not None:
+                if len(self._keys) >= KEYS_PRUNE_AT:  # K-06: keys of past windows would pile up for the life of serve
+                    for stale in [k for k, t in self._keys.items() if now - t >= KEY_WINDOW_S]:
+                        del self._keys[stale]
                 self._keys[(kind, key)] = now
         return None
 

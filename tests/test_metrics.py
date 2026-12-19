@@ -143,6 +143,15 @@ def test_broken_and_foreign_lines_are_skipped_and_cleaned(tmp_path):
     assert entries[1]["day"] == "" and entries[1]["instance"] == ""
 
 
+def test_a_non_finite_timestamp_line_is_skipped_not_fatal(tmp_path):
+    """K-06 (19.12.2026): json.loads accepts Infinity and NaN; int(inf) raised OverflowError out of read_metrics."""
+    state = tmp_path / "state"
+    state.mkdir()
+    lines = ['{"ts": Infinity}', '{"ts": -Infinity}', '{"ts": NaN}', '{"ts": 1e300}', json.dumps({"ts": 300})]
+    (state / "metrics.jsonl").write_text("\n".join(lines) + "\n")
+    assert [e["ts"] for e in read_metrics(state)] == [300]
+
+
 def test_a_failing_snapshot_never_raises(tmp_path, monkeypatch):
     config = make_config(tmp_path)
     monkeypatch.setattr(metrics, "snapshot", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))

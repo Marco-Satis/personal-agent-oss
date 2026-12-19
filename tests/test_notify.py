@@ -425,6 +425,21 @@ def test_alert_dedupe_and_rate_limit(tmp_path):
         notifier.send("brief", info_notice("brief_gave_up"))
 
 
+def test_keys_out_of_their_window_are_forgotten_once_many_pile_up(tmp_path):
+    """K-06 (19.12.2026): the dedupe map must not grow for the life of serve. Past KEYS_PRUNE_AT entries the
+    keys older than the hour go; a key inside its window stays and still dedupes."""
+    hook, clock = Hook(), Clock()
+    config = cfg(tmp_path, discord_webhook=HOOK, notify_routes=routes(alert="discord"))
+    notifier = Notifier(config, {"discord": DiscordTarget(hook)}, clock=clock, run_thread=False)
+    for i in range(notify.KEYS_PRUNE_AT):
+        assert notifier._gate("alert", f"old{i}") is None
+        clock.now += 61  # a new 10-minute budget now and then; the rate limit is not what is tested
+    clock.now += notify.KEY_WINDOW_S
+    assert notifier._gate("alert", "fresh") is None
+    assert set(notifier._keys) == {("alert", "fresh")}
+    assert notifier._gate("alert", "fresh") == "key"
+
+
 def test_strict_send_now_does_not_report_a_notice_that_nothing_took(tmp_path):
     """Review C2-01 (17.12.2026): a caller that moves a mark on True (the mail poller) needs False when the
     route names a channel that is not ready and when the rate limit dropped the notice, but not when no
