@@ -552,6 +552,15 @@ subscription takes it.
   took it, the key holds for the hour. Alert, info and task notices are
   queued (at most 50) for one sender thread, so `/escalate` never waits for a channel; a full queue drops
   with one log line. Logs name the kind, the channel and the outcome, never the text.
+- **Who throttles what.** Each layer has its own limit, and the numbers live in one place each:
+
+  | Layer | Applies to | Limit |
+  |---|---|---|
+  | Notifier (`notify.py`) | alert, info, mail, security | at most ten per ten minutes; the same key once per hour; a key that reached no channel may retry after ten minutes |
+  | Notifier queue | alert, info, task, mail, security | 50 waiting notices for one sender thread; a full queue drops with one log line |
+  | Notifier, no window | brief, approval, task | not rate limited by the Notifier; an approval has its own expiry |
+  | Day rhythm (`rhythm.py`) | midday, evening and weekly updates (sent as brief) | a slot that reached no channel is retried every five minutes, at most three tries and only within one hour of its time; then one info notice per day |
+  | Web push (`web/push.py`) | security notices | the same values as the Notifier (ten per ten minutes, one per key per hour), counted per person; a test keeps both sets equal |
 - **Telegram** is the owner's default channel (3g); `telegram` routes are skipped until a bot is
   paired. Notices about Telegram itself (token rejected, bot hijacked) go only to the other channels.
   Every Telegram message is plain text (no parse mode, so nothing to escape and no markup injection)

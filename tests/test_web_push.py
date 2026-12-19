@@ -393,3 +393,13 @@ def test_security_push_is_read_from_the_environment(monkeypatch, tmp_path):
     assert Config.from_env({**base, "PA_SECURITY_PUSH": "OFF"}).security_push == "off"
     with pytest.raises(ConfigError):
         Config.from_env({**base, "PA_SECURITY_PUSH": "maybe"})
+
+
+def test_push_limits_equal_the_notifier_limits():
+    # The push sender restates the Notifier's limits for its own per-person books; the
+    # documentation ("who throttles what", docs/CONCEPT.md 3f) promises they are the same.
+    from personal_agent import notify
+
+    assert push.NOTICE_KEY_WINDOW_S == notify.KEY_WINDOW_S
+    assert push.NOTICE_RATE_WINDOW_S == notify.RATE_WINDOW_S
+    assert push.NOTICE_RATE_LIMIT == notify.RATE_LIMIT
