@@ -757,6 +757,16 @@ owner gets exactly one fixed-template notice with the rule id and the numbers. I
 out once when the mode becomes `on`. When a pause ends, the rule is measured anew from that day, so old verdicts never
 pause it a second time. A failing measurement is logged by its error type only and never stops the suggestions.
 
+Stage P0b makes the whole picture visible without adding a sender. The existing clocks (brief, rhythm and the other
+timers) report each run to the journal with the decision `observed`, so the journal covers what already speaks, not only
+the register rules. In mode `on`, a notice that quiet hours, a low-time day or the daily limit holds back keeps its fixed
+template text in `proactive_collected.json` (0600, newest 50, 300 characters each, only text built from the fixed
+templates); the next brief lists these lines and empties the file after it was delivered, and of the rhythm only the
+evening slot does. `personal-agent proactive status` is the read-only overview: mode, daily limit, quiet hours, what each
+mode counted today, the 24-hour tally per decision, active pauses, how many texts wait for the next brief and the newest
+journal lines (`--last`, `--json`). It prints identifiers, numbers and decision words only, never a notice text, and
+writes nothing, not even a set-aside copy of an unreadable file.
+
 ### 3g. Telegram
 
 Telegram brings notices, approvals and a chat with the assistant to the phone. It is a third party:

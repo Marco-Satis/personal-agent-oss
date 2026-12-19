@@ -656,6 +656,31 @@ def _cmd_feedback(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_proactive(config: Config, args: argparse.Namespace) -> int:
+    """Read-only overview of the proactive agent: settings, tally, pauses, newest journal lines (no notice texts)."""
+    import datetime as _dt
+
+    from .proactive import status_summary
+
+    summary = status_summary(config.state_dir, _dt.datetime.now().astimezone(), last=args.last)
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+    quiet = summary["quiet"] or "off"
+    print(f"mode: {summary['mode']}  daily limit: {summary['daily_limit']}  quiet hours: {quiet}")
+    today = summary["sent_today"]
+    print(f"counted today: dry {today['dry']}, on {today['on']}")
+    tally = summary["last_24h"]
+    print("last 24 h: " + (", ".join(f"{name} {count}" for name, count in sorted(tally.items())) or "nothing"))
+    for pause in summary["paused"]:
+        print(f"paused: {pause['rule']} until {pause['until']}")
+    print(f"held back for the next brief: {summary['held_back_waiting']}")
+    print(f"journal lines: {summary['journal_lines']}")
+    for item in summary["newest"]:
+        print(f"{item['t']}  {item['rule']}  {item['class']}  {item['decision']}  {item['reason']}  {item['key']}")
+    return 0
+
+
 def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
     """Device tokens for phone shortcuts (POST /chat, PA_CHAT_DEVICES=on)."""
     import datetime as _dt
@@ -1116,6 +1141,12 @@ def build_parser() -> argparse.ArgumentParser:
     feedback_list.add_argument("--last", type=int, default=20, help="how many notes to show (default 20, at most 500)")
     feedback_list.add_argument("--json", action="store_true", help="print JSON")
 
+    proactive = sub.add_parser("proactive", help="what the proactive agent decided (identifiers and numbers, never notice texts)")
+    proactive_sub = proactive.add_subparsers(dest="proactive_command", required=True)
+    proactive_status = proactive_sub.add_parser("status", help="settings, 24 h tally, pauses and the newest journal lines")
+    proactive_status.add_argument("--last", type=int, default=20, help="how many journal lines to show (default 20, at most 200)")
+    proactive_status.add_argument("--json", action="store_true", help="print JSON")
+
     devices = sub.add_parser("devices", help="device tokens for phone shortcuts (POST /chat, tailnet only)")
     devices_sub = devices.add_subparsers(dest="devices_command", required=True)
     devices_add = devices_sub.add_parser("add", help="create a token for a phone; shown once")
@@ -1193,6 +1224,7 @@ COMMANDS = {
     "watch": _cmd_watch,
     "metrics": _cmd_metrics,
     "feedback": _cmd_feedback,
+    "proactive": _cmd_proactive,
     "audit": _cmd_audit,
     "devices": _cmd_devices,
     "web": _cmd_web,

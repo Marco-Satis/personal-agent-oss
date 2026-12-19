@@ -1263,6 +1263,18 @@ personal-agent feedback list            # newest 20 notes, oldest first
 personal-agent feedback list --last 100 --json
 ```
 
+### What the proactive agent decided
+
+The proactive module (mode `dry` by default) keeps a journal of every decision: rule, class, decision and reason, never
+a notice text. `personal-agent proactive status` shows it without changing anything: mode, daily limit and quiet hours,
+what each mode counted today, the 24-hour tally per decision, active pauses, how many held-back texts wait for the next
+brief and the newest journal lines.
+
+```bash
+personal-agent proactive status             # newest 20 journal lines
+personal-agent proactive status --last 100 --json
+```
+
 ### Delivering files from the file area
 
 `GET /api/files/<id>/raw` and `GET /api/files/<id>/download` hand out the content of one catalogued file to a

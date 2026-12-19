@@ -477,9 +477,12 @@ COLLECTED_MAX = 50
 COLLECTED_TEXT_MAX = 300
 
 
-def _load_collected(directory: Path) -> list[dict]:
-    """The stored items (oldest first); a missing or unusable file means none (an unusable one is set aside)."""
-    data = read_private_json(directory, COLLECTED_FILE, COLLECTED_CAP, COLLECTED_VERSION, set_aside=True)
+def _load_collected(directory: Path, *, set_aside: bool = True) -> list[dict]:
+    """The stored items (oldest first); a missing or unusable file means none (an unusable one is set aside).
+
+    A pure reader (the status view) passes set_aside=False: it must not move a file it only looks at.
+    """
+    data = read_private_json(directory, COLLECTED_FILE, COLLECTED_CAP, COLLECTED_VERSION, set_aside=set_aside)
     items = data.get("items") if data else None
     if not isinstance(items, list):
         return []
@@ -592,6 +595,75 @@ def is_paused(state_dir: Path | str, rule_id: str, now_ts: float) -> bool:
         return False
     until = entry.get("until")
     return isinstance(until, (int, float)) and not isinstance(until, bool) and now_ts < until
+
+
+# --- status (P0b) -----------------------------------------------------------------------------------------
+
+STATUS_WINDOW_S = 24 * 3600
+STATUS_MAX_LAST = 200
+
+
+def _state_sent_today(directory: Path, day: str) -> dict[str, int]:
+    """How many notices each mode counted today (state file read only, nothing is set aside or written)."""
+    data = read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1)
+    out = {MODE_DRY: 0, MODE_ON: 0}
+    modes = data.get("modes") if data and data.get("day") == day else None
+    if not isinstance(modes, dict):
+        return out
+    for mode in out:
+        bucket = modes.get(mode)
+        sent = bucket.get("sent") if isinstance(bucket, dict) else None
+        if isinstance(sent, int) and not isinstance(sent, bool) and sent >= 0:
+            out[mode] = sent
+    return out
+
+
+def status_summary(state_dir: Path | str, now: datetime, config: ProactiveConfig | None = None,
+                   last: int = 20) -> dict:
+    """The read-only overview behind `personal-agent proactive status`.
+
+    Settings, the 24-hour tally of decisions, what each mode counted today, the active pauses, how many held-back
+    texts wait for the next brief and the newest `last` journal lines. Identifiers, numbers and decision words only:
+    the journal holds no content and no notice text is read out here. Writes nothing and sets nothing aside; an
+    unreadable file gives an empty part, never an exception.
+    """
+    directory = Path(state_dir)
+    cfg = config if config is not None else load_config(directory)
+    until = now.timestamp()
+    since = until - STATUS_WINDOW_S
+    journal = read_journal(directory, JOURNAL_MAX_LINES)
+    tally: dict[str, int] = {}
+    for item in journal:
+        try:
+            at = datetime.fromisoformat(str(item.get("t"))).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        decision = item.get("decision")
+        if since <= at <= until and decision in DECISIONS:
+            tally[decision] = tally.get(decision, 0) + 1
+    newest = [{field: str(item.get(field, ""))[:64] for field in ("t", "rule", "class", "decision", "reason", "key")}
+              for item in journal[-max(1, min(int(last), STATUS_MAX_LAST)):]]
+    pauses = []
+    for rule_id, entry in sorted(read_paused(directory).items()):
+        until_ts = entry.get("until")
+        if isinstance(until_ts, bool) or not isinstance(until_ts, (int, float)) or until_ts <= until:
+            continue  # not a time, or the pause is over
+        try:
+            ends = datetime.fromtimestamp(until_ts, now.tzinfo).isoformat()
+        except (ValueError, OverflowError, OSError):
+            continue
+        pauses.append({"rule": rule_id[:64], "until": ends,
+                       "accepted": entry.get("accepted") if isinstance(entry.get("accepted"), int) else None,
+                       "ignored": entry.get("ignored") if isinstance(entry.get("ignored"), int) else None})
+    try:
+        waiting = len(_load_collected(directory, set_aside=False))
+    except Exception:  # noqa: BLE001 - a status view never fails because of one unusable file
+        waiting = 0
+    return {"mode": cfg.mode, "daily_limit": cfg.daily_limit,
+            "quiet": None if cfg.quiet is None else f"{cfg.quiet[0]:02d}-{cfg.quiet[1]:02d}",
+            "sent_today": _state_sent_today(directory, now.date().isoformat()),
+            "last_24h": tally, "journal_lines": len(journal), "paused": pauses, "held_back_waiting": waiting,
+            "newest": newest}
 
 
 # --- evaluation -----------------------------------------------------------------------------------------
