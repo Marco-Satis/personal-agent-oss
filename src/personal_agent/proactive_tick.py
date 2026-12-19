@@ -154,12 +154,15 @@ class ProactiveScheduler:
     # --- delivery ---
 
     def _deliver(self, rule: proactive.Rule, text: str, key: str) -> None:
-        """Send one info notice. Raises when no channel exists, so the budget is not spent on nothing."""
+        """Send one info notice and wait for the verdict. Raises when nothing went out (no channel, a channel that
+        refused, the 10-minute budget), so neither the daily budget nor the 24-hour block is spent on a lost notice."""
         if self._notifier is None:
             self._notifier = Notifier.from_config(self.config, run_thread=False)
         if not self._notifier.targets_for("info"):
             raise RuntimeError("no channel")
-        self._notifier.send("info", watch_notice(text), key=f"proactive_{rule.id}_{key}")
+        if not self._notifier.send_now("info", watch_notice(text), key=f"proactive_{rule.id}_{key}",
+                                       strict=True, need_all=False):
+            raise RuntimeError("not delivered")
 
     # --- measuring ---
 

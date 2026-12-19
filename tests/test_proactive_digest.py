@@ -116,6 +116,10 @@ def test_a_real_daily_limit_run_produces_the_count(tmp_path, monkeypatch):
         def send(self, kind, build, *, key=None, **_):
             self.sent.append(build(Target()))
 
+        def send_now(self, kind, build, *, key=None, **_):
+            self.send(kind, build, key=key)
+            return True
+
     notifier = Notifier()
     when = datetime(2026, 12, 18, 9, 0, 0)
     proactive_tick.ProactiveScheduler(config, notifier=notifier, clock=lambda: when.timestamp()).tick()

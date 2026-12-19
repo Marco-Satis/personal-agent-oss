@@ -36,6 +36,10 @@ class Notifier:
     def send(self, kind, build, *, key=None, **_):
         self.sent.append((kind, build(Target()), key))
 
+    def send_now(self, kind, build, *, key=None, **_):
+        self.send(kind, build, key=key)
+        return True
+
 
 class Clock:
     def __init__(self, now=T0):

@@ -26,15 +26,22 @@ class Target:
 
 
 class Notifier:
-    def __init__(self, channels=True):
+    def __init__(self, channels=True, refuse=False):
         self.sent = []
         self.channels = channels
+        self.refuse = refuse
 
     def targets_for(self, kind, exclude=()):
         return [Target()] if self.channels else []
 
     def send(self, kind, build, *, key=None, **_):
         self.sent.append((kind, build(Target()), key))
+
+    def send_now(self, kind, build, *, key=None, strict=False, **_):
+        if self.refuse:
+            return False
+        self.send(kind, build, key=key)
+        return True
 
 
 class Clock:
@@ -233,6 +240,19 @@ def test_no_channel_does_not_burn_the_budget(config, _env):
     later = ProactiveScheduler(config, notifier=notifier, clock=Clock(T0 + DAY))
     later.tick()
     assert len(notifier.sent) == 1
+
+
+def test_a_notice_the_notifier_drops_does_not_burn_the_budget(config, _env):
+    """PK-3: a lost notice (10-minute budget, refusing channel) is neither counted nor blocked for 24 hours."""
+    add_waiting(config, "2026-12-10")
+    _env.setenv("PA_PROACTIVE", "on")
+    scheduler(config, notifier=Notifier(refuse=True)).tick()
+    assert [(e["decision"], e["reason"]) for e in journal(config)] == [("suppressed", "deliver_failed")]
+    # the next day the notice goes out: no daily count and no 24-hour block was booked for the lost one
+    notifier = Notifier()
+    ProactiveScheduler(config, notifier=notifier, clock=Clock(T0 + DAY)).tick()
+    assert len(notifier.sent) == 1
+    assert [e["decision"] for e in journal(config)] == ["suppressed", "sent"]
 
 
 def test_quiet_hours_and_the_daily_limit_hold_back(config, _env):
