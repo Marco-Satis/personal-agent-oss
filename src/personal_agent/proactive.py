@@ -64,7 +64,8 @@ _SAFE_ID = re.compile(r"[A-Za-z0-9_.:\-]{1,64}")
 _FIELD = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _RULE_ID = re.compile(r"[a-z][a-z0-9_.\-]{0,47}")
 
-DECISIONS = ("sent", "suppressed", "collected", "dry")
+OBSERVED = "observed"   # an existing timer ran; nothing was decided or delivered here (P0b)
+DECISIONS = ("sent", "suppressed", "collected", "dry", OBSERVED)
 
 Deliver = Callable[["Rule", str, str], None]
 
@@ -554,3 +555,37 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
         state["day"] = now.date().isoformat()
         _save_state(directory, state, now_ts)
     return done("dry" if dry else "sent", "would_send" if dry else "ok")
+
+
+# --- observation of the existing timers (P0b) -----------------------------------------------------------------
+
+def observe(registry: Registry, rule_id: str, key: str, *, state_dir: Path | str, config: ProactiveConfig,
+            now: datetime) -> Decision | None:
+    """Journal one `observed` line: the existing timer `rule_id` just ran its action.
+
+    Only for rules registered with `existing=True` (the six timers that already run); every other rule goes through
+    `evaluate`. It decides nothing, delivers nothing and touches no counter, so it changes no behaviour of the timer.
+    Mode `off` writes nothing and returns None. Raises ProactiveError for an unknown or non-existing rule or a bad key.
+    """
+    rule = registry.get(rule_id)
+    if rule is None or not rule.existing:
+        raise ProactiveError(f"{rule_id!r} is not an existing timer")
+    key = _check_key(key)
+    if config.mode == MODE_OFF:
+        return None
+    result = Decision(rule.id, rule.klass, OBSERVED, "timer_ran", key)
+    append_journal(state_dir, now, result)
+    return result
+
+
+def observe_run(state_dir: Path | str, rule_id: str, key: str = "run", *, now: datetime | None = None,
+                environ: Mapping[str, str] | None = None) -> None:
+    """What a timer calls after its action: `observe` with the configured mode and the default register.
+
+    Never raises: a timer must not change or fail because of the journal (the reason is logged, without content).
+    """
+    try:
+        observe(default_registry(), rule_id, key, state_dir=state_dir, config=load_config(state_dir, environ),
+                now=now if now is not None else datetime.now())
+    except Exception as exc:  # noqa: BLE001 - observation is best effort by contract
+        log.warning("proactive observation of %s skipped (%s)", str(rule_id)[:48], type(exc).__name__)
