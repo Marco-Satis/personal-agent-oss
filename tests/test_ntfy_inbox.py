@@ -11,7 +11,7 @@ import pytest
 from personal_agent import assistant as assistant_mod
 from personal_agent.approval import ApprovalBroker
 from personal_agent.config import Config, ConfigError
-from personal_agent.ntfy_inbox import STATE_FILE, DenyingChannel, NtfyInbox, is_own
+from personal_agent.ntfy_inbox import MAX_PER_MIN, STATE_FILE, DenyingChannel, NtfyInbox, is_own
 from personal_agent.remote import NTFY_OWN_TAG, NtfyClient, OwnMessages
 
 NOW = 1_800_000_000.0
@@ -134,6 +134,30 @@ def test_pins_never_reach_the_model(setup):
     replies = [m["message"] for m in s.topic.messages if NTFY_OWN_TAG in m.get("tags", [])]
     assert len(replies) == 4 and all("PIN" in r for r in replies)
     assert not any("918273" in r for r in replies)
+
+
+def test_a_flood_of_pin_shaped_messages_gets_a_bounded_number_of_replies(setup):
+    s = setup
+    for _ in range(MAX_PER_MIN + 10):
+        s.topic.add("482913")
+    s.inbox.poll_once()
+    drain(s.inbox)
+    assert s.runtime.turns == []
+    replies = [m["message"] for m in s.topic.messages if NTFY_OWN_TAG in m.get("tags", [])]
+    # MAX_PER_MIN refusals, then one "slow" notice, then silence (review C2-12)
+    assert len(replies) == MAX_PER_MIN + 1
+    assert sum("PIN" in r for r in replies) == MAX_PER_MIN
+
+
+def test_a_flood_of_stale_messages_gets_a_bounded_number_of_replies(setup):
+    s = setup
+    for _ in range(MAX_PER_MIN + 10):
+        s.topic.add("old question", at=NOW - 3600)
+    s.inbox.poll_once()
+    drain(s.inbox)
+    assert s.runtime.turns == []
+    replies = [m for m in s.topic.messages if NTFY_OWN_TAG in m.get("tags", [])]
+    assert len(replies) == MAX_PER_MIN + 1
 
 
 def test_stale_messages_and_new_conversation(setup):

@@ -189,14 +189,16 @@ class NtfyInbox:
         if not text:
             return
         t = self.texts
+        # The limit comes first: PIN and stale refusals are posts of the agent too, and without it a flood
+        # of PIN-shaped messages would make the agent answer each one (review C2-12, 17.12.2026).
+        if not self._rate_ok():
+            return
         if looks_like_pin(text) or self._is_known_pin(text):  # also dictated forms (Android F1)
             self.reply(t["pin"])
             return
         sent_at = message.get("time")
         if not isinstance(sent_at, (int, float)) or self.clock() - sent_at > STALE_S:
             self.reply(t["stale"])
-            return
-        if not self._rate_ok():
             return
         if text.lower() in ("/new", "neu", "/neu"):
             self._enqueue(("new", None))
