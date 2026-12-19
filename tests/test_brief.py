@@ -671,6 +671,32 @@ def test_scheduler_sends_once_and_survives_restart(sched):
     assert state["sent_by"] == "schedule" and state["status"] == "sent"
 
 
+def test_a_sent_brief_leaves_one_observed_journal_line(sched, monkeypatch):
+    # P0b: the morning brief is journaled once per day as an observed timer, without any text of the brief
+    from personal_agent import proactive
+
+    monkeypatch.delenv("PA_PROACTIVE", raising=False)
+    config, opener, clock, make = sched
+    scheduler = make()
+    assert scheduler.tick() == "not_due" and proactive.read_journal(config.state_dir) == []
+    clock.now = T
+    assert scheduler.tick() == "sent"
+    lines = proactive.read_journal(config.state_dir)
+    assert [(x["rule"], x["decision"]) for x in lines] == [("existing.brief", "observed")]
+    clock.now = T + 30
+    assert scheduler.tick() == "already" and len(proactive.read_journal(config.state_dir)) == 1
+
+
+def test_no_observed_line_for_the_brief_when_the_proactive_mode_is_off(sched, monkeypatch):
+    from personal_agent import proactive
+
+    monkeypatch.setenv("PA_PROACTIVE", "off")
+    config, opener, clock, make = sched
+    clock.now = T
+    assert make().tick() == "sent" and len(opener.payloads) == 1
+    assert proactive.read_journal(config.state_dir) == []
+
+
 def test_scheduler_in_memory_guard_when_state_disappears(sched):
     config, opener, clock, make = sched
     scheduler = make()

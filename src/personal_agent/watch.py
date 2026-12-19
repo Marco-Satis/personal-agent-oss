@@ -529,6 +529,9 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
         return 2, text
     if not write_private_json(state_dir, WATCH_FILE, {"version": VERSION, **state}, prefix=".watch-"):
         log.warning("watch: state not saved; the next round may repeat the notice")
+    from . import proactive  # P0b: the notice went out; one journal line per timer that acted, never raises
+
+    proactive.observe_run(state_dir, "existing.watch", now=now)
     return 0, text
 
 

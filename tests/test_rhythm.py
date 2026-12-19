@@ -1,5 +1,6 @@
 """M2: midday/evening updates and the weekly review (rhythm.py)."""
 
+import json
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -124,6 +125,31 @@ def test_slot_is_sent_once_and_survives_a_restart(env):
     assert sched.tick() == []
     restarted, notifier2 = make(env, clock)
     assert restarted.tick() == [] and notifier2.sent == []
+
+
+def test_a_sent_slot_leaves_one_observed_journal_line_and_a_quiet_tick_none(env, monkeypatch):
+    # P0b: the timer that acted is journaled once per slot, without any text of the update
+    from personal_agent import proactive
+
+    monkeypatch.delenv("PA_PROACTIVE", raising=False)
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30", PA_BRIEF_TIME="07:30")
+    state_dir = Config.from_env().state_dir
+    assert sched.tick() == ["midday"]
+    lines = proactive.read_journal(state_dir)
+    assert [(x["rule"], x["decision"], x["key"]) for x in lines] == [("existing.rhythm", "observed", "2026-10-29.midday")]
+    assert "Midday update" not in json.dumps(lines)
+    clock.now += 60
+    assert sched.tick() == [] and len(proactive.read_journal(state_dir)) == 1
+
+
+def test_no_observed_line_when_the_proactive_mode_is_off(env, monkeypatch):
+    from personal_agent import proactive
+
+    monkeypatch.setenv("PA_PROACTIVE", "off")
+    sched, notifier = make(env, Clock(ts(29, 12, 30)), PA_RHYTHM_MIDDAY="12:30", PA_BRIEF_TIME="07:30")
+    assert sched.tick() == ["midday"] and len(notifier.sent) == 1  # the update itself is unchanged
+    assert proactive.read_journal(Config.from_env().state_dir) == []
 
 
 def test_a_failed_marker_write_does_not_resend_the_slot_in_this_process(env, monkeypatch, caplog):

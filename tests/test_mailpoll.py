@@ -388,3 +388,32 @@ def test_a_failing_sort_does_not_stop_the_check(config, monkeypatch, caplog):
     worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Rechnung Oktober")], uidnext=7)
     step(clock, p)
     assert len(notifier.sent) == 1 and "sorting failed: OSError" in caplog.text
+
+
+def test_a_check_that_pushed_leaves_one_observed_journal_line_and_a_quiet_one_none(config, monkeypatch):
+    from personal_agent import proactive
+    monkeypatch.delenv("PA_PROACTIVE", raising=False)
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)  # first check: notes the inbox, saves the state
+    first = proactive.read_journal(config.state_dir)
+    assert [(e["rule"], e["decision"], e["reason"]) for e in first] == [("existing.mailpoll", "observed", "timer_ran")]
+    worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Rechnung Oktober")], uidnext=7)
+    step(clock, p)  # a push
+    assert len(notifier.sent) == 1
+    assert len(proactive.read_journal(config.state_dir)) == 2
+    step(clock, p)  # nothing new: no push, no line
+    assert len(notifier.sent) == 1 and len(proactive.read_journal(config.state_dir)) == 2
+    journal = (config.state_dir / "proactive.jsonl").read_text()
+    assert "Rechnung" not in journal and "Hallo" not in journal  # only rule, decision and a safe key
+
+
+def test_the_mail_check_is_unchanged_when_the_proactive_mode_is_off(config, monkeypatch):
+    from personal_agent import proactive
+    monkeypatch.setenv("PA_PROACTIVE", "off")
+    clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Rechnung Oktober")], uidnext=7)
+    step(clock, p)
+    assert len(notifier.sent) == 1 and proactive.read_journal(config.state_dir) == []

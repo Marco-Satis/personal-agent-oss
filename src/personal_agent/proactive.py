@@ -578,14 +578,22 @@ def observe(registry: Registry, rule_id: str, key: str, *, state_dir: Path | str
     return result
 
 
-def observe_run(state_dir: Path | str, rule_id: str, key: str = "run", *, now: datetime | None = None,
+def observe_run(state_dir: Path | str, rule_id: str, key: str | None = None, *, now: datetime | float | None = None,
                 environ: Mapping[str, str] | None = None) -> None:
     """What a timer calls after its action: `observe` with the configured mode and the default register.
 
+    `now` may be a datetime or an epoch (what the timers hold); `key` defaults to the local day, so a timer that
+    runs several times a day still adds one clear line per run, never a growing key space.
     Never raises: a timer must not change or fail because of the journal (the reason is logged, without content).
     """
     try:
-        observe(default_registry(), rule_id, key, state_dir=state_dir, config=load_config(state_dir, environ),
-                now=now if now is not None else datetime.now())
+        if now is None:
+            moment = datetime.now()
+        elif isinstance(now, datetime):
+            moment = now
+        else:
+            moment = datetime.fromtimestamp(float(now))
+        observe(default_registry(), rule_id, key if key is not None else moment.date().isoformat(),
+                state_dir=state_dir, config=load_config(state_dir, environ), now=moment)
     except Exception as exc:  # noqa: BLE001 - observation is best effort by contract
         log.warning("proactive observation of %s skipped (%s)", str(rule_id)[:48], type(exc).__name__)

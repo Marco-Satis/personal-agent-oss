@@ -1214,6 +1214,9 @@ class BriefScheduler:
             self._last_attempt = now_ts
             if self.run(now):
                 self._sent = True
+                from . import proactive  # P0b: the brief went out; one journal line, never raises
+
+                proactive.observe_run(self.config.state_dir, "existing.brief", now=now_ts)
                 return "sent"
             return "failed"
         finally:

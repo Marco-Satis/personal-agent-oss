@@ -171,6 +171,9 @@ class TrashScheduler:
             log.info("trash clean-up: %d entries deleted for good, %d announced for tomorrow", removed, tomorrow)
         self._notify(notice_text(mode, config.language, due=scan["due"], soon=scan["soon"], removed=removed,
                                  tomorrow=tomorrow if mode == "on" else 0))
+        from . import proactive  # P0b: the daily run happened; one journal line, never raises
+
+        proactive.observe_run(config.state_dir, "existing.trash", day, now=now)
         return True
 
     def _audit(self, op: str, root_id: str, count: int, now: float) -> None:

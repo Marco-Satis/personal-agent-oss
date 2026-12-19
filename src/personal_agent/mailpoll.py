@@ -253,6 +253,9 @@ class MailPoller:
         changed = self._push_paused(stamp, state) or changed
         if changed:
             self._save(state)
+            from . import proactive  # P0b: one journal line when the check pushed something; never raises
+
+            proactive.observe_run(self.config.state_dir, "existing.mailpoll", now=self.clock())
         if self.config.mail_sort:
             self._sort()
 

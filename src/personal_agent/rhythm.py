@@ -312,6 +312,9 @@ class RhythmScheduler:
             if self._deliver(slot, key, title, lines):
                 self._retry.pop(slot, None)
                 sent.append(slot)
+                from . import proactive  # P0b: the update went out; one journal line per slot, never raises
+
+                proactive.observe_run(self.config.state_dir, "existing.rhythm", f"{today.isoformat()}.{slot}", now=now)
                 continue
             tries = self._tries(slot, key) + 1
             if tries < MAX_TRIES:

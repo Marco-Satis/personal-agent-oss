@@ -364,3 +364,31 @@ def test_the_trash_clock_has_no_delete_call_of_its_own():
         assert not name.endswith((".unlink", ".rmdir", ".remove", ".rmtree", ".truncate")), name
         assert name not in ("os.remove", "os.unlink", "os.rmdir", "os.removedirs", "os.system", "open"), name
     assert names.count("filetrash.purge_expired") == 1 and "delete_object" not in source
+
+
+# --- P0b: the daily run leaves one observed journal line ----------------------------------------------------------
+
+
+def test_the_daily_run_leaves_one_observed_journal_line_without_names(sched, svc, rec, org, tree, state, clock, monkeypatch):
+    from personal_agent import proactive
+    monkeypatch.delenv("PA_PROACTIVE", raising=False)
+    scheduler, notifier = sched
+    item = trashed(svc, rec, org, "a.txt")
+    set_age(rec, clock, item["nr"], 45)
+    scheduler.tick()
+    scheduler.tick()  # the day is settled: no second line
+    lines = proactive.read_journal(state)
+    assert [(e["rule"], e["decision"], e["key"]) for e in lines] == [
+        ("existing.trash", "observed", datetime.fromtimestamp(clock.now).date().isoformat())]
+    assert "a.txt" not in (state / "proactive.jsonl").read_text()
+    assert len(notifier.sent) == 1  # the notice itself is unchanged
+
+
+def test_no_observed_line_when_the_trash_run_is_switched_off(sched, svc, rec, org, tree, state, clock, monkeypatch):
+    from personal_agent import proactive
+    scheduler, notifier = sched
+    monkeypatch.setenv("PA_FILES_PURGE", "off")
+    item = trashed(svc, rec, org, "a.txt")
+    set_age(rec, clock, item["nr"], 45)
+    scheduler.tick()
+    assert notifier.sent == [] and proactive.read_journal(state) == []

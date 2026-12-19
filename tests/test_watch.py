@@ -69,6 +69,36 @@ def test_everything_fine_means_no_findings_and_no_notice(tmp_path):
     assert notifier.sent == []
 
 
+def test_a_sent_notice_leaves_one_observed_journal_line_and_none_for_the_roadmap(tmp_path, monkeypatch):
+    # P0b: the watcher is journaled once when its notice went out; the roadmap has no timer of its own
+    from personal_agent import proactive
+
+    monkeypatch.delenv("PA_PROACTIVE", raising=False)
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    notifier = FakeNotifier()
+    code, text = run_check(config, now=NOW, notifier=notifier, fetch=lambda url: False)
+    assert code == 0 and text and len(notifier.sent) == 1
+    lines = proactive.read_journal(config.state_dir)
+    assert [(x["rule"], x["decision"]) for x in lines] == [("existing.watch", "observed")]
+    assert "existing.roadmap" not in json.dumps(lines)
+    assert run_check(config, now=NOW + 60, notifier=notifier, fetch=lambda url: False) == (0, None)  # same state: quiet
+    assert len(proactive.read_journal(config.state_dir)) == 1
+
+
+def test_a_failed_notice_and_the_off_mode_leave_no_observed_line(tmp_path, monkeypatch):
+    from personal_agent import proactive
+
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    monkeypatch.delenv("PA_PROACTIVE", raising=False)
+    assert run_check(config, now=NOW, notifier=FakeNotifier(deliver=False), fetch=lambda url: False)[0] == 2
+    assert proactive.read_journal(config.state_dir) == []  # nothing went out: nothing observed
+    monkeypatch.setenv("PA_PROACTIVE", "off")
+    assert run_check(config, now=NOW, notifier=FakeNotifier(), fetch=lambda url: False)[0] == 0
+    assert proactive.read_journal(config.state_dir) == []
+
+
 def test_each_problem_is_named_without_paths(tmp_path):
     config = make_config(tmp_path, web_enabled=True, web_port=8788)
     healthy(tmp_path, config, now=NOW - 40 * 3600)  # backup 41 h, sign of life 40 h old

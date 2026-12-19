@@ -357,3 +357,13 @@ def test_observed_lines_do_not_count_as_sent_for_the_acceptance_measure(tmp_path
     sent = [e for e in proactive.read_journal(tmp_path) if e.get("decision") == "sent"]
     assert sent == []
     assert proactive_outcome.__name__ == "personal_agent.proactive_outcome"
+
+
+def test_observe_run_takes_an_epoch_time_and_defaults_the_key_to_the_day(tmp_path):
+    import time
+    stamp = time.mktime((2026, 12, 17, 12, 0, 0, 0, 0, -1))
+    proactive.observe_run(tmp_path, "existing.watch", now=stamp, environ={})
+    proactive.observe_run(tmp_path, "existing.brief", now=NOON, environ={})
+    lines = proactive.read_journal(tmp_path)
+    assert [(e["rule"], e["key"], e["decision"]) for e in lines] == [
+        ("existing.watch", "2026-12-17", "observed"), ("existing.brief", NOON.date().isoformat(), "observed")]
