@@ -279,6 +279,41 @@ def test_the_file_holds_only_salted_hashes_and_is_private(tmp_path):
     assert data["version"] == PayeeStore.VERSION and len(data["salt"]) == 32 and len(data["senders"]) == 1
 
 
+def test_parallel_writers_lose_no_sender_or_confirmation(tmp_path, monkeypatch):
+    """Review C2-11 (17.12.2026): serve and the chat process share payees.json. Loading, changing and saving
+    ran without a lock, so the later save dropped the other one's sender or confirmation."""
+    import threading
+
+    real_save = PayeeStore._save
+
+    def slow_save(self, data):
+        time.sleep(0.02)  # widens the gap between load and save, so an unlocked store loses updates
+        real_save(self, data)
+
+    monkeypatch.setattr(PayeeStore, "_save", slow_save)
+    senders = [f"s{n}@shop.example" for n in range(8)]
+    errors: list[BaseException] = []
+
+    def work(sender: str) -> None:
+        try:
+            store = PayeeStore(tmp_path)
+            store.check(sender, [IBAN_A])
+            store.trust(sender, [IBAN_B])
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(s,)) for s in senders]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    data = json.loads((tmp_path / PayeeStore.FILE).read_text())
+    assert len(data["senders"]) == len(senders)  # no sender was dropped by a later save
+    store = PayeeStore(tmp_path)
+    assert all(statuses(store, s, [IBAN_B]) == ["known"] for s in senders)  # no confirmation was lost
+
+
 def test_two_state_dirs_use_different_salts(tmp_path):
     one, two = tmp_path / "one", tmp_path / "two"
     PayeeStore(one).trust("bill@shop.example", [IBAN_A])

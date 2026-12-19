@@ -25,13 +25,14 @@ import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Iterable
 
 from .mailparse import IBAN_LENGTHS, iban_ok  # defined there: the installed mail worker has no mailtriage
-from .statefiles import persist_or_warn, read_private_json
+from .statefiles import file_lock, persist_or_warn, read_private_json
 
 CATEGORIES = ("call", "deadline", "payment", "complaint", "request", "confidential", "receipt", "automated",
               "other")
@@ -291,6 +292,15 @@ class PayeeStore:
         self.state_dir = Path(state_dir)
         self.clock = clock
 
+    @contextmanager
+    def _locked(self):
+        """Load, change and save happen under one lock: serve and the chat process both call `check`
+        and `trust`, and without it the later save would drop the other one's new sender or IBAN
+        (review C2-11, 17.12.2026)."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.state_dir / self.FILE):
+            yield
+
     def _load(self) -> dict:
         data = read_private_json(self.state_dir, self.FILE, self.CAP, self.VERSION)
         if not data or not isinstance(data.get("salt"), str) or not isinstance(data.get("senders"), dict):
@@ -317,47 +327,49 @@ class PayeeStore:
             return []
         if not sender:
             return [PayeeCheck(mask_iban(i), "no_sender") for i in ibans]
-        data = self._load()
-        key = self._digest(data["salt"], sender.lower())
-        entry = data["senders"].setdefault(key, {"ibans": [], "seen": self.clock()})
-        trusted = set(entry.get("ibans", []))  # confirmed with `mail trust` (entries of older versions too)
-        first = entry.get("first") if isinstance(entry.get("first"), str) else None
-        out: list[PayeeCheck] = []
-        for iban in ibans:
-            digest = self._digest(data["salt"], iban)
-            if digest in trusted:
-                status = "known"
-            elif trusted:  # an account was confirmed and this is another one
-                status = "changed"
-            elif first is None or first == digest:  # nothing confirmed yet: the first one seen stays new
-                first, status = digest, "new"
-            else:
-                status = "changed"
-            out.append(PayeeCheck(mask_iban(iban), status))
-        if first and not trusted:
-            entry["first"] = first
-        entry["seen"] = self.clock()
-        self._save(data)
-        return out
+        with self._locked():
+            data = self._load()
+            key = self._digest(data["salt"], sender.lower())
+            entry = data["senders"].setdefault(key, {"ibans": [], "seen": self.clock()})
+            trusted = set(entry.get("ibans", []))  # confirmed with `mail trust` (entries of older versions too)
+            first = entry.get("first") if isinstance(entry.get("first"), str) else None
+            out: list[PayeeCheck] = []
+            for iban in ibans:
+                digest = self._digest(data["salt"], iban)
+                if digest in trusted:
+                    status = "known"
+                elif trusted:  # an account was confirmed and this is another one
+                    status = "changed"
+                elif first is None or first == digest:  # nothing confirmed yet: the first one seen stays new
+                    first, status = digest, "new"
+                else:
+                    status = "changed"
+                out.append(PayeeCheck(mask_iban(iban), status))
+            if first and not trusted:
+                entry["first"] = first
+            entry["seen"] = self.clock()
+            self._save(data)
+            return out
 
     def trust(self, sender: str, ibans: list[str]) -> int:
         """The person confirmed these IBANs for this sender (after checking by phone)."""
         if not sender or not ibans:
             return 0
-        data = self._load()
-        key = self._digest(data["salt"], sender.lower())
-        entry = data["senders"].setdefault(key, {"ibans": [], "seen": self.clock()})
-        added = 0
-        for iban in ibans:
-            digest = self._digest(data["salt"], iban)
-            if digest not in entry["ibans"]:
-                entry["ibans"].append(digest)
-                added += 1
-        entry["ibans"] = entry["ibans"][-10:]
-        entry.pop("first", None)  # a confirmed account replaces the noted first one: it is "changed" from now on
-        entry["seen"] = self.clock()
-        self._save(data)
-        return added
+        with self._locked():
+            data = self._load()
+            key = self._digest(data["salt"], sender.lower())
+            entry = data["senders"].setdefault(key, {"ibans": [], "seen": self.clock()})
+            added = 0
+            for iban in ibans:
+                digest = self._digest(data["salt"], iban)
+                if digest not in entry["ibans"]:
+                    entry["ibans"].append(digest)
+                    added += 1
+            entry["ibans"] = entry["ibans"][-10:]
+            entry.pop("first", None)  # a confirmed account replaces the noted first one: it is "changed" from now on
+            entry["seen"] = self.clock()
+            self._save(data)
+            return added
 
 
 PAYEE_TEXTS = {
