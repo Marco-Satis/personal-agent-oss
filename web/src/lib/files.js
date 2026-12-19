@@ -6,7 +6,7 @@ import { api, ApiError, explain, csrfToken } from './api.js';
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const TEXT = /\.(txt|md|csv|log|json|yaml|yml|ini|conf)$/i;
 
-export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // the server's limit per file (D4)
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // the server's limit per file (D4, fileupload.MAX_UPLOAD_BYTES; a test pins both)
 export const MAX_THUMB_BYTES = 300 * 1024; // a grid tile loads the image itself only up to this size
 export const MAX_TEXT_BYTES = 256 * 1024; // the text preview shows at most this much (design 4.5)
 

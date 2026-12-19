@@ -67,6 +67,7 @@
   let purgeDialog;
   let manyDialog;
   let reqSeq = 0;
+  let settledSeq = 0; // the list request that last answered for the view now shown
   let uploadKey = 0;
   let refreshTimer = 0;
   const names = new Map(); // folder id -> name, parent -> learned from the lists seen (for the way back up)
@@ -124,6 +125,7 @@
         ? await api(`/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}&limit=200`)
         : await api(`/api/files?parent=${enc(folder)}&limit=200`);
       if (mine !== reqSeq) return;
+      settledSeq = mine;
       if (!data.root) { root = null; entries = []; load = 'noroot'; return; }
       root = data.root;
       entries = data.entries || [];
@@ -137,24 +139,30 @@
     } catch (e) {
       if (mine !== reqSeq) return;
       if (e instanceof ApiError && e.status === 409 && retry) { setTimeout(() => loadList(false), 300); return; }
+      settledSeq = mine;
       failed(e, 'list');
     }
   }
 
+  // A late page belongs to the view it was asked for: while the list reloads (folder, search, label) the button waits,
+  // and a page that arrives after the view changed is dropped, so nothing of the old view becomes selectable here.
   async function loadMore() {
-    if (nextOffset === null || more) return;
+    if (nextOffset === null || more || settledSeq !== reqSeq) return;
     more = true;
+    const view = reqSeq;
     const q = appliedQuery.trim();
     try {
       const data = q || labelFilter
         ? await api(`/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}&limit=200&offset=${nextOffset}`)
         : await api(`/api/files?parent=${enc(folder)}&limit=200&offset=${nextOffset}`);
+      if (view !== reqSeq) return;
       const known = new Set(entries.map((e) => e.id));
       const add = (data.entries || []).filter((e) => !known.has(e.id));
       entries = [...entries, ...add];
       nextOffset = data.next_offset ?? null;
       learn(q || labelFilter ? null : folder, add);
     } catch (e) {
+      if (view !== reqSeq) return;
       if (!failed(e, 'more')) notice = { kind: 'error', text: problem(e) };
     } finally {
       more = false;

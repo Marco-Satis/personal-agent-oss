@@ -95,6 +95,17 @@ def test_sources_never_render_foreign_text_as_html():
             assert "{@html" not in text and "innerHTML" not in text, path.name
 
 
+def test_client_upload_limit_matches_the_server_limit():
+    # The Files screen refuses oversized files before sending them; if its limit drifts above the server's,
+    # users upload for minutes and only then get a 413 (and below it, files the server accepts are refused).
+    from personal_agent import fileupload
+
+    text = (WEB / "src" / "lib" / "files.js").read_text()
+    match = re.search(r"export const MAX_UPLOAD_BYTES = (\d+) \* 1024 \* 1024;", text)
+    assert match, "MAX_UPLOAD_BYTES not found in web/src/lib/files.js"
+    assert int(match.group(1)) * 1024 * 1024 == fileupload.MAX_UPLOAD_BYTES
+
+
 def test_stage_b_screens_are_routed_and_hide_the_telegram_settings():
     from personal_agent.settings import GROUPS
 
