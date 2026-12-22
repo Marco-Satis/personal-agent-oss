@@ -11,18 +11,21 @@ Left out on purpose:
 - the backup directory itself (no backup inside the next backup),
 - the Claude Code config directory: it holds the CLI login (an OAuth token) and caches;
   after a restore you log in again with `claude setup-token`,
-- runtime files: `run/` (sockets, worker pipes), `*.lock`, `*.tmp`, sockets and symlinks,
-  and SQLite journals (`*.db-journal`, `*-wal`, `*-shm`).
+- runtime files of the state directory: `run/` (sockets, worker pipes), `*.lock`, `*.tmp`. In the
+  vault such names are the user's own files and are packed, wherever the vault lives,
+- sockets, symlinks and the side files of SQLite databases (`-journal`, `-wal`, `-shm`).
 
-SQLite databases (`*.db`, e.g. focus.db) are not copied byte by byte: a write in progress
-could leave a torn copy. They go through sqlite3's online backup into a temporary file first.
+SQLite databases (`*.db`, `*.sqlite`, e.g. focus.db) are not copied byte by byte: a write in progress
+could leave a torn copy. They go through sqlite3's online backup into a temporary file first. The
+databases directly in the state directory are the agent's own and must be readable; anywhere else a
+file with such a name that is not SQLite is packed like every other file.
 
 The archive still holds private data (notes, mail metadata, approvals, the Telegram pairing),
 so it stays 0600 in a 0700 folder. A copy on the same disk does not protect against losing
 the disk: copy the archives off the machine yourself.
 
-`verify_backup` opens an archive and reads every member: only regular files and folders,
-only relative names under state/ or vault/, nothing outside. `restore_backup` turns an archive into the state folder of an instance.
+`verify_backup` opens an archive and reads it to the end, including the gzip checksum: only regular
+files and folders, only relative names under state/ or vault/, nothing outside. `restore_backup` turns an archive into the state folder of an instance.
 
 `probe_backup` is the regular restore test: it unpacks an archive into a fresh folder next to it,
 checks what came back (file count, 0600, every SQLite database, every JSON file of the state, no
@@ -32,6 +35,7 @@ Claude login) and always removes the folder again. `record_probe` keeps the last
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -41,8 +45,11 @@ import stat
 import tempfile
 import tarfile
 import time
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
+
+from .statefiles import file_lock
 
 BACKUP_DIR_NAME = "backups"
 DEFAULT_KEEP = 7
@@ -50,7 +57,11 @@ MAX_KEEP = 90
 MAX_BAD = 3  # incomplete archives kept while no good run comes (review 02.12.2026)
 NAME_RE = re.compile(r"pa-backup-\d{8}-\d{6}\.tar\.gz")
 SKIP_DIRS = frozenset({"run", BACKUP_DIR_NAME})
-SKIP_SUFFIXES = (".lock", ".tmp", ".db-journal", ".db-wal", ".db-shm")
+SKIP_SUFFIXES = (".lock", ".tmp")
+DB_SUFFIXES = (".db", ".sqlite")
+DB_SIDE_SUFFIXES = tuple(suffix + side for suffix in DB_SUFFIXES for side in ("-journal", "-wal", "-shm"))
+SQLITE_MAGIC = b"SQLite format 3\0"
+STALE_TMP_S = 3600  # an unfinished archive nobody has written to for this long belongs to a dead run
 ROOTS = ("state", "vault")
 MAX_FILES = 200_000  # limits of an unpack: a damaged or hostile archive must not fill the disk
 MAX_BYTES = 16 << 30
@@ -98,10 +109,11 @@ def _inside(path: Path, parent: Path) -> bool:
     return True
 
 
-def _walk(root: Path, skip: list[Path], unreadable: list[str] | None = None):
+def _walk(root: Path, skip: list[Path], unreadable: list[str] | None = None, vault: Path | None = None):
     """(path, relative name) of every regular file and folder under root; no symlinks, no skipped trees.
 
     Folders that cannot be listed are noted in `unreadable` (audit F03): they are missing from the archive.
+    Inside `vault` the files are the user's own: names of runtime files (run/, *.lock, *.tmp) mean nothing there.
     """
     def onerror(exc: OSError) -> None:
         if unreadable is not None and not isinstance(exc, FileNotFoundError):
@@ -109,17 +121,18 @@ def _walk(root: Path, skip: list[Path], unreadable: list[str] | None = None):
 
     for current, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
         here = Path(current)
+        runtime = vault is None or not _inside(here, vault)
         keep = []
         for name in sorted(dirs):
             sub = here / name
-            if sub.is_symlink() or (here == root and name in SKIP_DIRS) or any(_inside(sub, s) for s in skip):
+            if sub.is_symlink() or (runtime and here == root and name in SKIP_DIRS) or any(_inside(sub, s) for s in skip):
                 continue
             keep.append(name)
             yield sub, sub.relative_to(root)
         dirs[:] = keep
         for name in sorted(files):
             path = here / name
-            if name.endswith(SKIP_SUFFIXES):
+            if name.endswith(DB_SIDE_SUFFIXES) or (runtime and name.endswith(SKIP_SUFFIXES)):
                 continue
             try:
                 mode = os.lstat(path).st_mode
@@ -137,6 +150,12 @@ def _filtered(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.uid = info.gid = 0
     info.uname = info.gname = ""
     return info
+
+
+def _is_sqlite(path: Path) -> bool:
+    """The file starts like a SQLite database (an empty one does not and needs no special care)."""
+    with open(path, "rb") as handle:
+        return handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
 
 
 def _add_sqlite(tar: tarfile.TarFile, path: Path, arcname: str) -> None:
@@ -165,12 +184,34 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
         raise BackupError("the state directory does not exist")
     keep = max(1, min(int(keep), MAX_KEEP))
     target_dir = backup_dir(state_dir, dest)
+    # judged before the folder is touched: it is made private below, and it is left out of the archive
+    if _inside(state_dir, target_dir) or _inside(vault_dir, target_dir):
+        raise BackupError("the backup folder must not be or contain the state folder or the vault")
     target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(target_dir, 0o700)
-    skip = [target_dir, claude_config_dir or state_dir / "claude-config"]
-    sources = [("state", state_dir)]
-    if vault_dir.is_dir() and not _inside(vault_dir, state_dir):
-        sources.append(("vault", vault_dir))
+    # the state folder's own login stays out even when another Claude config directory is in use
+    skip = [target_dir, state_dir / "claude-config"] + ([Path(claude_config_dir)] if claude_config_dir else [])
+    with file_lock(target_dir / ".create"):  # one run at a time: rotation and created.json belong to it
+        return _create_locked(state_dir, vault_dir, target_dir, skip, keep, now)
+
+
+def _drop_stale_tmp(target_dir: Path) -> None:
+    """Remove unfinished archives of a run that was killed; they hold private data and fill the disk."""
+    for stale in target_dir.glob(".pa-backup-*.tar.gz.tmp"):
+        try:
+            if NAME_RE.fullmatch(stale.name[1:-len(".tmp")]) and time.time() - os.lstat(stale).st_mtime > STALE_TMP_S:
+                stale.unlink()
+        except OSError:
+            pass
+
+
+def _create_locked(state_dir: Path, vault_dir: Path, target_dir: Path, skip: list[Path], keep: int,
+                   now: float | None) -> BackupResult:
+    _drop_stale_tmp(target_dir)
+    inner = _inside(vault_dir, state_dir)
+    sources = [("state", state_dir, vault_dir if inner and not _inside(state_dir, vault_dir) else None)]
+    if vault_dir.is_dir() and not inner:
+        sources.append(("vault", vault_dir, vault_dir))
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() if now is None else now))
     final = target_dir / f"pa-backup-{stamp}.tar.gz"
     if final.exists():
@@ -181,28 +222,35 @@ def create_backup(state_dir: Path, vault_dir: Path, *, claude_config_dir: Path |
     unreadable: list[str] = []
     try:
         with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
-            for root_name, root in sources:
+            for root_name, root, user_tree in sources:
                 tar.add(root, arcname=root_name, recursive=False, filter=_filtered)
-                for path, rel in _walk(root, skip, unreadable):
+                for path, rel in _walk(root, skip, unreadable, user_tree):
                     arcname = f"{root_name}/{rel.as_posix()}"
+                    own = root_name == "state" and path.parent == root
                     try:
-                        if path.suffix == ".db" and path.is_file():
+                        folder = path.is_dir()
+                        if not folder and path.suffix in DB_SUFFIXES and path.is_file() and (own or _is_sqlite(path)):
                             _add_sqlite(tar, path, arcname)
                         else:
                             tar.add(path, arcname=arcname, recursive=False, filter=_filtered)
                     except sqlite3.Error as exc:
+                        if not own:
+                            unreadable.append(arcname)  # a damaged database among the notes: no reason to have no backup
+                            continue
                         raise BackupError(f"could not copy the database {rel.as_posix()}: {exc}") from None
                     except FileNotFoundError:
                         continue  # vanished while packing: normal for temp files
                     except OSError:
                         unreadable.append(arcname)  # e.g. no read permission: missing from the archive
                         continue
-                    files += path.is_file()
+                    files += not folder
             raw.flush()
             os.fsync(raw.fileno())
         # checked before it gets its final name, so the watcher never sees a newest archive without its
         # record while the check runs (review 2, A5)
         check = verify_backup(tmp)
+        if check.ok and check.files != files:
+            check = replace(check, problems=(f"the archive holds {check.files} files, {files} were packed",))
         os.replace(tmp, final)
     except BaseException:
         try:
@@ -270,7 +318,7 @@ def verify_backup(path: Path) -> VerifyResult:
     roots: set[str] = set()
     files = 0
     try:
-        with tarfile.open(path, mode="r:gz") as tar:
+        with gzip.open(path, "rb") as stream, tarfile.open(fileobj=stream, mode="r:") as tar:
             for member in tar:
                 name = PurePosixPath(member.name)
                 if name.is_absolute() or ".." in name.parts or not name.parts or name.parts[0] not in ROOTS:
@@ -289,7 +337,14 @@ def verify_backup(path: Path) -> VerifyResult:
                 while handle.read(1 << 16):
                     pass
                 files += 1
-    except (OSError, tarfile.TarError, EOFError) as exc:
+            # tarfile takes a damaged header for the end of the archive. Only zeros may follow, and reading on to
+            # the end of the stream makes gzip compare its checksum and length.
+            rest = False
+            while chunk := stream.read(1 << 16):
+                rest = rest or bool(chunk.strip(b"\0"))
+            if rest:
+                problems.append("the archive breaks off before its end")
+    except (OSError, tarfile.TarError, EOFError, zlib.error) as exc:
         problems.append(f"archive cannot be read ({type(exc).__name__})")
     if not problems and "state" not in roots:
         problems.append("the archive holds no state directory")
@@ -503,11 +558,13 @@ def probe_backup(path: Path, *, now: float | None = None, max_age_h: float = DEF
             problems.append(f"{len(loose)} restored files are not 0600")
         if (work / "state" / "claude-config").exists():
             problems.append("the archive holds the Claude Code login (claude-config/)")
-        for db in sorted(p for p in restored if p.suffix == ".db"):
+        for db in sorted(p for p in restored if p.suffix in DB_SUFFIXES
+                         and (p.parent == work / "state" or _is_sqlite(p))):  # the same distinction as when packing
             databases += 1
             name = _short(db.relative_to(work).as_posix())
             try:
-                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                # immutable: nobody else uses the scratch copy, and a database in WAL mode needs no side files then
+                conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
                 try:
                     verdict = conn.execute("PRAGMA integrity_check").fetchone()
                 finally:
