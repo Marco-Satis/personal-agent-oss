@@ -58,7 +58,7 @@ def test_a_version_4_database_keeps_its_decision_rows(tmp_path):
     conn.commit()
     conn.close()
     store = FocusStore(tmp_path, clock=lambda: T0)
-    assert store.schema_version() == len(MIGRATIONS) == 5
+    assert store.schema_version() == len(MIGRATIONS) == 6
     old = store.decisions(Person(OWNER_ID))[0]
     assert (old.text, old.owner, old.visibility) == ("alt", "me", "team")
 

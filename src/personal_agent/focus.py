@@ -41,7 +41,7 @@ from typing import Callable
 
 import logging
 
-from . import audit, availability, steward
+from . import agent_decisions, audit, availability, steward
 from .roles import Role, allowed
 from .textsafe import strip_invisible
 
@@ -130,6 +130,8 @@ MIGRATIONS = (
     ALTER TABLE decisions ADD COLUMN owner TEXT NOT NULL DEFAULT 'me';
     ALTER TABLE decisions ADD COLUMN visibility TEXT NOT NULL DEFAULT 'team' CHECK (visibility IN ('team', 'private'));
     """,
+    # 6: the assistant's own decision journal (agent_decisions.py).
+    agent_decisions.SCHEMA,
 )
 MAX_WAITING = 100
 DEFAULT_MINUTES = 5
@@ -246,6 +248,7 @@ class FocusStore:
     def __init__(self, state_dir: Path, clock: Callable[[], float] = time.time) -> None:
         self.path = Path(state_dir) / DB_FILE
         self.clock = clock
+        self.journal = agent_decisions.AgentDecisions(self._connect, clock)
 
     # --- connection and schema ---------------------------------------------------
 
@@ -1566,6 +1569,7 @@ class FocusService:
                 return t["plan_little"].format(n=late) if late else ""
             parts = [self._plan_part(plan, "plan_today", today)]
             if plan.proposals:
+                self._journal_proposals(plan.proposals)
                 parts.append(t["plan_proposals"].format(
                     n=len(plan.proposals), items=self._shown([self._proposal_line(p) for p in plan.proposals])))
             if plan.questions:
@@ -1625,6 +1629,7 @@ class FocusService:
         except Exception as exc:  # noqa: BLE001 - the plan is optional
             log.warning("focus: plan for the conversation failed (%s)", type(exc).__name__)
             notices.append(f"The plan could not be calculated ({type(exc).__name__}).")
+        self._journal_proposals(proposals)
         return steward.render_talk(today, message, block=steward.talk_block(points, today), day=day,
                                    plan_blocks=plan_blocks, proposals=proposals, questions=questions,
                                    notices=notices, nonce=nonce)
@@ -1641,6 +1646,13 @@ class FocusService:
             return t["proposal_none"].format(id=p.id, due=due, days=steward.HORIZON_DAYS)
         key = "proposal_overdue" if proposal.reason == "overdue" else "proposal_capacity"
         return t[key].format(id=p.id, due=due, day=self._date_text(proposal.suggested))
+
+    def _journal_proposals(self, proposals: list[steward.Proposal]) -> None:
+        """Write the shown suggestions into the assistant's journal, the same one only once. Never stops what is shown."""
+        try:
+            self.store.journal.propose(self.person.id, [steward.journal_draft(p) for p in proposals])
+        except Exception as exc:  # noqa: BLE001 - the list, the brief and the conversation go on without the journal
+            log.warning("focus: suggestions not written to the journal (%s)", type(exc).__name__)
 
     def _apply_hint(self, proposal: steward.Proposal) -> str:
         """How the person takes a suggested day over: the proposal itself changes nothing."""
@@ -1664,6 +1676,7 @@ class FocusService:
             for number, block in enumerate(plan.days.get(day.isoformat(), []), 1):
                 text = " · ".join(f"P{p.id} {p.text} ({p.minutes} min)" for p in block.points)
                 lines.append(f"    {t['zeit_block'].format(n=number)}: {text}")
+        self._journal_proposals(plan.proposals)
         lines += [f"  ? {t['proposal_title']}: {self._proposal_line(p)}{self._apply_hint(p)}" for p in plan.proposals]
         lines += [f"  ? {t['question'].format(id=p.id, condition=p.condition, text=p.text)}" for p in plan.questions]
         return "\n".join(lines)
@@ -1685,8 +1698,10 @@ class FocusService:
         lines += [f"  · {self._point_text(p)}" + (" 🔒" if p.visibility == "private" else "") for p in points] \
             or [f"  {self.t['points_empty']}"]
         try:  # the deadline proposals are only shown; a failing plan never breaks the list
+            proposals = self._plan()[0].proposals
             lines += [f"  ? {self.t['proposal_title']}: {self._proposal_line(p)}{self._apply_hint(p)}"
-                      for p in self._plan()[0].proposals]
+                      for p in proposals]
+            self._journal_proposals(proposals)
         except (OSError, sqlite3.Error, ValueError, KeyError):
             pass
         return "\n".join(lines)

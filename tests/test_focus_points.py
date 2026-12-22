@@ -45,7 +45,7 @@ def test_a_version_3_database_gets_the_new_tables_without_losing_data(tmp_path):
     conn.commit()
     conn.close()
     store = FocusStore(tmp_path, clock=lambda: T0)
-    assert store.schema_version() == len(MIGRATIONS) == 5  # 5: owner and visibility of a decision (V4)
+    assert store.schema_version() == len(MIGRATIONS) == 6  # 5: owner and visibility of a decision (V4)
     old = store.items(A, "focus")[0]
     assert (old.text, old.waiting_for) == ("old", "Müller")
     assert store.review(A, "2026-12-01") == ([], [])
