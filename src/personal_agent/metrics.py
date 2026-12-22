@@ -10,6 +10,8 @@ Only `VmRSS` of /proc/<pid>/status and the CPU times of /proc/<pid>/stat are rea
 (/proc/<pid>/environ) and the command line are never opened. The mail worker is started per connection by
 its socket unit and has no lasting process, so its memory is not measured (`mail_worker_rss_kb` stays None).
 The spend ledger holds dollars, not tokens, so no token count exists to report.
+`cost_day_usd` is the ledger at the moment of the snapshot, so the morning of that day only; what a whole day or
+month cost is the difference between two lines' `cost_month_usd`.
 """
 
 from __future__ import annotations

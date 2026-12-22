@@ -23,6 +23,7 @@ CATEGORIES = ("fehler", "wunsch", "lob")
 MAX_TEXT = 2000
 KEEP_LINES = 500
 MAX_READ = 8 * 1024 * 1024  # 500 lines of 2000 characters (up to 4 bytes each) stay far below this
+MAX_TS = 1e11  # far beyond any real time, still a year that localtime() and strftime() can handle
 _USER_RE = re.compile(r"[a-z0-9_-]{1,32}")
 _ROLES = ("owner", "office", "employee", "device")
 _ID_RE = re.compile(r"[0-9a-f]{8}")
@@ -91,6 +92,8 @@ def read_feedback(state_dir: Path | str, last: int = KEEP_LINES) -> list[dict]:
         except (ValueError, RecursionError):
             continue
         if not isinstance(item, dict) or isinstance(item.get("ts"), bool) or not isinstance(item.get("ts"), (int, float)):
+            continue
+        if not 0 <= item["ts"] < MAX_TS:  # also NaN and Infinity: one such line must not hide all the others
             continue
         category, ident, user, role = item.get("category"), item.get("id"), item.get("user"), item.get("role")
         try:

@@ -87,6 +87,15 @@ def test_formatting_has_no_control_characters(tmp_path):
     assert "$(id)" in out  # printed as data, nothing runs it
 
 
+def test_a_line_with_an_impossible_time_does_not_hide_the_others(tmp_path):
+    add_feedback(tmp_path, user="anna", role="owner", category="lob", text="kept", now=1_700_000_000)
+    line = (tmp_path / FEEDBACK_FILE).read_text()
+    broken = "".join(line.replace("1700000000", ts) for ts in ("Infinity", "-Infinity", "NaN", "1e400", "9" * 400, "-5", "1e15"))
+    (tmp_path / FEEDBACK_FILE).write_text(broken + line)
+    notes = read_feedback(tmp_path)
+    assert [n["ts"] for n in notes] == [1_700_000_000] and "kept" in format_feedback(notes[0])
+
+
 def test_missing_file_reads_as_empty(tmp_path):
     assert read_feedback(tmp_path / "nowhere") == []
 
