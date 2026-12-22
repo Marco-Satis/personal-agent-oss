@@ -121,6 +121,54 @@ def test_list_names_accounts_by_address_masks_codes_and_filters(config):
     assert call(tools, "mail_list", {"limit": 0})[1]
 
 
+class TwoAccounts(Worker):
+    """work answers, home does not."""
+
+    def __init__(self, records, error="auth"):
+        super().__init__(records)
+        self.answer["accounts"].append({"name": "home", "error": error, "folders": {}})
+
+    def call(self, command, payload, timeout_s=None):
+        if command == "describe":
+            return {"accounts": [{"name": "work", "address": OWNER}, {"name": "home", "address": "home@example.net"},
+                                 {"name": "third", "address": "third@example.net"}]}
+        return super().call(command, payload, timeout_s)
+
+
+def test_list_and_search_name_accounts_that_were_not_checked(config):
+    clock = Clock()
+    tools = tools_for(config, TwoAccounts([rec(1, "Rechnung 12")]), clock)
+    call(tools, "mail_list", {})
+    clock.now += 60  # answered from the cache: a fresh time says nothing about the failed account
+    for name, args, head in (("mail_list", {}, "1 mail"), ("mail_search", {"query": "zzz"}, "0 found")):
+        text, failed = call(tools, name, args)
+        assert not failed and head in text
+        notes = [line for line in text.splitlines() if line.startswith("Note: ")]
+        assert [n.split(":")[1].strip() for n in notes] == ["home@example.net", "third@example.net"]
+        assert "not checked" in notes[0] and "paused" in notes[0] and "not checked yet" in notes[1]
+
+
+def test_list_names_a_failed_check_and_what_it_did_not_see(config):
+    worker = TwoAccounts([rec(1, "Rechnung 12")], error="connect")
+    worker.answer["accounts"][0]["folders"]["INBOX"]["skipped"] = 2
+    text, _ = call(tools_for(config, worker), "mail_list", {})
+    assert "Note: home@example.net: the last check failed (connect)" in text
+    assert f"Note: {OWNER}: INBOX: 2 could not be read" in text
+
+
+def test_the_account_filter_knows_accounts_without_mail(config):
+    tools = tools_for(config, TwoAccounts([rec(1, "Rechnung 12")]))
+    text, failed = call(tools, "mail_list", {"account": "home@example.net"})
+    assert not failed and "0 mails" in text and "Rechnung" not in text
+    assert "Note: home@example.net: not checked" in text and "third@" not in text  # only its own note
+    text, failed = call(tools, "mail_list", {"account": "nobody@example.net"})
+    assert failed and "no such account" in text
+
+
+def test_a_healthy_account_gets_no_note(config):
+    assert "Note:" not in call(tools_for(config, Worker([rec(1, "Hallo")])), "mail_list", {})[0]
+
+
 def test_search_finds_sender_or_subject_and_masks_codes(config):
     tools = tools_for(config, Worker([rec(1, "Ihr Sicherheitscode 123456"), rec(2, "Termin", sender="x@y.example")]))
     text, failed = call(tools, "mail_search", {"query": "shop.example"})
@@ -236,9 +284,10 @@ def test_a_paused_account_is_never_logged_in_to(config):
 def test_environment_is_scrubbed_to_a_positive_list():
     env = {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "ANTHROPIC_API_KEY": "k", "GITHUB_TOKEN": "t", "PATH": "/bin",
            "PA_STATE_DIR": "/s", "PA_API_TOKEN": "t", "PA_CALL_PIN": "1", "PA_NTFY_TOKEN": "n",
-           "SSL_CERT_FILE": "/evil.pem", "PA_MAIL_DAYS": "7"}
+           "SSL_CERT_FILE": "/evil.pem", "PA_MAIL_DAYS": "7", "PA_INSTANCE": "second"}
     scrub_environ(env)
-    assert env == {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "PATH": "/bin", "PA_STATE_DIR": "/s", "PA_MAIL_DAYS": "7"}
+    assert env == {"PA_MAIL_CONFIG": "/x", "HOME": "/h", "PATH": "/bin", "PA_STATE_DIR": "/s", "PA_MAIL_DAYS": "7",
+                   "PA_INSTANCE": "second"}  # the instance names the worker: without it another one would be asked
 
 
 def test_the_server_needs_the_agents_state_folder(tmp_path, monkeypatch):
