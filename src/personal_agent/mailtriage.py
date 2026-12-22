@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .mailparse import IBAN_LENGTHS, iban_ok  # defined there: the installed mail worker has no mailtriage
 from .statefiles import file_lock, persist_or_warn, read_private_json
@@ -45,26 +45,28 @@ LABELS = {
            "automated": "Newsletter/automatisch", "other": "Sonstiges"},
 }
 
-# Word stems (German and English), matched at a word start, case-insensitive.
+# Word stems (German and English) as regex pieces, matched at a word start, case-insensitive. A look-ahead
+# leaves out advertising words with the same beginning: "Leckere Gerichte", "Courtesy", "belegte Brötchen",
+# "garantiert", "Ibanez".
 _RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Call summaries and voicemail transcripts from a phone service: someone wants a call back.
     ("call", ("anrufbeantworter", "sprachnachricht", "voicemail", "mailbox-nachricht", "verpasster anruf",
               "anruf von", "rückrufbitte", "rueckrufbitte", "rückruf", "missed call", "call summary",
               "gesprächszusammenfassung", "anrufzusammenfassung")),
     ("deadline", ("frist", "mahnung", "mahnbescheid", "kündigung", "kuendigung", "widerspruch", "steuerbescheid",
-                  "gericht", "anwalt", "rechtsanwalt", "abmahnung", "vollstreckung", "inkasso", "letzte erinnerung",
-                  "zahlungserinnerung", "deadline", "final notice", "overdue", "legal notice", "court")),
-    ("payment", ("rechnung", "zahlung", "überweisung", "ueberweisung", "lastschrift", "gutschrift", "beleg",
-                 "quittung", "invoice", "payment", "receipt", "bankverbindung", "iban")),
+                  r"gericht(?!en?\b)", "anwalt", "rechtsanwalt", "abmahnung", "vollstreckung", "inkasso",
+                  "letzte erinnerung", "zahlungserinnerung", "deadline", "final notice", "overdue", "legal notice", r"courts?\b")),
+    ("payment", ("rechnung", "zahlung", "überweisung", "ueberweisung", "lastschrift", "gutschrift", "beleg(?!t|ung|schaft)",
+                 "quittung", "invoice", "payment", "receipt", "bankverbindung", r"ibans?\b")),
     ("complaint", ("reklamation", "beschwerde", "mangel", "mängel", "defekt", "kaputt", "unzufrieden",
-                   "rückgabe", "rueckgabe", "garantie", "gewährleistung", "complaint", "refund", "broken",
+                   "rückgabe", "rueckgabe", "garantie(?!r)", "gewährleistung", "complaint", "refund", "broken",
                    "not working", "storno")),
     ("confidential", ("passwort", "password", "kennwort", "zugangsdaten", "sicherheitscode", "verifizierung",
                       "verification code", "2fa", "einmalcode", "vertraulich", "confidential")),
     ("request", ("anfrage", "angebot", "kostenvoranschlag", "termin", "frage", "preis", "auftrag",
                  "bestellung", "reservierung", "request", "quote", "inquiry", "appointment", "booking", "order")),
 )
-_PATTERNS = tuple((cat, re.compile(r"(?<![\w])(?:" + "|".join(re.escape(w) for w in words) + r")", re.IGNORECASE))
+_PATTERNS = tuple((cat, re.compile(r"(?<![\w])(?:" + "|".join(words) + r")", re.IGNORECASE))
                   for cat, words in _RULES)
 
 
@@ -140,15 +142,21 @@ def subject_kept(subject: str, markers: tuple[str, ...]) -> bool:
     return any(marker in folded for marker in markers)
 
 
+# "Stromrechnung", "Vertragskündigung": not a word start, so no category of its own, but nothing to move away unseen.
+_COMPOUND = re.compile(r"\w(?:rechnung|kündigung|kuendigung|mahnung)(?:en)?\b", re.IGNORECASE)
+
+
 def sort_action(category: str, address: str | None, keep: tuple[str, ...] = (), subject: str = "",
                 keep_subjects: tuple[str, ...] = ()) -> str:
     """What sorting does with one inbox mail: fixed rules only, a mail cannot argue its way out.
     Kept senders (e.g. the owner's own addresses) are never moved, only flagged when important.
     A subject with one of the owner's markers is never moved either: the worst a sender gains by
-    copying a marker is a mail that stays in INBOX, never a flag."""
+    copying a marker is a mail that stays in INBOX, never a flag. An automatic mail whose subject has a
+    compound such as "Stromrechnung" stays as well."""
     if category in IMPORTANT:
         return "flag"
-    if category == "automated" and not sender_kept(address, keep) and not subject_kept(subject, keep_subjects):
+    if category == "automated" and not sender_kept(address, keep) and not subject_kept(subject, keep_subjects) \
+            and not _COMPOUND.search(subject):
         return "later"
     return "keep"
 
@@ -167,17 +175,37 @@ def category_counts(items: Iterable[tuple[str, bool, bool]]) -> list[tuple[str, 
 
 # --- IBANs ---------------------------------------------------------------------------------
 
-_IBAN_CANDIDATE = re.compile(r"\b([A-Z]{2}\d{2}(?:[ \u00a0-]?[A-Z0-9]){11,30})\b")  # space, NBSP or dash (audit M-N3)
+# Countries of the IBAN registry that mailparse.IBAN_LENGTHS leaves out: an account there is a payee change too.
+_MORE_LENGTHS = {"AD": 24, "AE": 23, "AL": 28, "AZ": 28, "BA": 20, "BH": 22, "BR": 29, "BY": 28, "CR": 22,
+                 "DO": 28, "EG": 29, "FO": 18, "GE": 22, "GI": 23, "GL": 18, "GT": 28, "IL": 23, "IQ": 23,
+                 "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LY": 25, "MC": 27, "MD": 24, "ME": 22,
+                 "MK": 19, "MR": 27, "MU": 30, "PK": 24, "PS": 29, "QA": 29, "RS": 22, "SA": 24, "SC": 31,
+                 "SM": 27, "ST": 25, "SV": 28, "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24,
+                 "XK": 20}
+_IBAN_START = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2})(?=[0-9]{2})")
+# Between two characters: white space (also narrow, non-breaking or a line break), a dot or any dash, three at most.
+_IBAN_RUNS = {country: re.compile(r"[A-Za-z]{2}[0-9]{2}(?:[\s.\u2010-\u2015\u2212-]{0,3}[A-Za-z0-9]){%d}" % (length - 4))
+              for country, length in {**_MORE_LENGTHS, **IBAN_LENGTHS}.items()}
+
+
+def _iban_spans(text: str) -> Iterator[tuple[int, int, str]]:
+    """(start, end, normalized IBAN) for every valid IBAN. Each possible start counts on its own, with the length
+    of its country: a reference, a VAT ID or another IBAN right before it hides nothing."""
+    for head in _IBAN_START.finditer(text):
+        shape = _IBAN_RUNS.get(head.group(1).upper())
+        run = shape.match(text, head.start()) if shape else None
+        if run is None:
+            continue
+        iban = re.sub(r"[^A-Za-z0-9]", "", run.group()).upper()
+        if iban_ok(iban):
+            yield run.start(), run.end(), iban
+
+
 def find_ibans(text: str) -> list[str]:
     """Valid IBANs in text (normalized, no spaces), at most 10, in order of appearance."""
     found: list[str] = []
-    for match in _IBAN_CANDIDATE.finditer((text or "").upper()):
-        iban = re.sub(r"[ \u00a0-]", "", match.group(1))
-        # A greedy match can swallow the following word; shorten to the country length.
-        expected = IBAN_LENGTHS.get(iban[:2])
-        if expected and len(iban) > expected:
-            iban = iban[:expected]
-        if iban_ok(iban) and iban not in found:
+    for _, _, iban in _iban_spans(text or ""):
+        if iban not in found:
             found.append(iban)
         if len(found) >= 10:
             break
@@ -195,25 +223,47 @@ _SUSPICIOUS = ("name_domain", "mixed_script", "idn", "instructions", "hidden_tex
 _SOON = ("call", "deadline", "payment", "complaint")
 
 
+# The deadline words that speak of paying before a plain "bis": this date is the one to keep.
+_PAY_HEAD = re.compile(r"\b(?:zahlbar|(?:be)?zahlen|überweisen|begleichen)\b(?:[^\n.!?]|(?<=\d)\.){0,50}$", re.IGNORECASE)
+# A date (or "vom 24.") right before "bis": a period such as "01.11. bis 30.11." or closing days, no deadline.
+_RANGE_HEAD = re.compile(r"(?:(?<!\d)\d{1,2}\.\s?(?:\d{1,2}\.(?:\d{4}|\d{2})?"
+                         r"|(?:jan|feb|mär|mrz|apr|mai|jun|jul|aug|sep|okt|nov|dez)[a-zä]{0,6}\.?(?:\s\d{4})?)"
+                         r"|\bvo[nm]\s\d{1,2}\.)[,\s]*$", re.IGNORECASE)
+
+
 def _due_on(match: "re.Match[str]", today: date) -> date | None:
     day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
-    try:
-        if year:
-            return date(int(year) + (2000 if len(year) == 2 else 0), month, day)
-        due = date(today.year, month, day)
-        if (due - today).days < -60:  # "bis 05.01." written in December means next year
-            due = date(today.year + 1, month, day)
-        return due
-    except ValueError:
-        return None
-
-
-def _days_until(match: "re.Match[str]", today: date) -> int | None:
-    due = _due_on(match, today)
-    return None if due is None else (due - today).days
+    # Without a year: the first one that is not long past. "05.01." written in December means next year,
+    # "20.12." read in January the December that just ended.
+    years = (int(year) + (2000 if len(year) == 2 else 0),) if year else (today.year - 1, today.year, today.year + 1)
+    for candidate in years:
+        try:
+            due = date(candidate, month, day)
+        except ValueError:
+            continue
+        if year or (due - today).days >= -60:
+            return due
+    return None
 
 
 DUE_WINDOW = (-3, 366)  # days from today: a date further away or long past is not a deadline to track
+
+
+def _deadlines(text: str, today: date) -> list[date]:
+    """The dates inside DUE_WINDOW that text names as deadlines, in order. Dates next to a word for paying or a
+    deadline ("zahlbar bis", "fällig am", "Frist", "due") win over a plain "bis"; the end of a period never counts."""
+    named: list[date] = []
+    plain: list[date] = []
+    for match in _DUE_DATE.finditer(text):
+        until = match.group().lower().startswith("bis")
+        head = text[max(0, match.start() - 60):match.start()]
+        strong = not until or _PAY_HEAD.search(head) is not None
+        if not strong and match.group()[0] == "b" and _RANGE_HEAD.search(head):
+            continue  # a capital "Bis" starts a new sentence after a date
+        due = _due_on(match, today)
+        if due is not None and DUE_WINDOW[0] <= (due - today).days <= DUE_WINDOW[1]:
+            (named if strong else plain).append(due)
+    return named or plain
 
 
 def due_date(subject: str, text: str, signals: Iterable[str], today: date) -> date | None:
@@ -221,11 +271,7 @@ def due_date(subject: str, text: str, signals: Iterable[str], today: date) -> da
     mail names none: its dates are the sender's to steer. The date only; nothing else of the mail is taken over."""
     if any(s in _SUSPICIOUS for s in signals):
         return None
-    for match in _DUE_DATE.finditer(f"{subject}\n{text}"):
-        due = _due_on(match, today)
-        if due is not None and DUE_WINDOW[0] <= (due - today).days <= DUE_WINDOW[1]:
-            return due
-    return None
+    return next(iter(_deadlines(f"{subject}\n{text}", today)), None)
 
 
 _PAID = re.compile(r"war erfolgreich|erfolgreich (?:bezahlt|eingegangen)|zahlung(?:en)? (?:erhalten|eingegangen)|"
@@ -240,11 +286,10 @@ def urgency(subject: str, text: str, category: str, signals: Iterable[str], toda
     if any(s in _SUSPICIOUS for s in signals):
         return "check", "suspicious"
     both = f"{subject}\n{text}"
-    for match in _DUE_DATE.finditer(both):
-        days = _days_until(match, today)
-        if days is not None and -3 <= days <= 10:
-            reason = f"{int(match.group(1)):02d}.{int(match.group(2)):02d}."
-            return ("now" if days <= 2 else "soon"), reason
+    for due in _deadlines(both, today):
+        days = (due - today).days
+        if -3 <= days <= 10:
+            return ("now" if days <= 2 else "soon"), f"{due:%d.%m.}"
     word = _NOW_WORDS.search(both)
     if word:
         return "now", word.group(1).lower()
@@ -255,16 +300,12 @@ def urgency(subject: str, text: str, category: str, signals: Iterable[str], toda
 
 def mask_ibans_in(text: str) -> str:
     """Every valid IBAN in running text shortened to country, check digits and the last four."""
-    def shorten(match: "re.Match[str]") -> str:
-        found = match.group(1)
-        at = [i for i, c in enumerate(found) if c not in " \u00a0-"]
-        compact = "".join(found[i] for i in at).upper()
-        for end in range(min(len(compact), 34), 14, -1):  # a greedy match can swallow the next word
-            if iban_ok(compact[:end]):
-                return mask_iban(compact[:end]) + found[at[end - 1] + 1:]  # the rest stays as written
-        return match.group(0)
-
-    return re.sub(_IBAN_CANDIDATE.pattern, shorten, text, flags=re.IGNORECASE)
+    out: list[str] = []
+    at = 0
+    for start, end, iban in _iban_spans(text):
+        out += [text[at:start], mask_iban(iban)]
+        at = max(at, end)
+    return "".join(out) + text[at:]
 
 
 def mask_iban(iban: str) -> str:
@@ -302,7 +343,7 @@ class PayeeStore:
             yield
 
     def _load(self) -> dict:
-        data = read_private_json(self.state_dir, self.FILE, self.CAP, self.VERSION)
+        data = read_private_json(self.state_dir, self.FILE, self.CAP, self.VERSION, set_aside=True)
         if not data or not isinstance(data.get("salt"), str) or not isinstance(data.get("senders"), dict):
             return {"version": self.VERSION, "salt": secrets.token_hex(16), "senders": {}}
         return data
@@ -435,6 +476,8 @@ def health_notes(view: "object", now: float, language: str = "en") -> list[str]:
             notes.append(f"{name}: {texts['stale'].format(hours=hours)}")
             continue
         dates = [m.date for f in account.folders for m in f.window if m.date is not None]
+        if getattr(account, "last_mail", None) is not None:  # the newest arrival outlives the fetch window
+            dates.append(account.last_mail)
         newest = max(dates) if dates else None
         if newest is not None and _workdays_between(newest, now) >= QUIET_WORKDAYS:
             notes.append(f"{name}: {texts['quiet'].format(days=_workdays_between(newest, now))}")
