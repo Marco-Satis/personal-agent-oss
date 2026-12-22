@@ -802,7 +802,8 @@ class WebHandler(Handler):
         answers = {"ok": (200, {"ok": True}), "invalid": (404, {"error": "not found"}),
                    "bad_request": (400, {"error": "decision must be allow or deny"}),
                    "forbidden": (403, {"error": "forbidden"}), "need_confirm": (403, {"error": "confirm required"}),
-                   "four_eyes": (403, {"error": "another owner has to approve this"})}
+                   "four_eyes": (403, {"error": "another owner has to approve this"}),
+                   "pin_disabled": (403, {"error": "level-3 approvals are locked"})}
         code, payload = answers.get(outcome, (400, {"error": "invalid request"}))
         if outcome == "ok" and entry is not None:
             try:  # who decided, with the person (B9 W2); the chat process adds its own line for the outcome
@@ -1012,7 +1013,8 @@ class WebHandler(Handler):
         return service, service.active(layers.merged_environ(config.state_dir).get("PA_FILES_ROOT"))
 
     def _files_answer(self, service: FileService, rec: object, call) -> None:  # noqa: ANN001
-        empty = {"root": None, "entries": [], "total": 0, "next_offset": None, "complete": True, "truncated": False}
+        empty = {"root": None, "entries": [], "total": 0, "next_offset": None, "complete": True, "truncated": False,
+                 "path": []}
         if rec is None:
             self._json(200, empty)
             return

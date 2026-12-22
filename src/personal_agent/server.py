@@ -242,7 +242,8 @@ class Agent:
             return
         try:
             outcome = alert_outcome(bool(result.get("called")), str(result.get("reason", "")), self.config.language)
-            self.notifier.send("alert", alert_notice(event, outcome, self.config.language), key=event.key)
+            self.notifier.send("alert", alert_notice(event, outcome, self.config.language),
+                               key=f"{event.severity}:{event.key}")
         except Exception as exc:  # noqa: BLE001 - a notice never changes the call decision
             log.warning("alert notice failed: %s", type(exc).__name__)
 

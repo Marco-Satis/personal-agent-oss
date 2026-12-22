@@ -69,7 +69,7 @@ def test_the_alert_goes_out_even_when_the_policy_breaks(tmp_path):
 
     agent.policy.decide = broken
     assert agent.escalate(CRITICAL) == {"called": False, "reason": "policy error"}
-    assert notices.sent == [("alert", "disk")]
+    assert notices.sent == [("alert", "critical:disk")]
 
 
 # --- F03: the backup says what it could not read --------------------------------------------------------------

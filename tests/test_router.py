@@ -184,7 +184,7 @@ def test_state_file_roundtrip(tmp_path):
     state = tmp_path / "quota.json"
     guard_with(info(five=0.95, five_reset=NOW + 3600, extra="drop me"), state_file=state)
     saved = json.loads(state.read_text())
-    assert set(saved) == {"observed_at", "status", "resetsAt", "isUsingOverage", "windows"}
+    assert set(saved) == {"version", "observed_at", "status", "resetsAt", "isUsingOverage", "windows"}
     assert "drop me" not in state.read_text()
     assert [p.name for p in tmp_path.iterdir()] == ["quota.json"]  # no .tmp leftovers
     assert not QuotaGuard(0.9, state, clock=Clock()).check().ok

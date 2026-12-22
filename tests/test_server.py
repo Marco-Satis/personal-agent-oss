@@ -211,8 +211,19 @@ def test_without_phone_escalation_nobody_is_called_but_the_alert_still_goes_out(
 
     result = agent.escalate(Event(key="disk", severity="critical", summary="Disk full", source="test"))
     assert result == {"called": False, "reason": "phone escalation is off"}
-    assert fake.placed == [] and notices.sent == [("alert", "disk")]
+    assert fake.placed == [] and notices.sent == [("alert", "critical:disk")]
     assert "phone escalation is off" in caplog.text and "+44" not in caplog.text
+
+
+def test_a_rising_severity_is_a_new_alert_key(tmp_path):
+    from personal_agent.escalation import Event
+
+    notices = Notices()
+    bare = Config(state_dir=tmp_path / "state", status_dir=tmp_path / "sessions", port=0, min_call_interval_min=0)
+    agent = Agent(bare, provider=FakeProvider(), notifier=notices)
+    for severity in ("info", "critical"):
+        agent.escalate(Event(key="disk", severity=severity, summary="Disk", source="test"))
+    assert ("alert", "critical:disk") in notices.sent and ("alert", "critical:disk") != notices.sent[0]
 
 
 def test_escalate_endpoint_refuses_without_api_token(tmp_path):

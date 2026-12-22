@@ -217,7 +217,11 @@ def _create_locked(state_dir: Path, vault_dir: Path, target_dir: Path, skip: lis
     if final.exists():
         raise BackupError(f"{final.name} exists already; try again in a second")
     tmp = target_dir / f".{final.name}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        _record_failure(target_dir, exc, 0, now)
+        raise
     files = 0
     unreadable: list[str] = []
     try:
@@ -227,6 +231,7 @@ def _create_locked(state_dir: Path, vault_dir: Path, target_dir: Path, skip: lis
                 for path, rel in _walk(root, skip, unreadable, user_tree):
                     arcname = f"{root_name}/{rel.as_posix()}"
                     own = root_name == "state" and path.parent == root
+                    tar.inodes.clear()  # else the second of two hard-linked files becomes a link, which verify refuses
                     try:
                         folder = path.is_dir()
                         if not folder and path.suffix in DB_SUFFIXES and path.is_file() and (own or _is_sqlite(path)):
@@ -252,21 +257,31 @@ def _create_locked(state_dir: Path, vault_dir: Path, target_dir: Path, skip: lis
         if check.ok and check.files != files:
             check = replace(check, problems=(f"the archive holds {check.files} files, {files} were packed",))
         os.replace(tmp, final)
-    except BaseException:
+    except BaseException as exc:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+        _record_failure(target_dir, exc, len(unreadable), now)
         raise
     good = check.ok and not unreadable
-    previous = read_created(target_dir) or {}
-    bad = {n for n in previous.get("bad", []) if isinstance(n, str)} if isinstance(previous.get("bad"), list) else set()
+    bad = incomplete_names(target_dir)
     if not good:
         bad.add(final.name)
     removed = _rotate(target_dir, keep, bad, good)
     bad = {n for n in bad if n not in removed and (target_dir / n).exists()}
     recorded = record_created(target_dir, final.name, good, len(unreadable), check.problems, now=now, bad=bad)
     return BackupResult(final, files, final.stat().st_size, removed, len(unreadable), check, recorded)
+
+
+def _record_failure(target_dir: Path, exc: BaseException, unreadable: int, now: float | None) -> None:
+    """A run that ended without an archive, for the watcher; the names of the incomplete archives stay known.
+    Best effort: the reason for the failure is what the caller has to see."""
+    try:
+        bad = {n for n in incomplete_names(target_dir) if (target_dir / n).exists()}
+        record_created(target_dir, "", False, unreadable, (type(exc).__name__,), now=now, bad=bad)
+    except OSError:
+        pass
 
 
 def newest_complete(target_dir: Path) -> Path | None:

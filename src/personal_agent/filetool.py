@@ -634,7 +634,7 @@ class FilesTool:
             raise NotFound()
         markers = "\n".join(f"[[datei:{fid}]]" for fid in found)
         note = f"\n({missing} not shown: not a file or not found)" if missing else ""
-        return f"{markers}\nPut these markers into your answer; the app shows the files there.{note}"
+        return f"{markers}\nName these files in your answer.{note}"
 
     def _do_read_text(self, rec: RootRecord, f: dict, turn: FilesTurn, audit_dir: Path | None) -> str:
         if not self.content_allowed():

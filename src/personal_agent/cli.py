@@ -24,6 +24,7 @@ from .config import Config, ConfigError, validate_pin
 from .conversation import Call
 from .escalation import SEVERITIES, Event
 from .status import clean_text, format_status_line, read_statuses, session_overview
+from .textsafe import strip_invisible
 
 if TYPE_CHECKING:
     from .remote import PinLockout
@@ -365,7 +366,7 @@ def _cmd_chat(config: Config, args: argparse.Namespace) -> int:
                 # dead Claude Code process holds the console lock until the turn ends.
                 broker.end_turn()
             if error is not None:
-                say(f"[error] {error}")
+                say(f"[error] {strip_invisible(str(error), keep=chr(10) + chr(9))}")
                 continue
             if files_read:
                 reply = dataclasses.replace(reply, files_read=files_read)
@@ -1140,7 +1141,8 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--last", type=int, default=20, help="how many lines (1-1000, default 20)")
 
     backup = sub.add_parser("backup", help="back up the state directory and the vault (never writes over live data)")
-    backup.add_argument("--dir", type=Path, default=None, help="backup folder (default: <state dir>/backups)")
+    backup.add_argument("--dir", type=Path, default=None, 
+                        help="backup folder (default: <state dir>/backups; the watcher only checks the default)")
     backup_sub = backup.add_subparsers(dest="backup_command", required=True)
     create = backup_sub.add_parser("create", help="pack a new archive, check it, keep the newest N")
     create.add_argument("--keep", type=int, default=7, help="archives to keep (1-90, default 7)")

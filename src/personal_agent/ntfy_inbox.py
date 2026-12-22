@@ -142,7 +142,7 @@ class NtfyInbox:
     # --- state ---
 
     def _load_since(self) -> str:
-        data = read_private_json(self.state_dir, STATE_FILE, 4096, STATE_VERSION) or {}
+        data = read_private_json(self.state_dir, STATE_FILE, 4096, STATE_VERSION, set_aside=True) or {}
         last = data.get("last_id")
         if isinstance(last, str) and _ID_RE.fullmatch(last):
             return last

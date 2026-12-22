@@ -271,8 +271,10 @@ def _agent_view(entry: object) -> SessionView | None:
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
-    """SIGKILL the child's own process group, only while the child is not yet reaped."""
-    if proc.poll() is None:
+    """SIGKILL the child's own process group, only while the child is not yet reaped.
+
+    Not poll(): that reaps a child that has just ended, and what it started would live on."""
+    if proc.returncode is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:

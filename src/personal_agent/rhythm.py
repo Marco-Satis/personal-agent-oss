@@ -224,7 +224,7 @@ class RhythmScheduler:
         return any((c.rhythm_midday, c.rhythm_evening, c.rhythm_weekly))
 
     def _state(self) -> dict:
-        data = read_private_json(self.config.state_dir, STATE_FILE, 16 * 1024, STATE_VERSION) or {}
+        data = read_private_json(self.config.state_dir, STATE_FILE, 16 * 1024, STATE_VERSION, set_aside=True) or {}
         raw = data.get("sent")
         sent = {slot: entry for slot, entry in raw.items() if isinstance(entry, dict)} if isinstance(raw, dict) else {}
         sent.update(self._marked)

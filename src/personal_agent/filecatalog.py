@@ -243,20 +243,33 @@ class Catalog:
     # --- rows ---
 
     @staticmethod
-    def _parts_of(conn: sqlite3.Connection, root_id: str, fid: str) -> tuple[str, ...] | None:
-        parts: list[str] = []
+    def _chain(conn: sqlite3.Connection, root_id: str, fid: str) -> list[tuple[str, str]] | None:
+        """(id, name) from the top level down to `fid`; None when the chain is broken."""
+        chain: list[tuple[str, str]] = []
         seen: set[str] = set()
         current = fid
         while current:
-            if current in seen or len(parts) >= files.MAX_DEPTH:
+            if current in seen or len(chain) >= files.MAX_DEPTH:
                 return None
             seen.add(current)
             row = conn.execute("SELECT parent, name FROM files WHERE id=? AND root=?", (current, root_id)).fetchone()
             if row is None:
                 return None
-            parts.append(row["name"])
+            chain.append((current, row["name"]))
             current = row["parent"]
-        return tuple(reversed(parts))
+        return chain[::-1]
+
+    @classmethod
+    def _parts_of(cls, conn: sqlite3.Connection, root_id: str, fid: str) -> tuple[str, ...] | None:
+        chain = cls._chain(conn, root_id, fid)
+        return None if chain is None else tuple(name for _, name in chain)
+
+    def trail(self, rec: RootRecord, fid: str) -> list[dict]:
+        """The folders from the top level down to `fid`, for the path line; empty for the root."""
+        if not fid:
+            return []
+        with self._db() as conn:
+            return [{"id": i, "name": name} for i, name in self._chain(conn, rec.root_id, fid) or ()]
 
     def row(self, rec: RootRecord, fid: str) -> tuple[sqlite3.Row, tuple[str, ...]] | None:
         """(row, relative parts) of a catalog id; None for a malformed or unknown id."""
@@ -600,6 +613,10 @@ class FileService:
             rec = self.catalog.get_root()
             if rec is None or rec.root.path != os.path.realpath(os.path.abspath(value)):
                 rec = self.catalog.set_root(self.validate_root(value))
+            for place in self.protected:  # the state or the notes may have moved into the area since it was registered
+                real = os.path.realpath(place)
+                if files._is_or_below(rec.root.path, real) or files._is_or_below(real, rec.root.path):
+                    raise RootError("a protected folder is the root or lies inside it")
             self._fault = ""
             return rec
         except RootError as exc:
@@ -661,7 +678,7 @@ class FileService:
         entries, total = self.catalog.children(rec, parent, offset, limit)
         more = offset + limit < total
         return {"entries": entries, "total": total, "next_offset": offset + limit if more else None,
-                "truncated": result.limited == "dir", "complete": complete}
+                "truncated": result.limited == "dir", "complete": complete, "path": self.catalog.trail(rec, parent)}
 
     def search(self, rec: RootRecord, text: object = "", label: object = "", offset: object = 0,
                limit: object = MAX_PAGE) -> dict:

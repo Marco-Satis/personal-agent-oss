@@ -389,7 +389,8 @@ def domain_append_location_problem(content: str | None, old: str) -> str | None:
     if content is None:
         return "the domain file is missing or unreadable"
     if not old or content.find(old) != len(content) - len(old):
-        return "a domain note must be appended at the end of the file"
+        return ("a domain note must be appended at the end of the file: old_string must be its last line or lines, "
+                "including the final line break")
     heading = None
     offset = 0
     for line in content.splitlines(keepends=True):

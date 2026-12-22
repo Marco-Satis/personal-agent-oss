@@ -62,7 +62,7 @@ STATE_ENTRIES = ("brief.json", "brief.lock", "brief-chunks.json", "brief-polishe
                  "mail-cache.json", "mail.lock", "focus.db", "focus.db-journal", "devices.json")
 DELEGATION_PROMPT = """
 You can queue background work with the tool mcp__pa__delegate_task (text up to 300 characters,
-optional domain). Use it only when the person asks for background work. The person must approve
+optional domain). Use it only when the person asks for background work, at most once per turn. The person must approve
 it. You never see the result: tell the person the task id; the result appears in
 outputs/tasks/<id>.md and the person decides what to do with it.
 """

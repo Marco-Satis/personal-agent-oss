@@ -127,7 +127,7 @@ class TimeAwareness:
         self._noted_at: float | None = None  # the time of the last note(), until remember() has stored it
 
     def _last_seen(self) -> dict:
-        data = read_private_json(self.state_dir, LAST_SEEN_FILE, 16 * 1024, LAST_SEEN_VERSION) or {}
+        data = read_private_json(self.state_dir, LAST_SEEN_FILE, 16 * 1024, LAST_SEEN_VERSION, set_aside=True) or {}
         seen = data.get("seen")
         return dict(seen) if isinstance(seen, dict) else {}
 

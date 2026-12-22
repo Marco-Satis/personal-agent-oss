@@ -24,7 +24,6 @@ purpose and the spend guard, not this module, bounds the cost.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
@@ -36,6 +35,8 @@ from pathlib import Path
 from typing import Callable
 
 from .statefiles import persist_or_warn, read_private_json, remove_private
+
+STATE_CAP = 64 * 1024  # bytes read of quota.json
 
 log = logging.getLogger(__name__)
 
@@ -222,11 +223,8 @@ class QuotaGuard:
     def _load(self) -> dict:
         if self.state_file is None:
             return {}
-        try:
-            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(raw, dict):
+        raw = read_private_json(self.state_file.parent, self.state_file.name, STATE_CAP, (None, 1), set_aside=True)
+        if raw is None:
             return {}
         observed_at = _number(raw.get("observed_at"))
         if observed_at is None:
@@ -252,7 +250,7 @@ class QuotaGuard:
             log.error("state not persisted: quota usage is memory-only and gets lost on restart (%s)",
                       type(exc).__name__)
             return
-        if persist_or_warn(self.state_file.parent, self.state_file.name, self._data, prefix=".quota-",
+        if persist_or_warn(self.state_file.parent, self.state_file.name, {"version": 1, **self._data}, prefix=".quota-",
                            what="quota usage is memory-only and gets lost on restart"):
             self._file_key = self._stat_key()
 

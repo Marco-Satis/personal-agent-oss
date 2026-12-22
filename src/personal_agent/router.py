@@ -777,7 +777,7 @@ class Router:
                 self.on_context(CONTEXT_MARKER)
         if self.time_awareness is not None and not slash:
             # Time, gap since the last message and what happened since, in front of the turn.
-            body = _if_fits(f"{self.time_awareness.note()}\n{body}", body)
+            body = _if_fits(f"{self.time_awareness.note(remember=False)}\n{body}", body)
         if slash:
             # Skills otherwise date notes "00:00": the model has no clock of its own. The time
             # goes after the command, so the CLI still sees the leading "/" and the skill gets
@@ -794,6 +794,8 @@ class Router:
                 # A hook or an unexpected plugin may run again on the next start: stay stopped.
                 self.halted = clean_text(str(exc), 120)
             return Reply(f"Stopped: {exc}. The turn was aborted.", tier, is_error=True, refused=True, safety=not paid)
+        if self.time_awareness is not None and not slash and not result.is_error:
+            self.time_awareness.remember()  # a failed turn does not move the "since your last message"
         return Reply(result.text, tier, result.is_error, result=result, context_count=count)
 
     def close(self) -> None:

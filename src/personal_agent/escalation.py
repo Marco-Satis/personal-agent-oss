@@ -7,7 +7,6 @@ a minimum interval between calls, a daily cap and optional quiet hours.
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
@@ -16,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .status import clean_text
+
+STATE_CAP = 256 * 1024  # bytes read of escalation.json
 
 log = logging.getLogger(__name__)
 
@@ -84,16 +85,12 @@ class EscalationPolicy:
         self._state = self._load()
 
     def _load(self) -> dict:
-        """The saved limits; broken entries are dropped one by one, an unreadable file starts fresh (logged)."""
-        try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {"calls": [], "acknowledged": {}}
-        except (OSError, ValueError) as exc:
-            log.warning("escalation state unreadable (%s): call limits start fresh", type(exc).__name__)
-            return {"calls": [], "acknowledged": {}}
-        if not isinstance(data, dict):
-            log.warning("escalation state has an unexpected shape: call limits start fresh")
+        """The saved limits; broken entries are dropped one by one, an unreadable file is set aside (logged)
+        and the limits start fresh."""
+        from .statefiles import read_private_json
+
+        data = read_private_json(self.state_file.parent, self.state_file.name, STATE_CAP, (None, 1), set_aside=True)
+        if data is None:
             return {"calls": [], "acknowledged": {}}
         calls = data.get("calls") if isinstance(data.get("calls"), list) else []
         acknowledged = data.get("acknowledged") if isinstance(data.get("acknowledged"), dict) else {}
@@ -114,7 +111,7 @@ class EscalationPolicy:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             return False
-        return write_private_json(self.state_file.parent, self.state_file.name, self._state)
+        return write_private_json(self.state_file.parent, self.state_file.name, {"version": 1, **self._state})
 
     def decide(self, event: Event, now: float | None = None) -> Decision:
         now = now or time.time()
