@@ -348,7 +348,10 @@ def _stamp(value: object) -> float | None:
     """A usable time stamp from a state file, else None (a missing or broken mark is no trouble here)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         return None
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:  # an integer beyond every date
+        return None
 
 
 def _tick_findings(alive: dict, now: float, t: dict) -> list[Finding]:

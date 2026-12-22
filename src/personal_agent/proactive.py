@@ -785,7 +785,12 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
             return done("dry" if dry else "suppressed", "duplicate_within_window")
         if bucket["sent"] >= config.daily_limit:
             if not dry:
-                collect_text(directory, now_ts, rule.id, key, "daily_limit", text)
+                held = bucket["held"].get(message_key)
+                if held is not None and now_ts - held < rule.throttle.window_s:
+                    return done("suppressed", "duplicate_within_window")  # waits for the next brief or was listed
+                if collect_text(directory, now_ts, rule.id, key, "daily_limit", text):
+                    bucket["held"][message_key] = now_ts
+                    _save_state(directory, state, now_ts)
             return done("dry" if dry else "collected", "daily_limit")
         if not dry:
             if deliver is None:

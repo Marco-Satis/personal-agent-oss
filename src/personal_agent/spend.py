@@ -55,6 +55,7 @@ SESSION_ATTR = "_pa_cost_seen"  # (session id, last cumulative cost) seen on a s
 UNREADABLE = ("the spend ledger (spend.json) cannot be read; paid turns stay off until it is fixed "
               "or moved away (moving it away starts the count at 0)")
 UNSAVED = "a cost could not be saved to the spend ledger (spend.json); paid turns stay off until restart"
+UNLOCKABLE = "the lock of the spend ledger (spend.lock) cannot be opened, so no cost could be booked; paid turns stay off until it can"
 # Booked for a turn that was aborted without a cost report (deadline, crash, tripwire). A guess: the real cost
 # is unknown. Sonnet-class turns of up to 40 steps stay mostly below it, so it neither hides nor exaggerates much.
 ABORTED_TURN_USD = 0.50
@@ -194,11 +195,14 @@ class SpendGuard:
         if undelivered:
             self._unwarn(undelivered)
 
+    def _open_lock(self) -> int:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        return os.open(self.state_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+
     @contextlib.contextmanager
     def _ledger_lock(self):
         """The flock every writer of the ledger holds. OSError when the folder or the lock file is unusable."""
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.state_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = self._open_lock()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -233,6 +237,10 @@ class SpendGuard:
         ledger = self._load()
         if ledger is None:
             return QuotaCheck(False, UNREADABLE)
+        try:
+            os.close(self._open_lock())  # opened, not taken: a turn that could not be booked must not start
+        except OSError:
+            return QuotaCheck(False, UNLOCKABLE)
         if ledger["day_usd"] >= self.cap_day:
             return QuotaCheck(False, f"daily spend cap reached ({self.describe_ledger(ledger)})")
         if ledger["month_usd"] >= self.cap_month:

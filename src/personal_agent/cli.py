@@ -472,7 +472,7 @@ def _start_tasks(config: Config, args: argparse.Namespace, console: object, brok
     return (coordinator if owner else None), notifier, service
 
 
-HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "Notification", "Stop", "StopFailure", "SessionEnd")
+HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd")
 
 
 def _hook_default_status_dir() -> Path:
@@ -756,17 +756,20 @@ def _cmd_web(config: Config, args: argparse.Namespace) -> int:
 
     accounts = Accounts(config.state_dir)
     if args.web_command in ("init", "reset"):
-        reset, ended = args.web_command == "reset", 0
+        reset, ended, left_open = args.web_command == "reset", 0, None
         try:
             if reset and accounts.get(args.user) is not None:
                 # First: if the sessions cannot be ended, the factors stay as they are and nothing is half done.
                 ended = Sessions(config.state_dir).end_all(args.user)
             token = accounts.start_setup(args.user, "owner" if reset else args.role, reset=reset)
-            if reset:  # a sign-in with the old factors between the two steps
-                ended += Sessions(config.state_dir).end_all(args.user)
         except (AuthError, ValueError, OSError) as exc:
             print(f"web: {exc}", file=sys.stderr)
             return 1
+        if reset:
+            try:  # a sign-in with the old factors between the two steps
+                ended += Sessions(config.state_dir).end_all(args.user)
+            except (AuthError, ValueError, OSError) as exc:
+                left_open = exc  # the factors are gone already: without the link nobody could sign in again
         if reset:
             print(f"{args.user}: password, authenticator and recovery codes cleared, {ended} session(s) ended")
         base = config.web_origin or "https://<PA_WEB_ORIGIN>"
@@ -774,6 +777,10 @@ def _cmd_web(config: Config, args: argparse.Namespace) -> int:
         print(f"{base}/app/#setup={token}")
         if not config.web_enabled:
             print("note: PA_WEB is off; the link works once serve runs with PA_WEB=on")
+        if left_open is not None:
+            print(f"web: {left_open}; the link above works, but a session opened during the reset may still be signed in "
+                  "(run the reset again to end it)", file=sys.stderr)
+            return 1
         return 0
     people = accounts.people()
     users_file = accounts.file.directory / accounts.file.name
@@ -913,7 +920,7 @@ def mail_send_via_serve(config: Config, ref: str, write=print, opener=None) -> t
         code = exc.code
         exc.close()
         return f"not sent: {MAIL_SEND_HTTP.get(code, f'serve answered HTTP {code}')}", True
-    except (OSError, ValueError) as exc:  # refused, timed out, broken answer
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # refused, timed out, broken or cut answer
         return (f"no answer from serve ({type(exc).__name__}): if you approved, look into your sent mail "
                 "before you try again"), True
     text = reply.get("text") if isinstance(reply, dict) else None
@@ -949,9 +956,9 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
             print(text)
             return 1 if error else 0
         if args.dry_run:
-            print(service.sort_preview(force=args.refresh))
-            # the preview names a damaged undo log; the exit code says so too, like the real run
-            return 1 if service._load_sort_state() is None else 0
+            text, error = service.sort_preview(force=args.refresh)
+            print(text)
+            return 1 if error else 0
         text, error = service.sort_apply(force=args.refresh)
         print(text)
         return 1 if error else 0

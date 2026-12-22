@@ -208,6 +208,8 @@ def _drop_stale_tmp(target_dir: Path) -> None:
 def _create_locked(state_dir: Path, vault_dir: Path, target_dir: Path, skip: list[Path], keep: int,
                    now: float | None) -> BackupResult:
     _drop_stale_tmp(target_dir)
+    # a folder reached through a link is packed as what it points to; the link itself would make verify refuse the archive
+    state_dir, vault_dir = state_dir.resolve(), vault_dir.resolve()
     inner = _inside(vault_dir, state_dir)
     sources = [("state", state_dir, vault_dir if inner and not _inside(state_dir, vault_dir) else None)]
     if vault_dir.is_dir() and not inner:

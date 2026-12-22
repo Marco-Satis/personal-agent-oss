@@ -137,7 +137,7 @@ def test_send_stores_audits_and_notifies_without_the_text(app):
     audit = (config.state_dir / AUDIT_FILE).read_text(encoding="utf-8")
     assert "feedback" in audit and notes[0]["id"] in audit
     assert "MARKER-4711" not in audit
-    assert notifier.sent == [("security", "New feedback (fehler)", "feedback")]
+    assert notifier.sent == [("security", "New feedback (fehler)", f"feedback:{notes[0]['id']}")]
     assert (config.state_dir / FEEDBACK_FILE).stat().st_mode & 0o777 == 0o600
 
 

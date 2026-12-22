@@ -17,7 +17,7 @@ import personal_agent
 from personal_agent import brief as brief_mod
 from personal_agent import notify
 from personal_agent.bridge import NO_TELEMETRY_ENV, BridgeConfig, build_env
-from personal_agent.brief import BriefScheduler, collect_brief, discord_chunks, load_state, run_brief
+from personal_agent.brief import BriefScheduler, collect_brief, load_state, run_brief, target_chunks
 from personal_agent.config import Config, ConfigError
 from personal_agent.coordinator import TaskEvent, TaskNotifier
 from personal_agent.escalation import Event
@@ -292,11 +292,12 @@ def test_split_message_can_keep_tabs():
     assert split_message("a\tb", 100, 5, keep="\t") == ["a\tb"]  # newlines are always kept
 
 
-def test_discord_chunks_are_the_generic_split():
+def test_brief_chunks_for_discord_are_the_generic_split():
+    target = DiscordTarget(Hook())
     text = "\n".join(f"row {i} " + "y" * 90 for i in range(300))
     note = "\n… (truncated; full brief in outputs/x.md)"
-    assert discord_chunks(text, full_path="outputs/x.md") == split_message(text, 1900, 5, len, note)
-    assert discord_chunks("a" * 4000 + "\nshort") == ["a" * 1900, "a" * 1900, "a" * 200 + "\nshort"]
+    assert target_chunks(target, text, "outputs/x.md") == split_message(text, 1900, 5, len, note)
+    assert target_chunks(target, "a" * 4000 + "\nshort") == ["a" * 1900, "a" * 1900, "a" * 200 + "\nshort"]
 
 
 def test_notifier_splits_per_channel(tmp_path):

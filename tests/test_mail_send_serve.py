@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import BadStatusLine, IncompleteRead
 from types import SimpleNamespace
 
 import pytest
@@ -380,12 +381,13 @@ def test_mail_send_via_serve_explains_http_errors(tmp_path, status, needle):
     assert error and needle in text
 
 
-def test_mail_send_via_serve_without_answer_points_to_the_sent_folder(tmp_path):
+@pytest.mark.parametrize("failure", [ConnectionRefusedError(), IncompleteRead(b"{"), BadStatusLine("garbage")])
+def test_mail_send_via_serve_without_answer_points_to_the_sent_folder(tmp_path, failure):
     from personal_agent.cli import mail_send_via_serve
 
     def opener(request, timeout):
         assert timeout > 300  # longer than the approval plus one worker call
-        raise ConnectionRefusedError()
+        raise failure
 
     config = Config(state_dir=tmp_path, status_dir=tmp_path, api_token=TOKEN)
     text, error = mail_send_via_serve(config, "abc123", write=lambda line: None, opener=opener)

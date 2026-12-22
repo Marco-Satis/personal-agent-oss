@@ -185,6 +185,17 @@ def test_a_lock_that_cannot_be_opened_keeps_the_answer_and_stops_paid_turns(tmp_
     assert not check.ok and "could not be saved" in check.reason
 
 
+def test_the_check_refuses_while_the_lock_cannot_be_opened(tmp_path):
+    """The cost of the turn could not be booked, so it would run outside the caps: known before it starts."""
+    lock = tmp_path / "spend.lock"
+    lock.mkdir()
+    g = guard(tmp_path)
+    check = g.check()
+    assert not check.ok and "spend.lock" in check.reason
+    lock.rmdir()
+    assert g.check().ok  # nothing was spent meanwhile: no restart needed
+
+
 def test_a_lock_that_fails_while_a_notice_is_reopened_does_not_break_the_turn(tmp_path):
     def notice(percent, ledger):
         (tmp_path / "spend.lock").unlink()

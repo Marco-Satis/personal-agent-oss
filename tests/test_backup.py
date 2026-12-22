@@ -578,6 +578,66 @@ def test_the_login_in_the_state_folder_stays_out_even_with_another_config_dir(tm
     assert probe_backup(result.path, now=NOW).ok
 
 
+def test_a_vault_reached_through_a_link_is_packed_as_the_folder_it_points_to(tmp_path):
+    state, real, link = tmp_path / "state", tmp_path / "notes", tmp_path / "vault"
+    fill(state, real)
+    link.symlink_to(real)
+    result = create_backup(state, link, now=NOW)
+    assert result.ok, result.check.problems
+    assert "vault/heute.md" in names(result.path) and probe_backup(result.path, now=NOW).ok
+    (tmp_path / "state-link").symlink_to(state)
+    result = create_backup(tmp_path / "state-link", link, now=NOW + 1)
+    assert result.ok and result.files == 3
+
+
+def test_both_names_of_a_hard_linked_file_are_packed_with_their_content(tmp_path):
+    from personal_agent.backup import extract_backup
+
+    state, vault = tmp_path / "state", tmp_path / "vault"
+    fill(state, vault)
+    (vault / "a.md").write_text("one text, two names")
+    os.link(vault / "a.md", vault / "b.md")
+    result = create_backup(state, vault, now=NOW)
+    assert result.ok, result.check.problems
+    extract_backup(result.path, tmp_path / "back")
+    for name in ("a.md", "b.md"):
+        assert (tmp_path / "back" / "vault" / name).read_text() == "one text, two names"
+
+
+def test_an_archive_with_fewer_files_than_were_packed_is_not_complete(tmp_path, monkeypatch):
+    from personal_agent import backup
+
+    state = tmp_path / "state"
+    fill(state)
+    real = backup.verify_backup
+
+    def one_short(path):
+        check = real(path)
+        return backup.replace(check, files=check.files - 1)
+
+    monkeypatch.setattr(backup, "verify_backup", one_short)
+    result = create_backup(state, tmp_path / "none", now=NOW)
+    assert not result.ok and result.check.problems == ("the archive holds 1 files, 2 were packed",)
+    assert backup.incomplete_names(result.path.parent) == {result.path.name}
+
+
+def test_a_failed_run_is_recorded_and_keeps_the_names_of_incomplete_archives(tmp_path):
+    from personal_agent.backup import read_created
+
+    state, vault = tmp_path / "state", tmp_path / "vault"
+    fill(state, vault)
+    (vault / "broken.db").write_bytes(b"SQLite format 3\0" + b"\xff" * 200)
+    incomplete = create_backup(state, vault, now=NOW)
+    assert not incomplete.ok
+    (state / "focus.db").write_bytes(b"not a database at all")
+    with pytest.raises(BackupError, match="focus.db"):  # the reason reaches the caller
+        create_backup(state, vault, now=NOW + 60)
+    record = read_created(state / "backups")
+    assert record["ok"] is False and not record["archive"] and record["time"] == round(NOW + 60)
+    assert record["bad"] == [incomplete.path.name]
+    assert not list((state / "backups").glob("*.tmp"))
+
+
 # --- the target folder, two runs, leftovers ---------------------------------------------------------------
 
 def test_a_target_that_holds_the_state_or_the_vault_is_refused_and_left_as_it_was(tmp_path, monkeypatch, capsys):

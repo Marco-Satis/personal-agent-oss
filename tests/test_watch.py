@@ -592,6 +592,8 @@ def test_an_alive_file_from_an_older_build_without_ticks_is_no_trouble(tmp_path)
     {"rhythm-clock": "old"}, {"rhythm-clock": {}}, {"rhythm-clock": {"time": "1", "every": 30}},
     {"rhythm-clock": {"time": -5, "every": 30}}, {"rhythm-clock": {"time": 1}},
     {"rhythm-clock": {"time": True, "every": 30}}, {"rhythm-clock": {"time": 1, "every": 0}},
+    pytest.param({"rhythm-clock": {"time": 10 ** 400, "every": 30}}, id="time-huge"),
+    pytest.param({"rhythm-clock": {"time": 1, "every": 10 ** 400}}, id="every-huge"),
 ])
 def test_broken_tick_entries_are_ignored_not_an_alarm(tmp_path, ticks):
     config = make_config(tmp_path)

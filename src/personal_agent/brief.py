@@ -97,8 +97,6 @@ MAX_STATE_BYTES = 8192
 MAX_TASKS = 15
 MAX_STATUS_LINES = 5
 MAX_HELD_BACK = 15            # held-back notices listed on a channel; the file holds all of them
-DISCORD_LIMIT = 1900
-MAX_CHUNKS = 5
 POST_GAP_S = 0.6
 MAX_ATTEMPTS = 3
 RETRY_AFTER_S = 300
@@ -183,6 +181,7 @@ DEFAULT_STATE: dict = {
     "built_at": None,         # build time of the oldest text of the last send attempt (a retry resends stored chunks)
     "sent_by": None,          # schedule | manual
     "polish_date": None,      # day for which the small model was already asked
+    "gave_up_noted": None,    # day for which "could not be sent today" was already reported
     "since": None,            # "since" of the last send attempt, reused by a retry on the same day
     # Per channel of the last attempt: {"chunks_sent": n, "digest": sha256 of its chunk list,
     # "done": bool}. A retry resumes each channel that is not done after chunks_sent.
@@ -392,12 +391,6 @@ def render_markdown(data: BriefData, language: str = "en") -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_brief(vault: Vault | None, guard: QuotaGuard, statuses: list[SessionStatus],
-                now: datetime, since: float, language: str = "en") -> str:
-    """The deterministic brief: the same input gives byte-identical output."""
-    return render_markdown(collect_brief(vault, guard, statuses, now, since, language), language)
-
-
 # --- channels: Discord and plain text ----------------------------------------------
 # defang and discord_line live in notify.py (shared with every other notice).
 
@@ -579,16 +572,6 @@ def _truncation_note(full_path: str) -> str:
     return f"\n… (truncated; full brief in {full_path})" if full_path else "\n… (truncated)"
 
 
-def discord_chunks(text: str, limit: int = DISCORD_LIMIT, max_chunks: int = MAX_CHUNKS,
-                   full_path: str = "outputs/") -> list[str]:
-    """Split at line boundaries into messages of at most limit characters.
-
-    A single longer line is hard-split. Beyond max_chunks the last chunk ends with a
-    truncation note. Control and invisible characters except newlines are removed.
-    """
-    return split_message(text, limit, max_chunks, len, _truncation_note(full_path))
-
-
 def target_chunks(target: Target, text: str, full_path: str = "outputs/") -> list[str]:
     """The brief split for one channel (its own limit, chunk count and unit)."""
     return split_message(text, target.limit, target.max_chunks, target.measure, _truncation_note(full_path))
@@ -605,12 +588,6 @@ def _post_chunks(target: Target, chunks: list[str], start: int, sleep: Callable[
             return index
     log.info("brief sent to %s in %d chunks", target.name, total - start)
     return total
-
-
-def send_brief(webhook: DiscordWebhook, text: str, sleep: Callable[[float], None] = time.sleep) -> bool:
-    """Post the brief to a Discord webhook in chunks; stops at the first failure and returns False."""
-    chunks = discord_chunks(text)
-    return _post_chunks(DiscordTarget(webhook), chunks, 0, sleep) == len(chunks)
 
 
 # --- polish ------------------------------------------------------------------------
@@ -721,6 +698,7 @@ _TOP_CHECKS = {
     "built_at": _is_number,
     "sent_by": lambda v: v in _SENDERS,
     "polish_date": lambda v: isinstance(v, str) and _DATE.fullmatch(v) is not None,
+    "gave_up_noted": lambda v: isinstance(v, str) and _DATE.fullmatch(v) is not None,
     "since": _is_number,
 }
 
@@ -1184,11 +1162,16 @@ class BriefScheduler:
         return _run_locked(self.config, now, send=True, polish=polish, by="schedule",
                            targets=targets, note=_log_note) == 0
 
-    def _note_gave_up(self) -> None:
-        """One info notice per day when the brief gives up (PA_NOTIFY_INFO; opt-in on Discord)."""
-        if self._gave_up_noted:
+    def _note_gave_up(self, day: str, state: dict | None) -> None:
+        """One info notice per day when the brief gives up (PA_NOTIFY_INFO; opt-in on Discord).
+
+        `state` is today's brief.json when there is one: the day is noted there too, so a restart does not
+        report it again. Without it (deleted, unwritable) only the memory of this process counts."""
+        if self._gave_up_noted or (state is not None and state["gave_up_noted"] == day):
             return
         self._gave_up_noted = True
+        if state is not None:
+            save_state(self.config, {**state, "gave_up_noted": day})
         if self._webhook is not None and self._notifier is None:
             return  # fixed-webhook mode (tests): no notification layer
         try:
@@ -1235,7 +1218,7 @@ class BriefScheduler:
             if now_ts >= scheduled + self.config.brief_grace_min * 60:
                 if (ours and state["status"] == "failed") or (not ours and self._attempts > 0 and not self._sent):
                     self._once("gave_up", "morning brief: giving up for today, the time window is over")
-                    self._note_gave_up()  # tried and never sent: say so instead of dropping the day silently
+                    self._note_gave_up(day, state if ours else None)  # tried and never sent: say so, not silence
                     return "gave_up"
                 if not ours:
                     self._once("missed", "brief for today missed (outside grace window)")
@@ -1251,7 +1234,7 @@ class BriefScheduler:
                     return "already"
                 if state["status"] == "failed":
                     if state["attempts"] >= MAX_ATTEMPTS:
-                        self._note_gave_up()
+                        self._note_gave_up(day, state)
                         return "gave_up"
                     if state["last_attempt_at"] is not None and now_ts - state["last_attempt_at"] < RETRY_AFTER_S:
                         return "not_due"
@@ -1259,7 +1242,7 @@ class BriefScheduler:
                 return "already"  # unknown state after our own attempt: fail toward not sending
             if self._attempts >= MAX_ATTEMPTS:
                 self._once("gave_up", "morning brief: giving up for today after 3 attempts")
-                self._note_gave_up()
+                self._note_gave_up(day, state if ours else None)
                 return "gave_up"
             if self._last_attempt is not None and now_ts - self._last_attempt < RETRY_AFTER_S:
                 return "not_due"

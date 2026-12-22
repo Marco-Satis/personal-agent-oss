@@ -455,6 +455,20 @@ def test_a_corrupt_file_starts_fresh_instead_of_crashing(tmp_path):
               and p.read_text() == "this is not json"]  # the confirmations in it can still be recovered
 
 
+@pytest.mark.parametrize("content", [
+    {"version": 1, "salt": "ab" * 16, "senders": ["not", "a", "mapping"]},
+    {"version": 1, "senders": {"abc": {"ibans": ["def"], "seen": 1.0}}},
+])
+def test_a_file_with_the_wrong_structure_is_kept_aside_too(tmp_path, content):
+    path = tmp_path / PayeeStore.FILE
+    path.write_text(json.dumps(content))
+    os.chmod(path, 0o600)
+    assert statuses(PayeeStore(tmp_path), "bill@shop.example", [IBAN_A]) == ["new"]
+    [kept] = tmp_path.glob(PayeeStore.FILE + ".corrupt-*")
+    assert json.loads(kept.read_text()) == content
+    assert statuses(PayeeStore(tmp_path), "bill@shop.example", [IBAN_A, IBAN_B]) == ["new", "changed"]  # saved again
+
+
 def test_payee_lines_in_both_languages_and_for_every_status():
     assert set(PAYEE_TEXTS["en"]) == set(PAYEE_TEXTS["de"]) == {"known", "new", "changed", "no_sender"}
     checks = [PayeeCheck("DE89 **** 3000", status) for status in ("known", "new", "changed", "no_sender")]
