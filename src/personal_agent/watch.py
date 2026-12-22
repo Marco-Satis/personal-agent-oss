@@ -10,8 +10,12 @@ A service cannot report its own death, so there are two parts:
   backup and the last restore probe, and, once a job has left a mark, the age of the last morning
   brief, of the rhythm updates and of the daily metrics line (C4-16: a job that silently stopped
   must not wait for Marco to miss its message). It sends an alert only when the state changes (fine -> trouble,
-  trouble -> other trouble, trouble -> fine) and at most one reminder every 6 hours. The state lives
-  in state/watch.json.
+  trouble -> other trouble, trouble -> fine; a further thread, slot, file or setting of a known kind of
+  trouble counts as other trouble) and at most one reminder every 6 hours. The state lives in state/watch.json;
+  while that file cannot be written (full disk) a substitute mark in the user's runtime folder keeps the notice
+  from going out again every round.
+- Only backups in the standard place (`backups` in the state folder) are checked, not those made with `--dir`.
+- Saved settings that no longer pass are left out at the start (settings.load_config); the check names their keys.
 - The background threads of `serve` (brief, rhythm, trash clock, proactive clock, mail check) mark every round with
   `tick_mark`; `beat` copies the marks into alive.json (`ticks`), and the check names a thread that has not come
   round for 30 minutes or three of its intervals (O-01: the beat comes from the session-watch loop, so a dead
@@ -27,11 +31,14 @@ report shows the failure.
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import logging
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -39,11 +46,11 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from . import __version__, agent_decisions
 from .notify_stats import NotifyStats, loss_counts
-from .statefiles import aside_files, read_private_json, write_private_json
+from .statefiles import aside_files, read_private_json, remove_private, write_private_json
 
 if TYPE_CHECKING:
     from .config import Config
@@ -53,6 +60,7 @@ log = logging.getLogger(__name__)
 
 ALIVE_FILE = "alive.json"
 WATCH_FILE = "watch.json"
+JOBS_FILE = "jobs.json"  # in run/: since when the check has seen each daily job switched on and running
 VERSION = 1
 ALIVE_MAX_S = 300
 BACKUP_MAX_H = 30.0
@@ -72,9 +80,12 @@ DISK_MIN_FREE_BYTES = 1 << 30  # O-07: a full disk makes every state write fail 
 DISK_MIN_FREE_PERCENT = 5.0  # ... or below 5 % of the volume, whichever comes first
 ASIDE_WINDOW_DAYS = 7  # O-06b: a set-aside state file is news for a week, then it stays for a look without an alarm
 _ASIDE_SHOWN = 4  # names in the text; more are counted
+_ITEMS_MAX = 40  # names per finding that watch.json remembers
 _ASIDE_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")  # the state files' own names; anything else shows as "?"
-ORDER = ("health", "web", "alive", "ticks", "login", "disk", "aside", "backup", "probe", "brief", "rhythm", "metrics",
-         "journal")
+ORDER = ("health", "web", "alive", "ticks", "login", "disk", "aside", "settings", "backup", "probe", "brief", "rhythm",
+         "metrics", "journal")
+# the thread of serve that does each daily job (server.py); the check only expects a job whose thread runs
+_JOB_THREADS = {"brief": "morning-brief", "midday": "rhythm", "evening": "rhythm", "weekly": "rhythm"}
 
 TEXTS = {
     "en": {
@@ -90,10 +101,12 @@ TEXTS = {
         "disk": "disk nearly full: only {free} free, saving state and backups will fail",
         "aside": "state file set aside as unusable: {items} (latest {age} ago); its content is kept next to it, "
                  "look at it before it is cleaned up",
+        "settings": "saved settings no longer pass the checks and are not in use: {items}",
         "decimal": ".",
         "backup": "newest backup is {hours} h old",
         "backup_bad": "last backup is incomplete or failed its check",
         "backup_unknown": "newest backup has no recorded check",
+        "backup_gone": "all backups are gone",
         "probe": "last restore test failed",
         "probe_old": "last restore test is {days} days old",
         "brief": "last brief is {age} old",
@@ -108,7 +121,7 @@ TEXTS = {
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} days",
         "label_health": "local port", "label_web": "web app", "label_alive": "sign of life",
         "label_ticks": "background jobs", "label_login": "Claude login", "label_disk": "disk space",
-        "label_aside": "set-aside state files", "label_backup": "backup age",
+        "label_aside": "set-aside state files", "label_settings": "saved settings", "label_backup": "backup age",
         "label_probe": "restore test", "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
         "label_journal": "decision journal",
     },
@@ -125,10 +138,12 @@ TEXTS = {
         "disk": "Festplatte fast voll: nur noch {free} frei, Speichern und Sicherungen scheitern",
         "aside": "Zustandsdatei als unbrauchbar beiseitegelegt: {items} (zuletzt vor {age}); der Inhalt liegt daneben, "
                  "vor dem Aufräumen ansehen",
+        "settings": "gespeicherte Einstellungen bestehen die Prüfung nicht mehr und gelten nicht: {items}",
         "decimal": ",",
         "backup": "neueste Sicherung ist {hours} h alt",
         "backup_bad": "letzte Sicherung ist unvollständig oder hat die Prüfung nicht bestanden",
         "backup_unknown": "neueste Sicherung hat kein Prüfergebnis",
+        "backup_gone": "alle Sicherungen sind verschwunden",
         "probe": "letzte Wiederherstellungsprobe fehlgeschlagen",
         "probe_old": "letzte Wiederherstellungsprobe ist {days} Tage alt",
         "brief": "letzter Brief ist {age} alt",
@@ -143,7 +158,8 @@ TEXTS = {
         "age_min": "{n} min", "age_h": "{n} h", "age_d": "{n} Tage",
         "label_health": "lokaler Port", "label_web": "Web-App", "label_alive": "Lebenszeichen",
         "label_ticks": "Hintergrund-Aufgaben", "label_login": "Claude-Login", "label_disk": "Plattenplatz",
-        "label_aside": "beiseitegelegte Zustandsdateien", "label_backup": "Alter der Sicherung",
+        "label_aside": "beiseitegelegte Zustandsdateien", "label_settings": "gespeicherte Einstellungen",
+        "label_backup": "Alter der Sicherung",
         "label_probe": "Wiederherstellungsprobe", "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
         "label_journal": "Entscheidungsjournal",
     },
@@ -226,7 +242,10 @@ def _loopback(host: str) -> str:
 
 
 def http_ok(url: str, timeout_s: float = HTTP_TIMEOUT_S) -> bool:
-    """True when url answers 200 within the time limit (no proxies, no redirects followed)."""
+    """True when url answers 200 within the time limit (no proxies, no redirects followed).
+
+    Something on the port that does not speak HTTP is a silent port as well, never an error of the check.
+    """
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):  # noqa: ANN002, ANN003
             return None
@@ -235,7 +254,7 @@ def http_ok(url: str, timeout_s: float = HTTP_TIMEOUT_S) -> bool:
     try:
         with opener.open(url, timeout=timeout_s) as response:
             return response.status == 200
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False
 
 
@@ -243,13 +262,14 @@ def http_ok(url: str, timeout_s: float = HTTP_TIMEOUT_S) -> bool:
 class Finding:
     key: str
     text: str
+    items: tuple[str, ...] = ()  # the names behind a finding that covers several things (threads, slots, files, keys)
 
 
 def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = http_ok,
              alive_max_s: int = ALIVE_MAX_S, backup_max_h: float = BACKUP_MAX_H,
              sleep: Callable[[float], None] = time.sleep) -> list[Finding]:
     """What is wrong right now, in a fixed order; an empty list means everything is fine."""
-    from .backup import archive_time, backup_dir, list_backups, read_created, read_probe
+    from .backup import backup_dir, read_probe
 
     t = TEXTS.get(config.language, TEXTS["en"])
     found: list[Finding] = []
@@ -274,29 +294,49 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
     found.extend(_login_findings(config, now, t))
     found.extend(_disk_findings(config, t))
     found.extend(_aside_findings(config, now, t))
+    found.extend(_settings_findings(config, t))
     target = backup_dir(config.state_dir)
-    archives = list_backups(target)
-    created = read_created(target)
-    if created is not None and created.get("ok") is False:  # a bad archive is no fresh backup (T-22)
-        found.append(Finding("backup", t["backup_bad"]))
-    elif created is not None and archives and created.get("archive") != archives[-1].name:
-        found.append(Finding("backup", t["backup_unknown"]))  # created.json was not written for it (review 02.12.)
-    elif archives:  # only once a backup job exists; a fresh install without one is not "in trouble"
-        try:
-            age_h = (now - archive_time(archives[-1])) / 3600
-        except OSError:
-            age_h = backup_max_h + 1
-        if age_h > backup_max_h:
-            found.append(Finding("backup", t["backup"].format(hours=int(age_h))))
+    state, made = backup_state(target, now=now, max_h=backup_max_h)
+    if state == "old":
+        hours = backup_max_h + 1 if made is None else (now - made) / 3600
+        found.append(Finding("backup", t["backup"].format(hours=int(hours))))
+    elif state in ("bad", "gone", "unknown"):
+        found.append(Finding("backup", t["backup_" + state]))
     probe = read_probe(target)
     if probe is not None:  # only once a probe job exists
         if probe.get("ok") is False:
             found.append(Finding("probe", t["probe"]))
         elif now - probe["time"] > PROBE_MAX_DAYS * 86400:  # the weekly probe stopped running (audit F11)
             found.append(Finding("probe", t["probe_old"].format(days=int((now - probe["time"]) // 86400))))
-    found.extend(_job_findings(config, now, t))
+    found.extend(_job_findings(config, alive, now, t))
     found.extend(_journal_findings(config, now, t))
     return found
+
+
+def backup_state(target: Path, *, now: float, max_h: float = BACKUP_MAX_H) -> tuple[str, float | None]:
+    """(state, time of the newest archive) of the backup folder: the one judgement for the check and the System screen.
+
+    "none": no backup job yet (a fresh install is not "in trouble"); "bad": the last run failed or its archive did
+    not pass (a bad archive is no fresh backup); "gone": a run is on record but no archive is left; "unknown":
+    the newest archive has no record of its own (created.json is missing, broken or names another one); "old"; "ok".
+    """
+    from .backup import archive_time, list_backups, read_created
+
+    archives = list_backups(target)
+    created = read_created(target)
+    made: float | None = None
+    if archives:
+        try:
+            made = archive_time(archives[-1])
+        except OSError:
+            made = None
+    if created is not None and created.get("ok") is False:
+        return "bad", made
+    if not archives:
+        return ("none" if created is None else "gone"), None
+    if created is None or created.get("archive") != archives[-1].name:
+        return "unknown", made
+    return ("old" if made is None or (now - made) / 3600 > max_h else "ok"), made
 
 
 def _age(seconds: float, t: dict) -> str:
@@ -322,7 +362,7 @@ def _tick_findings(alive: dict, now: float, t: dict) -> list[Finding]:
     ticks = alive.get("ticks")
     if not isinstance(ticks, dict):
         return []
-    late = []
+    late, names = [], []
     for name in sorted(ticks, key=str)[:_TICK_NAMES_MAX]:
         entry = ticks[name]
         if not isinstance(name, str) or not _TICK_NAME.fullmatch(name) or not isinstance(entry, dict):
@@ -330,7 +370,8 @@ def _tick_findings(alive: dict, now: float, t: dict) -> list[Finding]:
         at, every = _stamp(entry.get("time")), _stamp(entry.get("every"))
         if at is not None and every is not None and now - at > max(TICK_LATE_MIN_S, TICK_LATE_FACTOR * every):
             late.append(f"{name} {_tick_age(now - at, t)}")
-    return [Finding("ticks", t["ticks"].format(items=", ".join(late)))] if late else []
+            names.append(name)
+    return [Finding("ticks", t["ticks"].format(items=", ".join(late)), tuple(names))] if late else []
 
 
 def _tick_age(seconds: float, t: dict) -> str:
@@ -394,10 +435,12 @@ def _aside_findings(config: "Config", now: float, t: dict) -> list[Finding]:
     instead of overwriting it (O-06), and the program then runs as if it were empty. Nothing else would tell Marco
     that something was lost, so the check names the file for ASIDE_WINDOW_DAYS days after the newest set-aside.
     Older files stay in the folder for a look but raise no alarm, so the finding ends by itself and the end is
-    announced. Only the state folder itself is listed (every set-aside file lies there); the text carries the names
-    of the state files and an age, never a path or a content.
+    announced. The state folder itself and its web folder (settings.json) are listed; the text carries the names of the
+    state files and an age, never a path or a content.
     """
-    found = aside_files(Path(config.state_dir))
+    from .settings import settings_dir
+
+    found = aside_files(Path(config.state_dir)) + aside_files(settings_dir(config.state_dir))
     names: list[str] = []
     latest = 0
     for stamp, path in found:
@@ -409,8 +452,8 @@ def _aside_findings(config: "Config", now: float, t: dict) -> list[Finding]:
     if not names:
         return []
     unique = sorted(set(names))
-    shown = ", ".join(unique[:_ASIDE_SHOWN]) + (f" +{len(unique) - _ASIDE_SHOWN}" if len(unique) > _ASIDE_SHOWN else "")
-    return [Finding("aside", t["aside"].format(items=shown, age=_tick_age(max(0.0, now - latest), t)))]
+    return [Finding("aside", t["aside"].format(items=_shown(unique), age=_tick_age(max(0.0, now - latest), t)),
+                    tuple(unique))]
 
 
 def _journal_findings(config: "Config", now: float, t: dict) -> list[Finding]:
@@ -427,36 +470,82 @@ def _journal_findings(config: "Config", now: float, t: dict) -> list[Finding]:
     return [Finding("journal", t["journal"].format(n=stuck))] if stuck else []
 
 
-def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:
+def _shown(names: "list[str] | tuple[str, ...]") -> str:
+    """The first names of a list, the rest as a number."""
+    return ", ".join(names[:_ASIDE_SHOWN]) + (f" +{len(names) - _ASIDE_SHOWN}" if len(names) > _ASIDE_SHOWN else "")
+
+
+def _settings_findings(config: "Config", t: dict) -> list[Finding]:
+    """Saved settings that settings.load_config left out: the agent runs, but not the way the app shows it.
+
+    Without this a dropped brief time would also silence the check of the brief. Key names only, never a value.
+    """
+    names = tuple(config.settings_dropped)
+    return [Finding("settings", t["settings"].format(items=_shown(names)), names)] if names else []
+
+
+def _active_jobs(config: "Config", alive: dict | None, now: float) -> dict[str, float]:
+    """The daily jobs that ought to run (brief and rhythm slots) and since when, as far as the check has seen it.
+
+    A setting saved in the app reaches `serve` only with its next start, so a job counts once its thread is in
+    alive.json. The time is kept in run/jobs.json: a job that was off for a while starts with a fresh limit instead
+    of the age of its old mark. 0 means "no such record": the job was on before the check began to keep them, or the
+    record could not be written, and then the mark alone decides. In the first minute after a start alive.json has
+    no or only some thread marks: a job on record stays expected with its time, a job that is not waits for its
+    thread. Without thread marks nothing is recorded, and without a record either (an older build) every
+    switched-on job is expected.
+    """
+    on = [job for job, value in (("brief", config.brief_time), ("midday", config.rhythm_midday),
+                                 ("evening", config.rhythm_evening), ("weekly", config.rhythm_weekly)) if value]
+    run = Path(config.state_dir) / "run"
+    saved = read_private_json(run, JOBS_FILE, 4096, VERSION)
+    since = saved.get("since") if saved is not None else None
+    since = since if isinstance(since, dict) else {}
+    known = {job: _stamp(at) or 0.0 for job, at in since.items() if job in _JOB_THREADS}
+    ticks = alive.get("ticks") if alive is not None else None
+    if not isinstance(ticks, dict) or not ticks:
+        return {job: known.get(job, 0.0) for job in on if saved is None or job in known}
+    running = [job for job in on if job in known or _JOB_THREADS[job] in ticks]
+    active = {job: known.get(job, 0.0 if saved is None else round(now)) for job in running}
+    if (saved is None or active != known) and not write_private_json(
+            run, JOBS_FILE, {"version": VERSION, "since": active}, prefix=".jobs-"):
+        return {job: known.get(job, 0.0) for job in running}
+    return active
+
+
+def _job_findings(config: "Config", alive: dict | None, now: float, t: dict) -> list[Finding]:
     """Jobs that ought to have run lately: the morning brief, the rhythm updates, the daily metrics line.
 
     Same rule as the restore probe: only a job that is switched on and has left a mark can be late, so a fresh
-    install or an unconfigured job is no trouble. A rhythm slot is marked before it is sent, so this sees a stopped
+    install or an unconfigured job is no trouble. A job that was switched on again after its last mark gets the full
+    limit from then on (_active_jobs). A rhythm slot is marked before it is sent, so this sees a stopped
     scheduler, not a failed delivery. Texts carry fixed words and ages only, never paths or contents.
     """
     found: list[Finding] = []
-    if config.brief_time is not None:
+    active = _active_jobs(config, alive, now)
+    if "brief" in active:
         from .brief import load_state
 
         state, _corrupt = load_state(config)
         last = _stamp(state.get("last_brief_at")) if state else None
-        if last is not None and now - last > BRIEF_MAX_H * 3600:
+        if last is not None and now - max(last, active["brief"]) > BRIEF_MAX_H * 3600:
             found.append(Finding("brief", t["brief"].format(age=_age(now - last, t))))
-    slots = [(slot, limit) for slot, on, limit in (
-        ("midday", config.rhythm_midday, RHYTHM_DAILY_MAX_H), ("evening", config.rhythm_evening, RHYTHM_DAILY_MAX_H),
-        ("weekly", config.rhythm_weekly, RHYTHM_WEEKLY_MAX_H)) if on]
+    slots = [(slot, limit) for slot, limit in (
+        ("midday", RHYTHM_DAILY_MAX_H), ("evening", RHYTHM_DAILY_MAX_H),
+        ("weekly", RHYTHM_WEEKLY_MAX_H)) if slot in active]
     if slots:
         from .rhythm import STATE_FILE, STATE_VERSION
 
         sent = (read_private_json(Path(config.state_dir), STATE_FILE, 16 * 1024, STATE_VERSION) or {}).get("sent")
-        late = []
+        late, names = [], []
         for slot, limit_h in slots:
             entry = sent.get(slot) if isinstance(sent, dict) else None
             at = _stamp(entry.get("at")) if isinstance(entry, dict) else None
-            if at is not None and now - at > limit_h * 3600:
+            if at is not None and now - max(at, active[slot]) > limit_h * 3600:
                 late.append(f"{t['slot_' + slot]} {_age(now - at, t)}")
+                names.append(slot)
         if late:
-            found.append(Finding("rhythm", t["rhythm"].format(items=", ".join(late))))
+            found.append(Finding("rhythm", t["rhythm"].format(items=", ".join(late)), tuple(names)))
     from .metrics import read_metrics
 
     newest = read_metrics(config.state_dir, 1)
@@ -467,11 +556,13 @@ def _job_findings(config: "Config", now: float, t: dict) -> list[Finding]:
 
 
 def status(config: "Config", *, now: float) -> dict:
-    """What the System screen shows: the sign of life, the newest backup and the last restore test.
+    """What the System screen shows: the sign of life, the newest backup, the last restore test and whether the
+    saved settings are in use.
 
-    States and times only, never paths or file names. Read only; unreadable files count as "none".
+    States, times and names of settings only, never paths or file names. Read only; unreadable files count as "none".
+    A backup without a record of its check and a lost backup both show as "bad", the word the screen has for it.
     """
-    from .backup import archive_time, backup_dir, list_backups, read_created, read_probe
+    from .backup import backup_dir, read_probe
 
     alive = read_alive(config.state_dir)
     if alive is None:
@@ -481,24 +572,18 @@ def status(config: "Config", *, now: float) -> dict:
         agent = {"state": "ok" if now - alive["time"] <= ALIVE_MAX_S else "stale", "time": alive["time"],
                  "build": build if isinstance(build, str) and _BUILD_RE.fullmatch(build) else None}
     target = backup_dir(config.state_dir)
-    archives = list_backups(target)
-    created = read_created(target)
-    backup: dict = {"state": "none", "time": None}
-    if archives:
-        try:
-            last = archive_time(archives[-1])
-        except OSError:
-            last = None
-        bad = created is not None and created.get("ok") is False
-        old = last is None or (now - last) / 3600 > BACKUP_MAX_H
-        backup = {"state": "bad" if bad else "old" if old else "ok", "time": None if last is None else round(last)}
+    state, made = backup_state(target, now=now)
+    backup: dict = {"state": "bad" if state in ("gone", "unknown") else state,
+                    "time": None if made is None else round(made)}
     probe_data = read_probe(target)
     probe: dict = {"state": "none", "time": None}
     if probe_data is not None and isinstance(probe_data.get("time"), (int, float)):
         failed = probe_data.get("ok") is False
         old = now - probe_data["time"] > PROBE_MAX_DAYS * 86400
         probe = {"state": "failed" if failed else "old" if old else "ok", "time": round(probe_data["time"])}
-    return {"agent": agent, "backup": backup, "probe": probe}
+    dropped = list(config.settings_dropped)
+    return {"agent": agent, "backup": backup, "probe": probe,
+            "settings": {"state": "dropped" if dropped else "ok", "dropped": dropped}}
 
 
 def notice_hint(config: "Config", now: float, t: dict[str, str]) -> str | None:
@@ -508,6 +593,36 @@ def notice_hint(config: "Config", now: float, t: dict[str, str]) -> str | None:
     parts = [t["hint_lost"].format(n=n, kind=kind) for kind, n in lost.items()]
     parts += [t["hint_unrouted"].format(n=n, kind=kind) for kind, n in unrouted.items()]
     return t["hint"].format(items=", ".join(parts)) if parts else None
+
+
+def _spare_mark(state_dir: Path) -> tuple[Path, str] | None:
+    """(folder, file name) of the substitute for watch.json in the user's runtime folder, or None without one.
+
+    The runtime folder is a small memory disk of its own, so it still takes a file when the state disk is full.
+    Only a folder that belongs to this user and that nobody else can write to is used: a mark planted by someone
+    else could silence a notice.
+    """
+    folder = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    try:
+        info = os.lstat(folder)
+    except (OSError, ValueError):
+        return None
+    if not folder.is_absolute() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return None
+    digest = hashlib.sha256(os.path.realpath(state_dir).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return folder, f"personal-agent-watch-{digest}.json"  # one mark per instance
+
+
+def _sent_at(saved: dict) -> int:
+    return saved["sent"] if isinstance(saved.get("sent"), int) else 0
+
+
+def _more(now_items: dict[str, Iterable[str]], saved: object) -> bool:
+    """Whether a finding covers a name the last notice did not; a mark without names (older build) says nothing."""
+    if not isinstance(saved, dict):
+        return False
+    return any(isinstance(saved.get(key), list) and set(names) - {n for n in saved[key] if isinstance(n, str)}
+               for key, names in now_items.items())
 
 
 def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier | None" = None,
@@ -524,11 +639,15 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
     keys = [f.key for f in current]
     state_dir = Path(config.state_dir)
     saved = read_private_json(state_dir, WATCH_FILE, 16 * 1024, VERSION, set_aside=True) or {}
+    spare = _spare_mark(state_dir)
+    if spare is not None:  # written while watch.json could not be: the newer of the two counts
+        saved = max(saved, read_private_json(*spare, 16 * 1024, VERSION) or {}, key=_sent_at)
     before = [k for k in saved.get("bad", []) if k in ORDER] if isinstance(saved.get("bad"), list) else []
     since = saved.get("since") if isinstance(saved.get("since"), int) else round(now)
-    sent = saved.get("sent") if isinstance(saved.get("sent"), int) else 0
+    sent = _sent_at(saved)
+    names = {f.key: list(f.items[:_ITEMS_MAX]) for f in current if f.items}
     items = "; ".join(f.text for f in current)
-    if keys and keys != before:
+    if keys and (keys != before or _more(names, saved.get("items"))):
         text, state = t["trouble"].format(items=items), {"bad": keys, "since": round(now), "sent": round(now)}
     elif keys and now - sent >= REMIND_S:
         minutes = int((now - since) // 60)
@@ -550,7 +669,11 @@ def run_check(config: "Config", *, now: float | None = None, notifier: "Notifier
         text = f"{text} [{hint}]"
     if not notifier.send_now("alert", watch_notice(text)):
         return 2, text
-    if not write_private_json(state_dir, WATCH_FILE, {"version": VERSION, **state}, prefix=".watch-"):
+    state = {"version": VERSION, **state, "items": names}
+    if write_private_json(state_dir, WATCH_FILE, state, prefix=".watch-"):
+        if spare is not None:
+            remove_private(*spare)
+    elif spare is None or not write_private_json(*spare, state, prefix=".personal-agent-watch-"):
         log.warning("watch: state not saved; the next round may repeat the notice")
     from . import proactive  # P0b: the notice went out; one journal line per timer that acted, never raises
 

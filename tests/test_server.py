@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -165,6 +166,16 @@ def test_validate_for_serve_brief_rules(tmp_path):
     with pytest.raises(ConfigError, match="PA_BRIEF_TIME needs PA_DISCORD_WEBHOOK"):
         Config(**{**base.__dict__, "brief_time": (7, 30)}).validate_for_serve()
     Config(**{**base.__dict__, "brief_time": (7, 30), "discord_webhook": HOOK}).validate_for_serve()
+
+
+@pytest.mark.parametrize("waiting,max_age,warns", [(0, 60, False), (30, 60, False), (60, 60, True), (90, 60, True)])
+def test_a_waiting_limit_that_can_never_fire_is_named_at_the_start(tmp_path, caplog, waiting, max_age, warns):
+    watched = Config(**{**config(tmp_path).__dict__, "waiting_escalate_min": waiting, "status_max_age_min": max_age})
+    with caplog.at_level(logging.WARNING):
+        watched.check_serve()  # what the watcher and the settings use: no line every few minutes
+        assert caplog.text == ""
+        watched.validate_for_serve()
+    assert ("PA_WAITING_ESCALATE_MIN" in caplog.text) is warns
 
 
 def test_serve_starts_without_phone_escalation_and_rejects_half_configs(tmp_path):
