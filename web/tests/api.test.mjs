@@ -50,6 +50,14 @@ test('the session of another person is never used for the write', async () => {
   assert.equal(calls.filter((c) => c.path === '/api/focus').length, 1);
 });
 
+test('a write under way is not repeated for a person who signed in here meanwhile', async () => {
+  const { api, setCsrf } = await fresh();
+  setCsrf('old', 'mia');
+  answers = { '/api/focus': (call) => { setCsrf('new', 'ben'); return onlyNew(call); }, '/api/session': sessionOf('ben') };
+  await assert.rejects(write(api), (e) => e.status === 403);
+  assert.deepEqual(calls.map((c) => c.token), ['old']);
+});
+
 test('a refusal for the role stays one, without a second try', async () => {
   const { api, setCsrf } = await fresh();
   setCsrf('new', 'mia');

@@ -1,7 +1,7 @@
 <script>
   import { untrack, tick } from 'svelte';
   import { api, ApiError } from '../lib/api.js';
-  import { signedOut } from '../lib/session.svelte.js';
+  import { session, signedOut } from '../lib/session.svelte.js';
   import { router } from '../lib/router.svelte.js';
   import { listen } from '../lib/live.js';
   import {
@@ -570,6 +570,7 @@
       uploads = [...uploads, {
         key: (uploadKey += 1), name: file.name, file, target: shownFolder || root.id, state: tooBig ? 'error' : 'wait', progress: 0, paused: false,
         message: tooBig ? `Die Datei ist zu groß. Erlaubt sind höchstens ${sizeText(MAX_UPLOAD_BYTES)}.` : '', controller: null, savedAs: '',
+        user: session.user,
       }];
     }
     pump();
@@ -602,6 +603,11 @@
     item.controller = new AbortController();
     let file = item.file;
     for (;;) {
+      if (item.user !== session.user) { // the queue outlives this view: a file never goes out under somebody else's account
+        item.state = 'error';
+        item.message = 'Nicht hochgeladen, weil deine Anmeldung hier inzwischen beendet ist.';
+        return null;
+      }
       try {
         const r = await upload(item.target, file, { signal: item.controller.signal, onprogress: (p) => { item.progress = p; } });
         item.state = 'done';

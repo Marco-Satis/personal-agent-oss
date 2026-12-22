@@ -20,10 +20,9 @@ export class ApiError extends Error {
 // write is then refused with 403 `forbidden`, the same answer a role gets. So the session is asked once. True means
 // there is a newer token of the SAME person and the write may be sent again; a session that is over counts as 401.
 let renewing = null;
-async function newerToken(sent) {
-  if (!owner) return false; // nobody is signed in here: there is no token to renew
+async function newerToken(sent, user) {
+  if (!user || owner !== user) return false; // nobody was signed in, or somebody else has signed in here meanwhile
   if (csrf !== sent) return true; // another request has fetched it already
-  const user = owner;
   renewing ??= send('/api/session', {}).finally(() => { renewing = null; });
   let data;
   try { data = await renewing; } catch { return false; } // the refusal itself is the better answer
@@ -37,11 +36,12 @@ async function newerToken(sent) {
 // Sends a write with the current token, and a second time only if the refusal came from an outdated token.
 export async function withToken(write) {
   const sent = csrf;
+  const user = owner;
   try {
     return await write(sent);
   } catch (e) {
     const refused = e instanceof ApiError && e.status === 403 && e.body.error === 'forbidden';
-    if (!refused || !(await newerToken(sent))) throw e;
+    if (!refused || !(await newerToken(sent, user))) throw e;
     return write(csrf);
   }
 }

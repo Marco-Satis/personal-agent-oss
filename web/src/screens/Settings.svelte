@@ -196,7 +196,7 @@
       {/each}
       <Passkeys />
     </div>
-    <p class="small foot-note">Nach dem Speichern steht bei jeder Gruppe, ob die Änderung sofort oder erst nach einem Neustart gilt. Zugangsdaten, Mail-Passwörter und Schlüssel gehören nicht in diese Seite, sie liegen beim Betreiber.</p>
+    <p class="small foot-note">Manche Änderungen gelten sofort, andere erst nach einem Neustart des Assistenten. Zugangsdaten, Mail-Passwörter und Schlüssel gehören nicht in diese Seite, sie liegen beim Betreiber.</p>
   {/if}
 </div>
 
