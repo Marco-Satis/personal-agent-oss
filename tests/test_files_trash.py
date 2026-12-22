@@ -32,7 +32,7 @@ from personal_agent.web import auth
 from personal_agent.web.auth import RateLimit
 
 DAY = 86_400
-EVERY = range(1, 100_000)  # purge_expired has no "everything due" mode any more (review B14)
+EVERY = range(1, 100_000)  # purge_expired has no "everything due" mode any more
 
 
 # --- helpers -----------------------------------------------------------------------------------------
@@ -171,6 +171,40 @@ def test_ids_and_labels_survive_the_trash(svc, rec, org, tree, scan_between):
     assert kept_rows(svc) == 0
 
 
+def test_a_catalog_that_is_busy_once_still_saves_ids_and_labels(svc, rec, org, tree, monkeypatch):
+    item = find(svc, rec, "a.txt")
+    svc.set_labels(rec, item["id"], ["wichtig"])
+    real, calls = svc.catalog.stash, []
+
+    def busy_once(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RootError("the catalog is not available")
+        return real(*args)
+
+    monkeypatch.setattr(svc.catalog, "stash", busy_once)
+    number = org.trash(rec, find(svc, rec, "a.txt")["id"], find(svc, rec, "a.txt")["etag"], "marco")["nr"]
+    assert len(calls) == 2 and "a.txt" not in names(svc, rec)
+    org.restore(rec, number, "marco")
+    now = find(svc, rec, "a.txt")
+    assert (now["id"], now["labels"]) == (item["id"], ["wichtig"])
+    consistent(svc, rec)
+
+
+def test_a_catalog_that_stays_busy_loses_the_labels_but_never_the_file(svc, rec, org, tree, monkeypatch):
+    item = find(svc, rec, "a.txt")
+
+    def busy(*args):
+        raise RootError("the catalog is not available")
+
+    monkeypatch.setattr(svc.catalog, "stash", busy)
+    number = org.trash(rec, item["id"], item["etag"], "marco")["nr"]
+    assert "a.txt" not in names(svc, rec)
+    org.restore(rec, number, "marco")
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha"
+    consistent(svc, rec)
+
+
 def test_labels_of_a_trashed_entry_are_gone_once_it_is_deleted_for_good(svc, rec, org, tree):
     for path in ("a.txt", "Berichte"):
         item = find(svc, rec, path)
@@ -261,6 +295,25 @@ def test_a_restored_folder_never_puts_its_files_below_the_depth_limit(svc, rec, 
     assert org.restore(rec, second["nr"], "marco", parent=target)["name"] == "Blank"
     back = org.restore(rec, first["nr"], "marco")
     assert back["name"] == "Voll" and find(svc, rec, "Voll/x.txt")["size"] == 1
+
+
+def test_an_older_entry_whose_index_line_lacks_a_level_is_judged_by_the_folder_itself(svc, rec, org, tree):
+    deepest = "/".join(["t"] * (files.MAX_DEPTH - 1))
+    put(rec, "Voll/x.txt", b"x")
+    os.makedirs(os.path.join(rec.root.path, deepest))
+    svc.scan(rec)
+    full = find(svc, rec, "Voll")
+    number = org.trash(rec, full["id"], full["etag"], "marco")["nr"]
+    with open_journal(rec.root) as journal:                        # the index used to count folders only
+        data = filetrash._read_index(journal.app_fd)
+        assert data["items"][0]["height"] == 1
+        data["items"][0]["height"] = 0
+        filetrash._write_index(journal.app_fd, data)
+    with pytest.raises(LimitError):
+        org.restore(rec, number, "marco", parent=find(svc, rec, deepest)["id"])
+    assert org.trash_list(rec)["total"] == 1 and len(in_trash(rec)) == 1
+    assert org.restore(rec, number, "marco")["name"] == "Voll"
+    consistent(svc, rec)
 
 
 @pytest.mark.parametrize("code, error", [(errno.ENOSPC, QuotaError), (errno.EDQUOT, QuotaError), (errno.EIO, OpError)])
@@ -749,6 +802,47 @@ def test_purge_expired_removes_only_entries_older_than_thirty_days(svc, rec, org
     assert sum(1 for r in read_audit(state, 20) if r.get("op") == "purge_expired") == 2
 
 
+def test_purge_expired_drops_the_catalog_rows_of_what_it_deleted_and_no_others(svc, rec, org, tree, state):
+    old = trashed(svc, rec, org, "a.txt")
+    trashed(svc, rec, org, "Berichte")
+    before = kept_rows(svc)
+    assert before == 5
+    age(rec, old["nr"], 40 * DAY)
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=[]) == 0 and kept_rows(svc) == before
+    assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 1
+    with svc.catalog._db() as conn:
+        assert {r["nr"] for r in conn.execute("SELECT nr FROM trashed")} == {2}
+    assert kept_rows(svc) == before - 1
+    org.restore(rec, 2, "marco")                               # the entry that stayed still has its rows
+    assert find(svc, rec, "Berichte/q1.txt")["name"] == "q1.txt"
+    consistent(svc, rec)
+
+
+def test_purge_expired_keeps_the_rows_when_nothing_went_or_the_catalog_is_another_roots(svc, rec, org, tree, state,
+                                                                                        monkeypatch):
+    first, second = trashed(svc, rec, org, "a.txt"), trashed(svc, rec, org, "Berichte/q1.txt")
+    age(rec, first["nr"], 40 * DAY)
+
+    def refused(*args):
+        raise StaleError("the entry changed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash, "delete_object", refused)
+        assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 0
+    assert kept_rows(svc) == 2 and len(in_trash(rec)) == 2     # the file is still there, so are its rows
+    assert filetrash.purge_expired(rec.root, "r_another0", state, only=EVERY) == 1
+    assert kept_rows(svc) == 2
+    age(rec, second["nr"], 40 * DAY)
+
+    def broken(*args):
+        raise RootError("the catalog is not available")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash.Catalog, "prune_trashed", broken)
+        assert filetrash.purge_expired(rec.root, rec.root_id, state, only=EVERY) == 1  # deleted all the same
+    assert kept_rows(svc) == 2 and org.trash_list(rec)["total"] == 0 and kept_rows(svc) == 0
+
+
 def test_purge_expired_touches_nothing_outside_the_trash_and_nothing_unlisted(svc, rec, org, tree, state):
     old = trashed(svc, rec, org, "a.txt")
     age(rec, old["nr"], 40 * DAY)
@@ -769,7 +863,7 @@ def test_purge_expired_touches_nothing_outside_the_trash_and_nothing_unlisted(sv
     assert changed == [os.path.join(files.APP_DIR, "journal.jsonl"), os.path.join(files.APP_DIR, "trash.json")]
     assert stray.read_bytes() == b"not in the index" and app_file.read_bytes() == b"app"
     assert same_name.exists() and Path(rec.root.path, "Berichte", "q1.txt").exists()
-    assert all(x[0].startswith("audit") for x in sha_tree(state) if x not in before_state)
+    assert all(x[0].startswith(("audit", "files.sqlite")) for x in sha_tree(state) if x not in before_state)
 
 
 def test_purge_expired_takes_at_most_a_batch_oldest_first(svc, rec, org, state, monkeypatch):

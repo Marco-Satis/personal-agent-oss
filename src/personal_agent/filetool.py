@@ -106,7 +106,7 @@ class Op:
 def secret_hit(text: str) -> bool:
     """Whether the text looks like a credential (the plugin checker's patterns, on NFKC-casefolded text)."""
     # Both the text as written and the text as the model will read it (invisible characters removed): a
-    # credential split by a zero-width character is whole again after cleaning (audit F-01).
+    # credential split by a zero-width character is whole again after cleaning.
     for variant in (text, strip_invisible(text, keep="\n\t")):
         norm = unicodedata.normalize("NFKC", variant).casefold()
         if any(pattern.search(norm) for pattern in CREDENTIAL_PATTERNS):
@@ -295,7 +295,7 @@ def _quoted(name: str, folder: str = "") -> str:
     """
     cut = files.show_name(name)
     if len(cut) > CARD_NAME_CHARS:
-        # cut in the middle: the ending (".exe") must stay visible on the card (audit F-07)
+        # cut in the middle: the ending (".exe") must stay visible on the card
         dot = cut.rfind(".")
         ext_len = len(cut) - dot if 0 <= dot and len(cut) - dot <= 12 else 0
         tail = min(max(ext_len + 4, 8), CARD_NAME_CHARS // 2)

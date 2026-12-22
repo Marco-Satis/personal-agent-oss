@@ -1,4 +1,4 @@
-"""Catalog of the file root (package D1b of the file management, design MB622).
+"""Catalog of the file root (package D1b of the file management).
 
 The catalog is a small SQLite file in the state folder (0600). It gives every file and folder
 of the root an opaque catalog id (`f_` + 16 base32 characters, random) that survives renames
@@ -324,7 +324,7 @@ class Catalog:
         """Read the root (or one folder) into the catalog within the limits.
 
         The disk is read inside the write transaction (bounded by the budget, 5 s): moving the reading out
-        of it would need a two-phase scan; until then a search rescan can make other writers wait (audit F-15).
+        of it would need a two-phase scan; until then a search rescan can make other writers wait.
 
         A complete full scan removes rows that were not seen. A folder refresh removes the missing
         children of that folder. A scan cut short removes nothing. A folder that is there but could not be

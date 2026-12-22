@@ -109,6 +109,16 @@ def test_listing_gives_catalog_ids_not_the_core_fingerprint(svc, rec):
     assert core.id != entry["id"]
 
 
+def test_a_folder_listing_names_the_way_down_from_the_root(svc, rec):
+    put(rec, "Mia/Belege/a.txt")
+    top = svc.list_dir(rec)
+    assert top["path"] == []
+    mia = by_name(top, "Mia")["id"]
+    belege = by_name(svc.list_dir(rec, mia), "Belege")["id"]
+    assert svc.list_dir(rec, mia)["path"] == [{"id": mia, "name": "Mia"}]
+    assert svc.list_dir(rec, belege)["path"] == [{"id": mia, "name": "Mia"}, {"id": belege, "name": "Belege"}]
+
+
 def test_ids_are_stable_between_listings_and_scans(svc, rec):
     put(rec, "Mia.txt")
     put(rec, "Ordner/Ben.txt")
@@ -557,6 +567,22 @@ def test_active_ignores_unvalidated_paths(svc, home):
     assert svc.active(None) is None and svc.active("") is None
     assert svc.active("/etc") is None
     assert svc.active(str(home / "Nightporch-Dateien")) is not None  # operator path, validated on the spot
+
+
+def test_a_protected_folder_that_comes_to_lie_in_the_root_closes_the_area(svc, rec, home, state, caplog):
+    value = rec.root.path
+    notes = home / "notes"
+    notes.mkdir()
+    guarded = FileService(state, home, protected=[notes])
+    assert guarded.active(value).root_id == rec.root_id  # next to the area: fine
+    notes.rename(home / "Nightporch-Dateien" / "notes")
+    notes.symlink_to(home / "Nightporch-Dateien" / "notes")  # the notes moved in, a link leads to them
+    with caplog.at_level("WARNING"):
+        assert guarded.active(value) is None
+    assert "a protected folder is the root or lies inside it" in caplog.text
+    inside = FileService(state, home, protected=[home / "Nightporch-Dateien" / "notes"])  # or the setting names the new place
+    assert inside.active(value) is None
+    assert svc.active(value) is not None  # the registration itself is untouched
 
 
 # --- the core stays free of the catalog's imports ----------------------------------------------

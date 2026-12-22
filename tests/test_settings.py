@@ -10,7 +10,7 @@ import pytest
 
 from personal_agent.config import Config, ConfigError
 from personal_agent.settings import (
-    EDITABLE, LAST_GOOD_FILE, RESTART_KEYS, SETTINGS_FILE, RevisionConflict, SettingsError, load_config,
+    APPLIES_NOW_KEYS, EDITABLE, LAST_GOOD_FILE, RESTART_KEYS, SETTINGS_FILE, RevisionConflict, SettingsError, load_config,
     merged_environ, operator_keys, read_settings, save_settings, settings_dir,
 )
 from personal_agent.statefiles import aside_files
@@ -145,6 +145,50 @@ def test_a_damaged_file_without_a_copy_is_not_a_fresh_install(environ):
     assert read_settings(state(environ)) == (2, {})
 
 
+@pytest.mark.parametrize("content", [
+    {"version": 1, "revision": "7", "values": {"PA_LANGUAGE": "de"}},
+    {"version": 1, "revision": True, "values": {"PA_LANGUAGE": "de"}},
+    {"version": 1, "revision": 7, "values": ["PA_LANGUAGE", "de"]},
+    {"version": 1, "values": {"PA_LANGUAGE": "de"}},
+])
+def test_good_json_with_a_broken_field_is_kept_aside_by_the_next_save(environ, content):
+    put(environ, {})
+    directory = settings_dir(state(environ))
+    (directory / SETTINGS_FILE).write_text(json.dumps(content))
+    revision, values = read_settings(state(environ))
+    assert (revision, values) == (2, {}) and not aside_files(directory, SETTINGS_FILE)  # reading moves nothing
+    assert save_settings(state(environ), {"PA_MAIL_DAYS": "14"}, revision, environ) == 3
+    assert read_settings(state(environ)) == (3, {"PA_MAIL_DAYS": "14"})
+    [(_, aside)] = aside_files(directory, SETTINGS_FILE)
+    assert json.loads(aside.read_text()) == content
+
+
+@pytest.mark.parametrize("content", ["{not json", '{"version": 9, "revision": 1, "values": {}}',
+                                     '{"version": 1, "revision": "1", "values": {}}'])
+def test_a_start_names_an_unusable_settings_file(environ, content):
+    assert load_config(environ).settings_dropped == ()  # a fresh install
+    save_settings(state(environ), {"PA_LANGUAGE": "de"}, 0, environ)
+    assert load_config(environ).settings_dropped == ()
+    path = settings_dir(state(environ)) / SETTINGS_FILE
+    path.write_text(content)
+    config = load_config(environ)  # no copy yet: the environment alone
+    assert config.settings_dropped == (SETTINGS_FILE,) and config.language == "en"
+    save_settings(state(environ), {"PA_LANGUAGE": "de"}, read_settings(state(environ))[0], environ)
+    save_settings(state(environ), {"PA_MAIL_DAYS": "14"}, read_settings(state(environ))[0], environ)
+    assert load_config(environ).settings_dropped == ()  # the next save mended it
+    path.write_text(content)
+    config = load_config(environ)  # the last good copy stands in, and the loss is still named
+    assert config.settings_dropped == (SETTINGS_FILE,) and (config.language, config.mail_days) == ("de", 7)
+
+
+def test_an_unusable_file_and_a_copy_that_no_longer_passes_are_both_named(environ):
+    put(environ, {"PA_MAIL_DAYS": "999"})
+    directory = settings_dir(state(environ))
+    os.replace(directory / SETTINGS_FILE, directory / LAST_GOOD_FILE)
+    (directory / SETTINGS_FILE).write_text("{not json")
+    assert load_config(environ).settings_dropped == (SETTINGS_FILE, "PA_MAIL_DAYS")
+
+
 def test_the_file_cannot_widen_the_fixed_list(environ):
     directory = settings_dir(state(environ))
     directory.mkdir(parents=True)
@@ -211,6 +255,7 @@ def test_only_an_orphaned_saved_brief_time_is_left_out(environ):
 def test_restart_keys_and_confirm_groups():
     assert RESTART_KEYS == {"PA_MODULES"}
     assert EDITABLE["PA_MODULES"] == ("modules", True) and EDITABLE["PA_SPEND_CAP_DAY_USD"] == ("costs", True)
+    assert APPLIES_NOW_KEYS <= set(EDITABLE) and not APPLIES_NOW_KEYS & RESTART_KEYS
     assert EDITABLE["PA_LANGUAGE"] == ("language", False)
     assert EDITABLE["PA_QUIET_HOURS"] == ("alarms", True)  # silences calls: needs a fresh factor (review N8)
     assert not {"PA_CLAUDE_BIN", "PA_STATE_DIR", "PA_ACCESS_MODE", "PA_TELEGRAM_TOKEN", "PA_WEB_ORIGIN"} & set(EDITABLE)

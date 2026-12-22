@@ -317,7 +317,9 @@ def test_helper_system_prompt_states_the_append_rules_the_broker_enforces():
     assert domain_append_location_problem(content, old) is None
     assert domain_append_problem({"old_string": old, "new_string": old + line + "\n"}, "3f2a9c")[0] is None
     assert domain_append_problem({"old_string": old, "new_string": old + line + "x\n"}, "3f2a9c")[0]
-    assert domain_append_location_problem(content, old.rstrip("\n"))
+    assert "including the final line break" in domain_append_location_problem(content, old.rstrip("\n"))
+    glued = {"old_string": old.rstrip("\n"), "new_string": old.rstrip("\n") + line + "\n"}
+    assert "end with the final line break of the file" in domain_append_problem(glued, "3f2a9c")[0]
     # A file without a final line break: the addition brings its own.
     assert "start your addition with a line break" in text
     bare = old.rstrip("\n")

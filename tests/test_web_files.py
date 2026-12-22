@@ -75,7 +75,7 @@ def test_module_off_means_not_found(app_off):
 def test_without_a_root_the_list_is_empty(app):
     _, base, _, _, session = app
     code, _, body = call(base + "/api/files", headers=session)
-    assert code == 200 and body["root"] is None and body["entries"] == []
+    assert code == 200 and body["root"] is None and body["entries"] == [] and body["path"] == []
 
 
 def test_enter_the_root_list_and_search_show_only_ids_and_names(app):
@@ -86,6 +86,7 @@ def test_enter_the_root_list_and_search_show_only_ids_and_names(app):
     assert folder.is_dir() and folder.stat().st_mode & 0o027 == 0
     (folder / "Rechnungen").mkdir()
     (folder / "Rechnungen" / "Mia 2026.txt").write_text("x")
+    (folder / "Rechnungen" / "Alt").mkdir()
     (folder / "notiz.txt").write_text("y")
     code, _, body = call(base + "/api/files", headers=session)
     assert code == 200 and [e["name"] for e in body["entries"]] == ["Rechnungen", "notiz.txt"]
@@ -94,7 +95,11 @@ def test_enter_the_root_list_and_search_show_only_ids_and_names(app):
     folder_id = body["entries"][0]["id"]
     assert folder_id.startswith("f_")
     code, _, sub = call(base + f"/api/files?parent={folder_id}", headers=session)
-    assert code == 200 and [e["name"] for e in sub["entries"]] == ["Mia 2026.txt"]
+    assert code == 200 and [e["name"] for e in sub["entries"]] == ["Alt", "Mia 2026.txt"]
+    old_id = sub["entries"][0]["id"]
+    deep = call(base + f"/api/files?parent={old_id}", headers=session)[2]
+    assert body["path"] == [] and sub["path"] == [{"id": folder_id, "name": "Rechnungen"}]
+    assert deep["path"] == [{"id": folder_id, "name": "Rechnungen"}, {"id": old_id, "name": "Alt"}]
     code, _, found = call(base + "/api/files/search?q=MIA", headers=session)
     assert code == 200 and [e["name"] for e in found["entries"]] == ["Mia 2026.txt"]
     assert call(base + "/api/files/search", headers=session)[0] == 400
