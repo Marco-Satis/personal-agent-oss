@@ -176,12 +176,13 @@ def category_counts(items: Iterable[tuple[str, bool, bool]]) -> list[tuple[str, 
 # --- IBANs ---------------------------------------------------------------------------------
 
 # Countries of the IBAN registry that mailparse.IBAN_LENGTHS leaves out: an account there is a payee change too.
-_MORE_LENGTHS = {"AD": 24, "AE": 23, "AL": 28, "AZ": 28, "BA": 20, "BH": 22, "BR": 29, "BY": 28, "CR": 22,
-                 "DO": 28, "EG": 29, "FO": 18, "GE": 22, "GI": 23, "GL": 18, "GT": 28, "IL": 23, "IQ": 23,
-                 "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LY": 25, "MC": 27, "MD": 24, "ME": 22,
-                 "MK": 19, "MR": 27, "MU": 30, "PK": 24, "PS": 29, "QA": 29, "RS": 22, "SA": 24, "SC": 31,
-                 "SM": 27, "ST": 25, "SV": 28, "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24,
-                 "XK": 20}
+_MORE_LENGTHS = {"AD": 24, "AE": 23, "AL": 28, "AZ": 28, "BA": 20, "BH": 22, "BI": 27, "BR": 29, "BY": 28,
+                 "CR": 22, "DJ": 27, "DO": 28, "EG": 29, "FK": 18, "FO": 18, "GE": 22, "GI": 23, "GL": 18,
+                 "GT": 28, "HN": 28, "IL": 23, "IQ": 23, "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32,
+                 "LY": 25, "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MN": 20, "MR": 27, "MU": 30, "NI": 28,
+                 "OM": 23, "PK": 24, "PS": 29, "QA": 29, "RS": 22, "RU": 33, "SA": 24, "SC": 31, "SD": 18,
+                 "SM": 27, "SO": 23, "ST": 25, "SV": 28, "TL": 23, "TN": 24, "TR": 26, "UA": 29, "VA": 22,
+                 "VG": 24, "XK": 20, "YE": 30}
 _IBAN_START = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2})(?=[0-9]{2})")
 # Between two characters: white space (also narrow, non-breaking or a line break), a dot or any dash, three at most.
 _IBAN_RUNS = {country: re.compile(r"[A-Za-z]{2}[0-9]{2}(?:[\s.\u2010-\u2015\u2212-]{0,3}[A-Za-z0-9]){%d}" % (length - 4))
@@ -225,10 +226,13 @@ _SOON = ("call", "deadline", "payment", "complaint")
 
 # The deadline words that speak of paying before a plain "bis": this date is the one to keep.
 _PAY_HEAD = re.compile(r"\b(?:zahlbar|(?:be)?zahlen|überweisen|begleichen)\b(?:[^\n.!?]|(?<=\d)\.){0,50}$", re.IGNORECASE)
+# The same words after the date ("Rechnung vom 01.12. bis 31.12. zu zahlen"); a capital starts a new sentence.
+_PAY_TAIL = re.compile(r"\s*(?:[a-zäöü][^\n.!?]{0,40}?\s)?(?:(?:be)?zahlen|überweisen|begleichen)\b")
 # A date (or "vom 24.") right before "bis": a period such as "01.11. bis 30.11." or closing days, no deadline.
+# A comma or an empty line between them ends the first date, so the second one stands on its own.
 _RANGE_HEAD = re.compile(r"(?:(?<!\d)\d{1,2}\.\s?(?:\d{1,2}\.(?:\d{4}|\d{2})?"
                          r"|(?:jan|feb|mär|mrz|apr|mai|jun|jul|aug|sep|okt|nov|dez)[a-zä]{0,6}\.?(?:\s\d{4})?)"
-                         r"|\bvo[nm]\s\d{1,2}\.)[,\s]*$", re.IGNORECASE)
+                         r"|\bvo[nm]\s\d{1,2}\.)[^\S\n]*\n?[^\S\n]*\Z", re.IGNORECASE)
 
 
 def _due_on(match: "re.Match[str]", today: date) -> date | None:
@@ -250,20 +254,21 @@ DUE_WINDOW = (-3, 366)  # days from today: a date further away or long past is n
 
 
 def _deadlines(text: str, today: date) -> list[date]:
-    """The dates inside DUE_WINDOW that text names as deadlines, in order. Dates next to a word for paying or a
-    deadline ("zahlbar bis", "fällig am", "Frist", "due") win over a plain "bis"; the end of a period never counts."""
+    """The dates inside DUE_WINDOW that text names as deadlines. Dates next to a word for paying or a deadline
+    ("zahlbar bis", "fällig am", "Frist", "due") come before those after a plain "bis"; the end of a period
+    never counts."""
     named: list[date] = []
     plain: list[date] = []
     for match in _DUE_DATE.finditer(text):
         until = match.group().lower().startswith("bis")
         head = text[max(0, match.start() - 60):match.start()]
-        strong = not until or _PAY_HEAD.search(head) is not None
+        strong = not until or _PAY_HEAD.search(head) is not None or _PAY_TAIL.match(text, match.end()) is not None
         if not strong and match.group()[0] == "b" and _RANGE_HEAD.search(head):
             continue  # a capital "Bis" starts a new sentence after a date
         due = _due_on(match, today)
         if due is not None and DUE_WINDOW[0] <= (due - today).days <= DUE_WINDOW[1]:
             (named if strong else plain).append(due)
-    return named or plain
+    return named + plain
 
 
 def due_date(subject: str, text: str, signals: Iterable[str], today: date) -> date | None:

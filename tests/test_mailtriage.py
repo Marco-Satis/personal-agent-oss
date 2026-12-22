@@ -230,6 +230,17 @@ def test_an_iban_of_a_country_outside_the_common_list_is_found():
     assert find_ibans("IBAN TR33 0006 1005 1978 6457 8413 26") == ["TR330006100519786457841326"]  # pragma: allowlist secret
 
 
+@pytest.mark.parametrize("iban", [
+    "BI4210000100010000332045181", "DJ2100010000000154000100186", "FK88SC123456789012",  # pragma: allowlist secret
+    "HN88CABF00000000000250005469", "MN121234123456789123", "NI45BAPR00000013000003558124",  # pragma: allowlist secret
+    "OM810180000001299123456", "RU0304452522540817810538091310419", "SD8811123456789012",  # pragma: allowlist secret
+    "SO211000001001000100141", "YE15CBYE0001018861234567891234",  # pragma: allowlist secret
+])
+def test_the_rest_of_the_registry_is_found_and_masked(iban):  # published example accounts
+    assert find_ibans(f"Konto {iban} danke") == [iban]
+    assert mask_ibans_in(f"Konto {iban} danke") == f"Konto {mask_iban(iban)} danke"
+
+
 @pytest.mark.parametrize("text", [
     "Bestellung AB82 4280387012 wurde verschickt danke",  # a valid check sum by chance, but no such country
     "Bestellung KD94 5319487809 wurde verschickt danke",
@@ -280,9 +291,20 @@ def test_a_suspicious_mail_names_no_deadline(signal):
     ("Angebot gültig bis 24.12. Bitte zahlen Sie bis 30.12.", date(2026, 12, 30)),  # the payment date wins
     ("Aktion bis 24.12., fällig am 30.12.", date(2026, 12, 30)),
     ("Rechnung vom 01.12.2026. Bis 31.12. überweisen", date(2026, 12, 31)),  # a new sentence after a date
+    ("Rechnung vom 01.12.2026, bis 31.12. zu begleichen", date(2026, 12, 31)),  # an invoice date, no period
+    ("Rechnung vom 01.12.2026 bis 31.12.2026 auf unser Konto überweisen", date(2026, 12, 31)),
+    ("Rechnungsdatum: 01.12.2026\n\nbis zum 31.12.2026 bitte antworten", date(2026, 12, 31)),
+    ("Leistungszeitraum 01.12.2026\nbis 31.12.2026", None),  # the same period, wrapped
+    ("Leistungszeitraum 01.12. bis 31.12. Bitte zahlen Sie bald", None),
 ])
 def test_the_end_of_a_period_is_no_deadline_and_a_payment_date_wins(text, expected):
     assert due_date("Info", text, (), TODAY) == expected
+
+
+def test_a_far_payment_date_does_not_hide_a_near_plain_deadline_from_the_urgency():
+    text = "Bitte bis 20.12. antworten. Fällig am 01.06.2027"
+    assert urgency("Info", text, "other", (), TODAY) == ("now", "20.12.")
+    assert due_date("Info", text, (), TODAY) == date(2027, 6, 1)
 
 
 def test_a_date_without_a_year_means_the_nearer_one():
