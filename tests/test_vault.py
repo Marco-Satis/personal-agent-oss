@@ -281,6 +281,19 @@ def test_long_line_is_cut_around_the_match(vault):
     assert excerpt.text.endswith("the kettle") and len(excerpt.text) <= vault_mod.MAX_EXCERPT_CHARS
 
 
+def test_a_shortened_or_split_note_keeps_its_source(vault):
+    write(vault, "wiki/line.md", "- 09:00 [via telegram] " + "filler " * 300 + "the kettle leaks")
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert "kettle leaks" in excerpt.text and "[via telegram]" not in excerpt.text
+    assert 'source="telegram"' in render_context("q", [excerpt])
+    rows = "\n".join(f"row {i:03d} with some padding words" for i in range(60))
+    write(vault, "wiki/line.md", f"[via ntfy] intro\n{rows}\nthe kettle leaks\n\nthe toaster is my own note")
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert "[via ntfy]" not in excerpt.text and 'source="ntfy"' in render_context("q", [excerpt])
+    [excerpt] = vault.select_context("toaster", 3000, now=NOW)
+    assert "source=" not in render_context("q", [excerpt])
+
+
 def test_ties_are_ordered_deterministically(vault):
     write(vault, "wiki/b.md", "lamp")
     write(vault, "wiki/a.md", "lamp\n\nlamp")

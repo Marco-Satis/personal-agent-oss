@@ -318,6 +318,11 @@ def test_helper_system_prompt_states_the_append_rules_the_broker_enforces():
     assert domain_append_problem({"old_string": old, "new_string": old + line + "\n"}, "3f2a9c")[0] is None
     assert domain_append_problem({"old_string": old, "new_string": old + line + "x\n"}, "3f2a9c")[0]
     assert domain_append_location_problem(content, old.rstrip("\n"))
+    # A file without a final line break: the addition brings its own.
+    assert "start your addition with a line break" in text
+    bare = old.rstrip("\n")
+    assert domain_append_location_problem(content.rstrip("\n"), bare) is None
+    assert domain_append_problem({"old_string": bare, "new_string": f"{bare}\n{line}\n"}, "3f2a9c")[0] is None
 
 
 # --- tier-1 commands ---------------------------------------------------------------------------
