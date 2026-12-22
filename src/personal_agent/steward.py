@@ -42,6 +42,7 @@ DEFAULT_WEEKDAYS = (20, 20, 20, 20, 20, 60, 60)
 MAX_DAY_MINUTES = 720
 MAX_RULES = 200
 MAX_RULE_SPAN_DAYS = 366
+KEEP_EXPIRED_DAYS = 30  # an exception that ended longer ago is dropped at the next change
 LONG_MINUTES = 30      # a task of this length or longer counts as long
 MAX_LONG_PER_DAY = 2
 SMALL_MINUTES = 5      # up to this length a point is bundled with the other small ones
@@ -149,13 +150,18 @@ def availability_to_json(av: Availability) -> dict:
     return out
 
 
-def with_exception(av: Availability, start: date, end: date, kind: str) -> Availability:
-    """The availability with the exception added; older exceptions fully inside the new range are dropped."""
+def with_exception(av: Availability, start: date, end: date, kind: str, today: date | None = None) -> Availability:
+    """The availability with the exception added; older exceptions fully inside the new range are dropped.
+
+    With `today`, exceptions that ended more than KEEP_EXPIRED_DAYS ago go too, so the list never fills up with
+    the past.
+    """
     if kind not in KINDS:
         raise ValueError("typ: " + ", ".join(KINDS))
     if end < start or (end - start).days >= MAX_RULE_SPAN_DAYS:
         raise ValueError(f"range of at most {MAX_RULE_SPAN_DAYS} days, end not before start")
-    kept = [r for r in av.rules if not (start <= r.start and r.end <= end)]
+    kept = [r for r in av.rules if not (start <= r.start and r.end <= end)
+            and (today is None or (today - r.end).days <= KEEP_EXPIRED_DAYS)]
     if len(kept) >= MAX_RULES:
         raise ValueError(f"at most {MAX_RULES} exceptions")
     return Availability(av.weekdays, av.kind_minutes, tuple(kept) + (Rule(start, end, kind),))
@@ -186,7 +192,8 @@ class Proposal:
     point: "Point"
     due: str | None
     suggested: str | None   # ISO date, None when nothing fits within the horizon
-    reason: str             # capacity (not enough time before the deadline), overdue, too_big (never fits a day)
+    reason: str             # capacity (not enough time before the deadline), overdue, too_big (never fits a day),
+                            # no_time (the working plan has no free minutes at all)
 
 
 @dataclass(frozen=True)
@@ -229,7 +236,8 @@ def plan_full(points: Sequence["Point"], availability: Availability, today: date
         index = next((i for i in range(len(days))
                       if left[i] >= minutes and not (is_long and longs[i] >= MAX_LONG_PER_DAY)), None)
         if index is None:
-            proposals.append(Proposal(point, due, None, "too_big" if minutes > biggest else "capacity"))
+            reason = "no_time" if biggest == 0 else "too_big" if minutes > biggest else "capacity"
+            proposals.append(Proposal(point, due, None, reason))
             continue
         left[index] -= minutes
         longs[index] += is_long

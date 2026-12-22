@@ -210,3 +210,61 @@ def test_brief_and_evening_show_points_and_stay_unchanged_without_any(store, svc
 def test_the_brief_of_another_person_does_not_show_private_points(store):
     FocusService(store, A, "de").command(parse_focus_command("/punkt privat nur ich"))
     assert FocusService(store, B, "de").brief_view()[1] == ["Fokus · du: (leer)", "Fokus · gemeinsam: (leer)"]
+
+
+# --- suggestions from outside ------------------------------------------------------------------------------
+
+
+def test_a_parked_suggestion_is_shown_and_becomes_a_point_by_the_persons_own_command(store, svc):
+    store.add_point(A, "Rechnung zahlen", due="2026-12-20", source="mail")
+    store.add_point(B, "nicht deins", private=True, source="mail")
+    shown = run(svc, "/punkte")[0]
+    assert "(keine offenen Punkte)" in shown
+    assert "noch nicht angenommen (1)" in shown and "? P1 Rechnung zahlen · bis 20.12." in shown
+    assert "nicht deins" not in shown
+    assert run(svc, "/punkt annehmen P1") == ("P1 angenommen: P1 Rechnung zahlen · bis 20.12. · 5 min", False)
+    assert [p.id for p in store.points(A)] == [1] and store.points(A, status="parked") == []
+    assert "angenommen" not in run(svc, "/punkte")[0]
+    assert run(svc, "/punkt annehmen P1")[1] is True                       # already open
+    assert run(svc, "/punkt annehmen Rechnung")[0].startswith("So geht es")  # no new point from a typo
+    assert "annehmen" in run(svc, "/punkt")[0]
+
+
+@pytest.mark.parametrize("source", ["agent", "mail", "import"])
+def test_nobody_but_the_person_accepts_a_suggestion(store, svc, source):
+    store.add_point(A, "Rechnung zahlen", source="mail")
+    assert run(svc, "/punkt annehmen P1", source)[1] is True
+    assert store.points(A) == []
+
+
+# --- counts beyond the shown limit ---------------------------------------------------------------------------
+
+
+def test_counts_are_real_when_a_list_is_longer_than_it_is_shown(store, svc):
+    for number in range(34):
+        store.add_point(A, f"Punkt {number}", due="2026-12-10")
+        item, _ = store.add(A, f"Notiz {number}", "inbox")
+        store.add(A, f"Milch {number}", "shopping")
+        if number < 32:
+            store.complete(A, item.id)
+    assert "(34)" in svc.points_brief_line() and "+31 weitere" in svc.points_brief_line()
+    assert svc.points_evening_line() == "Offene Punkte: 34, überfällig: 34"
+    assert "+4 weitere" in run(svc, "/punkte")[0]
+    assert "Inbox 2 · Einkauf 34" in svc.brief_view()[0]
+    assert svc.evening_lines()[0].startswith("Heute erledigt: 32: ")
+
+
+# --- deadline and minutes in one line ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("/punkt Angebot schreiben 20 min bis 05.01.", ("Angebot schreiben", "05.01.", "", 20)),
+    ("/punkt Angebot schreiben bis 05.01. 20 min", ("Angebot schreiben", "05.01.", "", 20)),
+    ("/punkt Strecke von Bonn bis Köln planen bis 2027-01-05", ("Strecke von Bonn bis Köln planen", "2027-01-05", "", 0)),
+    ("/punkt Prüfen wenn Zeit ist bis 05.01.", ("Prüfen wenn Zeit ist", "05.01.", "", 0)),
+    ("/punkt Angebot wenn Kunde anruft", ("Angebot", "", "Kunde anruft", 0)),
+    ("/punkt Bericht bis Freitag", ("Bericht", "Freitag", "", 0)),   # refused with the date hint, not swallowed
+])
+def test_the_last_date_is_the_deadline(text, expected):
+    cmd = parse_focus_command(text)
+    assert (cmd.kind, (cmd.arg, cmd.until, cmd.condition, cmd.minutes)) == ("point_add", expected)
