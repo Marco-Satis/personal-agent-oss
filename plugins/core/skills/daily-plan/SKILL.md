@@ -14,7 +14,8 @@ Scope:
 
 Steps:
 1. Read heute.md and wiki/_master-index.md.
-2. Grep for open tasks with the pattern "- \[ \]" in heute.md, wiki/ and raw/.
+2. Grep for open tasks with the pattern "- \[ \]" in heute.md, wiki/ and raw/. Skip raw/ lines
+   that carry " → filed:"; their task already stands in the article or in heute.md.
 3. Glob raw/inbox-*.md and Read the newest file.
 4. Pick the top 3 priorities for today. Prefer open tasks with a date or deadline, then
    tasks already in heute.md, then recent captures. Give each one a one-line reason.
@@ -30,6 +31,8 @@ Steps:
 
        ## Notes
 
-   If heute.md uses German headings ("# Heute", "## Notizen"), keep them. If its date is
-   already today, keep the person's existing notes section unchanged.
-6. Show the plan to the person.
+   If heute.md uses German headings ("# Heute", "## Notizen"), keep them. The write replaces
+   the whole file, so carry over everything except the date and the old Top 3 list, unchanged
+   and also when the old date is not today: the notes section and every open "- [ ]" line.
+   An open "- [ ]" line inside the old Top 3 moves to the notes section.
+6. Show the plan to the person and name every line of the old heute.md that is gone.

@@ -23,8 +23,8 @@ Steps:
    - an H1 title on the first line;
    - the merged content as clear, short notes;
    - a line "Sources: raw/inbox-YYYY-MM-DD.md HH:MM" naming every entry used.
-4. Move open tasks ("- [ ] ...") into the matching article, or into heute.md when they are
-   meant for today.
+4. Copy open tasks ("- [ ] ...") into the matching article, or into heute.md when they are
+   meant for today. The raw entry stays as it is and only gets the marker from step 6.
 5. Update wiki/_master-index.md: exactly one line per article,
    "- [Title](file-name.md) — one-line summary", sorted by title. Keep the heading and the
    comment at the top.
