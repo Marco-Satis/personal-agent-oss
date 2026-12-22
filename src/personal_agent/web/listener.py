@@ -13,11 +13,12 @@ Every answer carries the security headers (CSP, nosniff, same-origin referrer an
 microphone only for the app itself, HSTS when the origin is https). At most MAX_THREADS requests run
 at once; the next one gets 503 at once instead of a thread.
 
-Sign-in arrives with L1-3: until then every route that needs a session answers 401.
+A route that needs a session answers 401 without one (`auth.py`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -37,11 +38,12 @@ from pathlib import Path
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
     CODE_FAILS_PER_DAY, DEVICE_COOKIE, DEVICE_MAX_S, PASSKEY_BEGINS_PER_MINUTE, PENDING_COOKIE, PENDING_MAX_FAILS,
-    PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
+    NOTICED_WINDOW_S, NOTICED_WRITES, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
     USER_RE, Accounts, AuthError, Busy, Lockout, Pending, RateLimit, Sessions, address_key, csrf_token, device_token, device_user,
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
+from ..config import Config, ConfigError
 from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
 from .. import filetrash, fileupload
@@ -177,6 +179,9 @@ class WebState:
         # sign-in challenges are public: their own pot, so a flood of them cannot push out a registration (C3-05)
         self.pending_passkey_login = Pending()
         self.passkey_rate = RateLimit(general=PASSKEY_BEGINS_PER_MINUTE)  # begin calls per client address (C3-05)
+        # what an account can trigger at will must not use up the notices a foreign sign-in needs
+        self.feedback_notices = RateLimit(general=NOTICED_WRITES, window_s=NOTICED_WINDOW_S)  # all accounts together
+        self.push_adds = RateLimit(general=NOTICED_WRITES, window_s=NOTICED_WINDOW_S)         # per account
         self.events = live.EventHub()
         self.push: PushSender  # set by make_web_server (needs the configuration)
         self.file_rate = RateLimit(general=FILE_READS_PER_MINUTE)  # file reads per session (D2)
@@ -311,7 +316,8 @@ class WebHandler(Handler):
                 self._json(404, {"error": "not found"})
             return
         if route.access in ("session", "confirm"):
-            session = self._session()
+            # the live stream reconnects by itself, so an open tab alone must not keep the idle limit away
+            session = self._session(touch=route.name != "events")
             if session is None:
                 self._json(401, {"error": "unauthorized"})
                 return
@@ -365,9 +371,9 @@ class WebHandler(Handler):
         site = self.headers.get("Sec-Fetch-Site")
         return site is None or site.strip().lower() == "same-origin"
 
-    def _session(self) -> tuple[str, str] | None:
+    def _session(self, touch: bool = True) -> tuple[str, str] | None:
         token = parse_cookies(self.headers.get("Cookie")).get(SESSION_COOKIE)
-        user = self.web.sessions.user(token)
+        user = self.web.sessions.user(token) if touch else self.web.sessions.peek(token)
         if user is None or self.web.accounts.get(user) is None:
             return None
         return token, user  # type: ignore[return-value]
@@ -405,13 +411,16 @@ class WebHandler(Handler):
     def _rate_limited(self, wait_s: int) -> None:
         self._reply(429, {"error": "rate limited", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
 
-    def _notice(self, text: str, key: str | None = None, code: str | None = None, person: str | None = None) -> None:
+    def _notice(self, text: str, key: str | None = None, code: str | None = None, person: str | None = None,
+                always_ntfy: bool = False) -> None:
         """A security notice. `code` and `person` name it for web push (PA_SECURITY_PUSH, 2d): the browser notice
-        has a fixed title from push.NOTICE_TITLES and the time only; `text` (with the address) goes to ntfy."""
+        has a fixed title from push.NOTICE_TITLES and the time only; `text` (with the address) goes to ntfy.
+        `always_ntfy`: the push never replaces ntfy, for a notice about the push way itself."""
         notifier = self.agent.notifier
         mode = self.agent.config.security_push
         via_push = "none"
         send_ntfy = notifier is not None
+        replaces = mode == "auto" and not always_ntfy
 
         def ntfy() -> None:
             if notifier is None:
@@ -423,10 +432,10 @@ class WebHandler(Handler):
 
         if code and person and mode != "off":
             try:
-                via_push = self.web.push.notice(code, person, key, fallback=ntfy if mode == "auto" else None)
+                via_push = self.web.push.notice(code, person, key, fallback=ntfy if replaces else None)
             except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in; ntfy stays the way out
                 log.warning("web push notice failed: %s", type(exc).__name__)
-            if mode == "auto" and via_push == "queued":
+            if replaces and via_push == "queued":
                 # A subscription takes it; ntfy follows only if the push reaches nobody. "limited" (same key within the
                 # hour, or the rate cap) sends no push at all, so ntfy stays the way out: a second sign-in with stolen
                 # credentials must not go unreported (review 17.12., C3-01).
@@ -645,7 +654,9 @@ class WebHandler(Handler):
                           target=note_id)
         except Exception as exc:  # noqa: BLE001 - the note is stored; a missing audit line must not fail it
             log.warning("feedback audit failed: %s", type(exc).__name__)
-        self._notice(f"New feedback ({data['category']})", key="feedback")
+        if not self.web.feedback_notices.hit("feedback"):  # beyond that the note is only stored
+            # one key per note: a second note within the hour must not be swallowed as a repeat
+            self._notice(f"New feedback ({data['category']})", key=f"feedback:{note_id}")
         self._json(200, {"ok": True})
 
     def _web_focus_add(self, params: dict, query: str, body: bytes) -> None:
@@ -724,8 +735,11 @@ class WebHandler(Handler):
                 items = rows(store.items(person, "focus", owner=owner, include_done_since=midnight))
                 kind = "own" if owner == me else "shared" if owner == SHARED else "other"
                 if items or kind != "other":
-                    lists.append({"kind": kind, "name": owner[:64] if kind == "other" else "", "items": items})
-            inbox = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "inbox")]
+                    name = self._shown_name(owner)[:64] if kind == "other" else ""
+                    lists.append({"kind": kind, "name": name, "items": items})
+            # "mine": whether this person may assign or drop the entry; other accounts' entries are only shown
+            inbox = [{"id": i.id, "text": i.text[:300], "mine": i.owner in (me, SHARED)}
+                     for i in store.items(person, "inbox")]
             joy = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "joy")]
             points = [{"id": q.id, "text": q.text[:300], "due": q.due, "condition": q.condition,
                        "minutes": q.minutes, "overdue": bool(q.due and q.due < today_iso)}
@@ -734,6 +748,14 @@ class WebHandler(Handler):
             log.warning("focus view failed: %s", type(exc).__name__)
             return {"unavailable": True}
         return {"lists": lists, "inbox": inbox, "joy": joy, "points": points}
+
+    def _shown_name(self, owner: str) -> str:
+        """The account name behind a list owner: OWNER_ID stands for the sole owner; for display only."""
+        if owner != OWNER_ID:
+            return owner
+        names = [user for user, role, password, totp, _ in self.web.accounts.people()
+                 if role == "owner" and password and totp]
+        return names[0] if len(names) == 1 else owner
 
     def _may_approve(self) -> bool:
         role = self._role()
@@ -831,7 +853,18 @@ class WebHandler(Handler):
         except PushError as exc:
             self._json(400, {"error": str(exc)})
             return
-        self.web.push.subscriptions.add(self.user or "", subscription)
+        person, endpoint = self.user or "", subscription["endpoint"]
+        if not any(p == person and s.get("endpoint") == endpoint for p, s in self.web.push.subscriptions.all()):
+            wait = self.web.push_adds.hit(person)
+            if wait:  # refused rather than stored without its notice
+                self._rate_limited(wait)
+                return
+            # before it is stored, so the devices known so far hear of it; and always over ntfy, because a new
+            # subscription is what could redirect every later notice
+            self._notice(f"web: {person} added a device for notices from {self._address()}",
+                         key="push_add:" + hashlib.sha256(endpoint.encode()).hexdigest()[:16], code="push_add",
+                         person=person, always_ntfy=True)
+        self.web.push.subscriptions.add(person, subscription)
         self._json(200, {"ok": True})
 
     def _web_push_unsubscribe(self, params: dict, query: str, body: bytes) -> None:
@@ -893,12 +926,22 @@ class WebHandler(Handler):
             self._json(403, {"error": "forbidden"})
             return
         state_dir = self.agent.config.state_dir
-        revision, _ = layers.read_settings(state_dir)
+        revision, saved = layers.read_settings(state_dir)
         merged, locked = layers.merged_environ(state_dir), layers.operator_keys()
         groups = [{"name": name, "confirm": confirm,
                    "keys": [{"key": k, "value": merged.get(k), "locked": k in locked} for k in keys]}
                   for name, keys, confirm in layers.GROUPS]
-        self._json(200, {"revision": revision, "groups": groups})
+        self._json(200, {"revision": revision, "groups": groups, "ignored": bool(saved) and self._ignored(merged)})
+
+    @staticmethod
+    def _ignored(merged: dict) -> bool:
+        """The saved values no longer pass together with the environment: `settings.load_config` leaves all of
+        them out at the next start, so the values shown here do not apply."""
+        try:
+            Config.from_env(merged)
+        except ConfigError:
+            return True
+        return False
 
     def _web_settings_put(self, params: dict, query: str, body: bytes) -> None:
         """Save a change of the fixed list; marked groups need a fresh factor (G2); 409 when someone saved first."""
@@ -1634,7 +1677,9 @@ class WebHandler(Handler):
         role = (self.web.accounts.get(user) or {}).get("role")
         self._notice(f"web: account {user} set up from {self._address()}", code="account", person=user)
         self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(session),
-                          "recovery_codes": codes}, [cookie(SESSION_COOKIE, session, SESSION_MAX_S)])
+                          "recovery_codes": codes},
+                    [cookie(SESSION_COOKIE, session, SESSION_MAX_S),
+                     cookie(DEVICE_COOKIE, device_token(self.web.key, user), DEVICE_MAX_S)])
 
     def _web_app(self, params: dict, query: str, body: bytes) -> None:
         target = static_file(self.dist_dir, params["rest"])

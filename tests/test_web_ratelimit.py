@@ -36,6 +36,16 @@ def test_the_limit_holds_and_the_window_runs_out():
     assert rate.hit("a") == 0
 
 
+def test_the_window_can_be_longer_than_a_minute():
+    clock = Clock()
+    rate = RateLimit(clock, general=1, window_s=600)
+    assert rate.hit("a") == 0
+    clock.now += 61
+    assert 530 <= rate.hit("a") <= 540
+    clock.now += 540
+    assert rate.hit("a") == 0
+
+
 def test_refused_calls_do_not_extend_the_wait():
     clock = Clock()
     rate = RateLimit(clock, general=1, sensitive=1)

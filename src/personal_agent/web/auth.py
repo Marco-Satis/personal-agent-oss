@@ -10,8 +10,8 @@ lock: users.json (accounts) and sessions.json (only hashes of session tokens).
 - A second factor is required: TOTP (RFC 6238, 30 s, 6 digits, one step of drift, every code once)
   or, from L1-4, a passkey. Ten recovery codes, stored as hashes, shown once.
 - Sessions: 32 random bytes in a `__Host-` cookie; the server keeps only the SHA-256. 12 h idle,
-  7 days at most; "sign out everywhere" drops all sessions of the person. The CSRF token is derived
-  from the session token (HMAC), so nothing extra is stored.
+  7 days at most; "sign out everywhere" drops all sessions and push subscriptions of the person. The
+  CSRF token is derived from the session token (HMAC), so nothing extra is stored.
 - Lockouts: per account and client address the wait grows after the fifth failure (1, 2, 4 ... 60
   min); per account at most 20 failures an hour over all addresses. Kept in memory: a restart clears
   them, which an attacker cannot trigger from outside.
@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -45,12 +46,15 @@ from pathlib import Path
 from ..roles import Role
 from ..statefiles import read_private_json, write_private_json
 
+log = logging.getLogger(__name__)
+
 WEB_SUBDIR = "web"
 USERS_FILE = "users.json"
 SESSIONS_FILE = "sessions.json"
 VERSION = 1
 MAX_FILE_BYTES = 256 * 1024
 USER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+RESERVED_USERS = frozenset({"me", "shared", "system"})  # names the focus lists and records use for no account
 MIN_PASSWORD = 12
 MAX_PASSWORD = 1024
 SCRYPT_N = 2 ** 17
@@ -349,6 +353,8 @@ class Accounts:
                 raise AuthError("this account exists already; use reset")
             if user not in users and reset:
                 raise AuthError("no such account")
+            if user not in users and user in RESERVED_USERS:  # "me" would own the items of the sole owner
+                raise AuthError("this id is reserved; choose another one")
             if (user not in users and role == Role.OWNER.value and not SECOND_OWNER_READY
                     and any(isinstance(e, dict) and e.get("role") == Role.OWNER.value for e in users.values())):
                 # Two owners need the two-person chain for level 3 (MB334/MB352); until it exists a second owner
@@ -587,6 +593,7 @@ class Sessions:
     """sessions.json: SHA-256 of each session token -> person, created, last seen."""
 
     def __init__(self, state_dir: Path, clock: Callable[[], float] = time.time) -> None:
+        self.state_dir = state_dir
         self.file = _LockedFile(state_dir, SESSIONS_FILE, lambda: {"version": VERSION, "sessions": {}})
         self.clock = clock
 
@@ -669,13 +676,22 @@ class Sessions:
         self.file.update(lambda data: self._sessions(data).pop(_sha256(token), None))
 
     def end_all(self, user: str) -> int:
+        """End every session of a person and forget their push subscriptions; returns the ended sessions."""
         def change(data: dict) -> int:
             sessions = self._sessions(data)
             keys = [k for k, v in sessions.items() if isinstance(v, dict) and v.get("user") == user]
             for key in keys:
                 del sessions[key]
             return len(keys)
-        return int(self.file.update(change))
+
+        from .push import Subscriptions  # late: push.py uses this module's file class
+
+        ended = int(self.file.update(change))
+        try:
+            Subscriptions(self.state_dir).remove_all(user)
+        except OSError as exc:  # the sessions are gone all the same
+            log.warning("push subscriptions not removed: %s", type(exc).__name__)
+        return ended
 
 
 # --- short-lived state in memory ------------------------------------------------------------------------
@@ -812,6 +828,8 @@ class Lockout:
 WRITES_PER_MINUTE = 60          # every writing route, per signed-in session (MB621)
 SENSITIVE_WRITES_PER_MINUTE = 10  # drop, settings and secrets: the narrower bucket
 PASSKEY_BEGINS_PER_MINUTE = 20  # public sign-in challenges per client address (C3-05)
+NOTICED_WRITES = 3              # writes that each cause a security notice: new push devices, feedback ...
+NOTICED_WINDOW_S = 10 * 60      # ... per this window, the one in which the notifier sends at most ten notices
 RATE_WINDOW_S = 60
 MAX_RATE_SESSIONS = 1_000
 
@@ -825,8 +843,9 @@ class RateLimit:
     """
 
     def __init__(self, clock: Callable[[], float] = time.time, general: int | None = None,
-                 sensitive: int | None = None) -> None:
+                 sensitive: int | None = None, window_s: float = RATE_WINDOW_S) -> None:
         self.clock = clock
+        self.window_s = window_s
         self.general = WRITES_PER_MINUTE if general is None else general
         self.sensitive = SENSITIVE_WRITES_PER_MINUTE if sensitive is None else sensitive
         self._calls: OrderedDict[tuple[str, bool], list[float]] = OrderedDict()
@@ -841,10 +860,10 @@ class RateLimit:
             for bucket, limit in (((key, False), self.general), ((key, True), self.sensitive)):
                 if bucket[1] and not sensitive:
                     continue
-                recent = [t for t in self._calls.get(bucket, []) if now - t < RATE_WINDOW_S]
+                recent = [t for t in self._calls.get(bucket, []) if now - t < self.window_s]
                 fresh[bucket] = recent
                 if len(recent) >= limit:
-                    waits.append(recent[len(recent) - limit] + RATE_WINDOW_S - now)
+                    waits.append(recent[len(recent) - limit] + self.window_s - now)
             if waits:
                 for bucket, recent in fresh.items():
                     self._calls.pop(bucket, None)

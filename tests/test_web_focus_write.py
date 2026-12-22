@@ -321,3 +321,21 @@ def test_the_today_view_carries_waiting_and_overdue_only_for_waiting_open_items(
     assert items[late.id]["waiting"] == {"for": "Müller", "until": (today - timedelta(days=2)).isoformat(),
                                          "overdue": True}
     assert items[soon.id]["waiting"]["overdue"] is False and items[soon.id]["waiting"]["for"] == "Amt"
+
+
+def test_other_people_see_the_owners_name_and_the_owner_sees_whose_thought_it_is(app, monkeypatch):
+    monkeypatch.setattr(auth, "SECOND_OWNER_READY", True)  # set_up() makes the tablet an owner first
+    _, base, config, session = app
+    _, _, done, headers = set_up(base, config, user="tablet")
+    auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["tablet"].update(role="device"))
+    device = {"Cookie": jar(headers), "X-CSRF-Token": done["csrf"]}
+    store = FocusStore(config.state_dir)
+    store.add(ME, "Angebot", "focus")
+    mine, _ = store.add(ME, "Eigener Gedanke", "inbox")
+    assert call(base + "/api/focus", "POST", {"list": "inbox", "text": "Vom Tablet"}, device)[0] == 200
+    lists = call(base + "/api/today", headers=device)[2]["focus"]["lists"]
+    assert [entry["name"] for entry in lists if entry["kind"] == "other"] == ["marco"]  # never the internal "me"
+    inbox = {i["text"]: i for i in call(base + "/api/today", headers=session)[2]["focus"]["inbox"]}
+    assert inbox["Eigener Gedanke"] == {"id": mine.id, "text": "Eigener Gedanke", "mine": True}
+    assert inbox["Vom Tablet"]["mine"] is False  # shown only: assigning and dropping stay refused
+    assert call(base + f"/api/focus/{inbox['Vom Tablet']['id']}/drop", "POST", {}, session)[0] == 403

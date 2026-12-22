@@ -1,5 +1,6 @@
 """L1-7: web push - RFC 8291 encryption, RFC 8292 VAPID, endpoint allowlist (design gate G5)."""
 
+import http.client
 import json
 import os
 import stat
@@ -89,6 +90,8 @@ def test_known_push_services_are_allowed(url):
     "https://localhost/x", "https://evil.example/x", "https://push.apple.com.evil.example/x",
     "https://evilpush.apple.com/x", "https://user@fcm.googleapis.com/x", "https://.push.apple.com/x", None,
     "https://169.254.169.254/latest/meta-data", "file:///etc/passwd",
+    "https://fcm.googleapis.com/fcm/send/a b", "https://fcm.googleapis.com/fcm/send/\u00e4",
+    "https://fcm.googleapis.com/fcm/send/a\r\nX: y",
 ])
 def test_everything_else_is_refused(url):
     with pytest.raises(PushError):
@@ -155,6 +158,8 @@ def test_send_posts_encrypted_without_content_and_reports_gone(tmp_path):
     gone = urllib.error.HTTPError(sub["endpoint"], 410, "Gone", {}, None)
     assert send(sub, "x", "a", keys, "https://a.example", opener=FakeOpener(error=gone)) == "gone"
     assert send(sub, "x", "a", keys, "https://a.example", opener=FakeOpener(error=OSError())) == "failed"
+    for error in (http.client.BadStatusLine("x"), http.client.InvalidURL("x"), ValueError("x")):
+        assert send(sub, "x", "a", keys, "https://a.example", opener=FakeOpener(error=error)) == "failed"
     with pytest.raises(PushError):
         send({**sub, "endpoint": "https://evil.example/x"}, "x", "a", keys, "https://a.example", opener=opener)
 
@@ -194,7 +199,9 @@ def test_a_new_approval_is_pushed_and_gone_subscriptions_are_dropped(app):
     entry = inbox.register("Write", 2, "secret summary", 300)
     assert sender.deliver(entry.id) == 1
     request = sender.opener.requests[-1]
-    assert json.loads(_decrypt(request.data, UA_PRIVATE, AUTH)) == {"title": "Approval waiting", "ref": entry.id}
+    payload = json.loads(_decrypt(request.data, UA_PRIVATE, AUTH))
+    assert set(payload) == {"title", "ref"} and payload["title"] == "Approval waiting"
+    assert re.fullmatch(r"[0-9a-f]{16}", payload["ref"]) and entry.id not in json.dumps(payload)  # a tag, no way in
     sender.opener = FakeOpener(error=urllib.error.HTTPError(FCM, 410, "Gone", {}, None))
     assert sender.deliver(entry.id) == 0 and sender.subscriptions.all() == []
 
@@ -216,6 +223,11 @@ from test_web_auth import ORIGIN, set_up  # noqa: E402
 
 def _sub(n):
     return {"endpoint": f"https://fcm.googleapis.com/fcm/send/device-{n}", "p256dh": UA_PUBLIC, "auth": AUTH}
+
+
+def _change(base, session):
+    """A change of a cost cap: a security notice (code "settings") that leaves the subscriptions alone."""
+    return call(base + "/api/settings", "PUT", {"revision": 0, "changes": {"PA_SPEND_CAP_DAY_USD": "2"}}, session)[0]
 
 
 def _wait(condition, seconds=5):
@@ -293,6 +305,7 @@ def test_notices_use_the_language_and_carry_no_address_code_or_name(secure):
     for code in push.NOTICE_TITLES:
         sender.opener.requests.clear()
         sender._seen.clear()
+        sender._recent.clear()  # there are more codes than notices allowed per window
         assert sender.notice(code, "marco") == "queued"
         assert _wait(lambda: len(sender.opener.requests) == 1)
         payload = json.loads(_decrypt(sender.opener.requests[0].data, UA_PRIVATE, AUTH))
@@ -331,60 +344,60 @@ def test_a_gone_subscription_is_removed_and_the_fallback_runs(tmp_path):
 
 def test_auto_uses_the_push_when_there_is_a_subscription_and_ntfy_when_not(secure):
     server, base, _, sender, said, session = secure("auto")
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _change(base, session) == 200
     assert [n[0] for n in said.items] == ["security"] and not sender.opener.requests  # nobody subscribed: ntfy
 
     server, base, config, sender, said, session = secure("auto")
     sender.subscriptions.add("marco", _sub(1))
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _change(base, session) == 200
     assert _wait(lambda: len(sender.opener.requests) == 1)
     time.sleep(0.1)
     assert said.items == []  # the push took it: no second channel
     payload = json.loads(_decrypt(sender.opener.requests[0].data, UA_PRIVATE, AUTH))
-    assert payload["title"] == "Signed out everywhere"
+    assert payload["title"] == "Settings changed"
 
 
 def test_auto_keeps_ntfy_when_the_push_is_limited(secure):
     """C3-01: the same key within the hour sends no push, so the repeat must still reach ntfy."""
     _, base, _, sender, said, session = secure("auto")
     sender.subscriptions.add("marco", _sub(1))
-    assert sender.notice("signout_all", "marco") == "queued"  # takes the key signout_all:marco for the hour
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200  # same key again: "limited", no push
+    assert sender.notice("settings", "marco") == "queued"  # takes the key settings:marco for the hour
+    assert _change(base, session) == 200  # same key again: "limited", no push
     assert _wait(lambda: len(said.items) == 1)  # so ntfy carries it
-    assert "signed out everywhere" in said.items[0][1]
+    assert "changed PA_SPEND_CAP_DAY_USD" in said.items[0][1]
 
 
 def test_auto_falls_back_to_ntfy_when_no_subscription_accepts_the_push(secure):
     _, base, _, sender, said, session = secure("auto")
     sender.opener = FakeOpener(error=urllib.error.HTTPError(FCM, 410, "Gone", {}, None))
     sender.subscriptions.add("marco", _sub(1))
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _change(base, session) == 200
     assert _wait(lambda: len(said.items) == 1) and sender.subscriptions.all() == []
-    assert "signed out everywhere" in said.items[0][1]  # the ntfy text keeps its details
+    assert "changed PA_SPEND_CAP_DAY_USD" in said.items[0][1]  # the ntfy text keeps its details
 
 
 def test_off_never_pushes_and_on_pushes_next_to_ntfy(secure):
     _, base, _, sender, said, session = secure("off")
     sender.subscriptions.add("marco", _sub(1))
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _change(base, session) == 200
     time.sleep(0.2)
     assert len(said.items) == 1 and sender.opener.requests == []
 
     _, base, _, sender, said, session = secure("on")
     sender.subscriptions.add("marco", _sub(1))
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _change(base, session) == 200
     assert _wait(lambda: len(sender.opener.requests) == 1) and len(said.items) == 1
 
 
 def test_a_failing_push_never_blocks_the_request_and_ntfy_still_goes(secure, monkeypatch):
     _, base, _, sender, said, session = secure("auto")
     monkeypatch.setattr(sender.subscriptions, "all", lambda: (_ for _ in ()).throw(OSError("disk")))
-    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert _change(base, session) == 200
     assert len(said.items) == 1
     monkeypatch.setattr(sender, "notice", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     _, base2, _, sender2, said2, session2 = secure("auto")
     monkeypatch.setattr(sender2, "notice", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert call(base2 + "/api/logout-all", "POST", {}, session2)[0] == 200 and len(said2.items) == 1
+    assert _change(base2, session2) == 200 and len(said2.items) == 1
 
 
 def test_security_push_is_read_from_the_environment(monkeypatch, tmp_path):
@@ -403,3 +416,150 @@ def test_push_limits_equal_the_notifier_limits():
     assert push.NOTICE_KEY_WINDOW_S == notify.KEY_WINDOW_S
     assert push.NOTICE_RATE_WINDOW_S == notify.RATE_WINDOW_S
     assert push.NOTICE_RATE_LIMIT == notify.RATE_LIMIT
+
+
+# --- subscriptions that end, move or break -------------------------------------------------------------------
+
+
+def test_signing_out_everywhere_forgets_the_devices_and_says_so_over_ntfy(secure):
+    _, base, _, sender, said, session = secure("auto")
+    sender.subscriptions.add("marco", _sub(1))
+    sender.subscriptions.add("lena", _sub(2))
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert [(p, s["endpoint"]) for p, s in sender.subscriptions.all()] == [("lena", _sub(2)["endpoint"])]
+    assert len(said.items) == 1 and "signed out everywhere" in said.items[0][1] and not sender.opener.requests
+
+
+def test_a_broken_push_file_never_stops_signing_out_everywhere(secure):
+    _, base, config, _, said, session = secure("auto")
+    (config.state_dir / "web" / "push.json").write_text("{damaged")
+    assert call(base + "/api/logout-all", "POST", {}, session)[0] == 200
+    assert call(base + "/api/today", headers=session)[0] == 401 and len(said.items) == 1
+
+
+def test_resetting_an_account_forgets_its_devices(secure, monkeypatch, tmp_path):
+    from personal_agent.cli import main
+
+    _, _, config, sender, _, _ = secure("auto")
+    sender.subscriptions.add("marco", _sub(1))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(config.state_dir))
+    monkeypatch.setenv("PA_WEB_ORIGIN", ORIGIN)
+    assert main(["web", "reset", "marco"]) == 0
+    assert sender.subscriptions.all() == []
+
+
+def test_a_new_device_is_announced_on_the_known_ones_and_always_over_ntfy(secure):
+    _, base, _, sender, said, session = secure("auto")
+    sender.subscriptions.add("marco", _sub(1))
+    body = {"endpoint": FCM + "-new", "keys": {"p256dh": UA_PUBLIC, "auth": AUTH}}
+    assert call(base + "/api/push/subscribe", "POST", body, session)[0] == 200
+    assert _wait(lambda: sender.opener.requests)
+    time.sleep(0.1)
+    assert [r.full_url for r in sender.opener.requests] == [_sub(1)["endpoint"]]  # not the new one itself
+    payload = json.loads(_decrypt(sender.opener.requests[0].data, UA_PRIVATE, AUTH))
+    assert payload["title"] == "New device for notices"
+    assert len(said.items) == 1 and "added a device for notices" in said.items[0][1]
+    assert FCM not in json.dumps(said.items)  # neither the text nor the key carries the endpoint
+    assert call(base + "/api/push/subscribe", "POST", body, session)[0] == 200  # the same browser renews: no news
+    second = {**body, "endpoint": FCM + "-second"}
+    assert call(base + "/api/push/subscribe", "POST", second, session)[0] == 200
+    assert len(said.items) == 2 and said.items[0][2] != said.items[1][2]  # its own key, never held back as a repeat
+
+
+def test_a_browser_belongs_to_the_person_who_subscribed_last(tmp_path):
+    subs = push.Subscriptions(tmp_path)
+    subs.add("marco", _sub(1))
+    subs.add("marco", _sub(2))
+    subs.add("lena", _sub(1))
+    assert sorted((p, s["endpoint"]) for p, s in subs.all()) == [("lena", _sub(1)["endpoint"]),
+                                                                 ("marco", _sub(2)["endpoint"])]
+
+
+class PickyOpener(FakeOpener):
+    """Fails for the first device in a way `send` does not know, works for every other one."""
+
+    def open(self, request, timeout=None):
+        if request.full_url.endswith("device-1"):
+            raise RuntimeError("boom")
+        return super().open(request, timeout)
+
+
+def test_one_broken_subscription_keeps_nothing_from_the_next_one(tmp_path):
+    sender = push.PushSender(push.Subscriptions(tmp_path), VapidKeys.load_or_create(tmp_path), "https://a.example",
+                             opener=PickyOpener())
+    sender.subscriptions.add("marco", _sub(1))
+    sender.subscriptions.add("marco", _sub(2))
+    assert sender.deliver("a1") == 1
+    ran = []
+    assert sender.notice("signin", "marco", fallback=lambda: ran.append(1)) == "queued"
+    assert _wait(lambda: len(sender.opener.requests) == 2) and not ran
+
+    alone = push.PushSender(push.Subscriptions(tmp_path / "b"), sender.keys, "https://a.example", opener=PickyOpener())
+    alone.subscriptions.add("marco", _sub(1))
+    assert alone.notice("signin", "marco", fallback=lambda: ran.append(1)) == "queued"
+    assert _wait(lambda: ran)  # nobody got the push, so the other channel runs
+
+
+def test_a_notice_queued_while_the_thread_goes_idle_is_still_sent(tmp_path, monkeypatch):
+    import queue
+
+    class LateQueue(queue.Queue):
+        late = True
+
+        def get(self, block=True, timeout=None):
+            if self.late:  # the job arrives between the timeout of the wait and the end of the thread
+                self.late = False
+                self.put_nowait(("approval", "a1"))
+                raise queue.Empty
+            return super().get(block, timeout)
+
+    monkeypatch.setattr(push, "IDLE_S", 0.05)
+    sender = push.PushSender(push.Subscriptions(tmp_path), VapidKeys.load_or_create(tmp_path), "https://a.example",
+                             opener=FakeOpener())
+    sender.subscriptions.add("marco", _sub(1))
+    sender._queue = LateQueue()
+    sender._start()
+    assert _wait(lambda: len(sender.opener.requests) == 1)
+    assert _wait(lambda: sender._thread is None)  # idle again: the thread ended by itself
+    assert sender.notice("signin", "marco") == "queued"
+    assert _wait(lambda: len(sender.opener.requests) == 2)  # and a new one starts with the next notice
+
+
+def test_every_feedback_note_is_announced(secure):
+    _, base, _, _, said, session = secure("auto")
+    for text in ("eins", "zwei"):
+        assert call(base + "/api/feedback", "POST", {"category": "wunsch", "text": text}, session)[0] == 200
+    keys = [key for _, _, key in said.items]
+    assert len(set(keys)) == 2 and all(key.startswith("feedback:") for key in keys)
+
+
+def test_a_flood_of_feedback_leaves_the_notices_of_a_foreign_sign_in(secure):
+    _, base, config, _, said, session = secure("auto")
+    for n in range(8):
+        assert call(base + "/api/feedback", "POST", {"category": "wunsch", "text": f"note {n}"}, session)[0] == 200
+    assert len(said.items) == 3  # the notifier sends ten security notices per window, all kinds together
+    assert len((config.state_dir / "feedback.jsonl").read_text().splitlines()) == 8  # but every note is stored
+
+
+def test_a_flood_of_new_devices_is_refused_before_it_uses_up_the_notices(secure):
+    server, base, _, sender, said, session = secure("off")
+
+    def add(n):
+        body = {"endpoint": _sub(n)["endpoint"], "keys": {"p256dh": UA_PUBLIC, "auth": AUTH}}
+        return call(base + "/api/push/subscribe", "POST", body, session)
+
+    assert [add(n)[0] for n in range(3)] == [200] * 3
+    code, headers, answer = add(3)
+    assert code == 429 and answer["error"] == "rate limited" and 1 <= answer["retry_after"] <= 600
+    assert len(said.items) == len(sender.subscriptions.all()) == 3  # never stored without its notice
+    assert add(2)[0] == 200  # renewing a known browser is no news and always works
+    web = server.RequestHandlerClass.web
+    web.push_adds.clock = lambda: time.time() + web.push_adds.window_s + 1
+    assert add(3)[0] == 200 and len(said.items) == 4
+
+
+def test_two_accounts_and_feedback_together_stay_below_the_notice_limit():
+    from personal_agent.web import auth
+
+    assert 3 * auth.NOTICED_WRITES < push.NOTICE_RATE_LIMIT and auth.NOTICED_WINDOW_S == push.NOTICE_RATE_WINDOW_S
