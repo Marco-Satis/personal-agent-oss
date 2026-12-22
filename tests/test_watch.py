@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import stat
 import threading
 import time
@@ -9,7 +10,7 @@ import time
 import pytest
 
 from personal_agent import watch
-from personal_agent.backup import create_backup, record_probe
+from personal_agent.backup import create_backup, list_backups, record_created, record_probe
 from personal_agent.cli import main
 from personal_agent.config import Config
 from personal_agent.statefiles import read_private_json
@@ -19,9 +20,10 @@ NOW = time.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1))
 
 
 @pytest.fixture(autouse=True)
-def no_health_retry(monkeypatch):
+def no_health_retry(monkeypatch, tmp_path):
     monkeypatch.setattr(watch, "HEALTH_RETRY_S", 0)  # the tests decide about retries themselves
     monkeypatch.setattr(watch, "_TICKS", {})  # the thread marks live in the process: no leak between tests
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))  # never the real one; missing unless a test makes it
 
 
 def make_config(tmp_path, **kw):
@@ -649,3 +651,196 @@ def test_the_return_of_a_stopped_thread_is_announced_with_its_label(tmp_path):
     beat(config.state_dir, now=NOW + 3570)
     code, text = run_check(config, now=NOW + 3600, notifier=notifier, fetch=lambda url: True)
     assert text == "Personal agent is fine again (was: background jobs; 60 min)"
+
+
+# --- the backup judgement: one for the check and the System screen -------------------------------------------------
+
+def backup_view(config, now=NOW):
+    """(texts of the backup finding, state on the System screen)."""
+    texts = [f.text for f in findings(config, now=now, fetch=lambda url: True) if f.key == "backup"]
+    return texts, watch.status(config, now=now)["backup"]["state"]
+
+
+def test_a_newest_archive_without_its_own_record_is_named_also_when_the_record_is_missing(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    assert backup_view(config) == ([], "ok")
+    mark = config.state_dir / "backups" / "created.json"
+    good = mark.read_text()
+    mark.write_text(json.dumps({**json.loads(good), "archive": "another.tar.gz"}))
+    assert backup_view(config) == (["newest backup has no recorded check"], "bad")
+    mark.write_text("{broken")
+    assert backup_view(config) == (["newest backup has no recorded check"], "bad")
+    mark.unlink()
+    assert backup_view(config) == (["newest backup has no recorded check"], "bad")
+    mark.write_text(good)
+    assert backup_view(config) == ([], "ok")
+
+
+def test_lost_archives_are_named_although_no_backup_job_at_all_is_no_trouble(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    for archive in list_backups(config.state_dir / "backups"):
+        archive.unlink()
+    assert backup_view(config) == (["all backups are gone"], "bad")
+    (config.state_dir / "backups" / "created.json").unlink()
+    assert backup_view(config) == ([], "none")
+
+
+def test_a_failed_run_is_named_also_when_it_left_no_archive(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    target = config.state_dir / "backups"
+    record_created(target, "", False, 0, ("OSError",), now=NOW)  # the older, good archive is still there
+    assert backup_view(config) == ([watch.TEXTS["en"]["backup_bad"]], "bad")
+    for archive in list_backups(target):
+        archive.unlink()
+    assert backup_view(config) == ([watch.TEXTS["en"]["backup_bad"]], "bad")
+
+
+# --- a state disk that takes nothing any more ----------------------------------------------------------------------
+
+def full_state_disk(monkeypatch, config):
+    from personal_agent import statefiles
+
+    real = statefiles.write_private_json
+
+    def write(folder, name, data, **kw):
+        if folder == config.state_dir and name == watch.WATCH_FILE:
+            return False  # what the writer answers to ENOSPC
+        return real(folder, name, data, **kw)
+
+    monkeypatch.setattr(watch, "write_private_json", write)
+
+
+def test_a_full_state_disk_does_not_repeat_the_notice_every_round(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    notifier = FakeNotifier()
+    down = lambda url: False  # noqa: E731
+    with monkeypatch.context() as full:
+        full_state_disk(full, config)
+        assert run_check(config, now=NOW, notifier=notifier, fetch=down)[1]
+        beat(config.state_dir, now=NOW + 270)
+        assert run_check(config, now=NOW + 300, notifier=notifier, fetch=down) == (0, None)
+        assert len(notifier.sent) == 1 and not (config.state_dir / "watch.json").exists()
+        (mark,) = runtime.iterdir()
+        assert stat.S_IMODE(mark.stat().st_mode) == 0o600
+        other = make_config(tmp_path / "second")  # another instance of the same user has a mark of its own
+        healthy(tmp_path / "second", other)
+        assert run_check(other, now=NOW + 300, notifier=notifier, fetch=down)[1]
+    beat(config.state_dir, now=NOW + 570)
+    assert run_check(config, now=NOW + 600, notifier=notifier, fetch=lambda url: True)[1] == (
+        "Personal agent is fine again (was: local port; 10 min)")
+    assert (config.state_dir / "watch.json").exists() and not mark.exists()  # the regular file took over again
+
+
+def test_a_runtime_folder_open_to_others_is_not_used_and_the_notice_still_goes_out(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o777)
+    full_state_disk(monkeypatch, config)
+    notifier = FakeNotifier()
+    for second in (0, 60):
+        assert run_check(config, now=NOW + second, notifier=notifier, fetch=lambda url: False)[1]
+    assert len(notifier.sent) == 2 and list(runtime.iterdir()) == []
+
+
+# --- something on the port that does not speak HTTP ----------------------------------------------------------------
+
+def test_a_port_that_answers_garbage_is_silent_not_a_crash():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(1024)
+                peer.sendall(b"SSH-2.0-something\r\n")
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        assert watch.http_ok(f"http://127.0.0.1:{server.getsockname()[1]}/healthz", timeout_s=5) is False
+        thread.join(5)
+
+
+# --- one more name of a known kind of trouble ----------------------------------------------------------------------
+
+def test_a_further_stopped_thread_is_a_change_and_a_returned_one_is_not(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    ticked(config, {"rhythm-clock": (3 * 3600, 30), "mail-poll": (10, 300)})
+    notifier = FakeNotifier()
+    check = lambda now: run_check(config, now=now, notifier=notifier, fetch=lambda url: True)[1]  # noqa: E731
+    assert check(NOW).endswith("rhythm-clock 3 h")
+    ticked(config, {"mail-poll": (3 * 3600, 300)}, now=NOW + 300)
+    assert check(NOW + 300) == "Personal agent needs a look: background jobs stopped coming round: mail-poll 3 h, rhythm-clock 3 h"
+    assert check(NOW + 360) is None  # both are known now
+    ticked(config, {"mail-poll": (10, 300)}, now=NOW + 600)
+    assert check(NOW + 600) is None  # less trouble, still the same kind: the reminder covers it
+
+
+def test_a_mark_from_an_older_build_without_names_does_not_repeat_the_notice(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    aside(config, "proactive.json", NOW - 600)
+    (config.state_dir / "watch.json").write_text(
+        json.dumps({"version": 1, "bad": ["aside"], "since": int(NOW - 300), "sent": int(NOW - 300)}))
+    (config.state_dir / "watch.json").chmod(0o600)
+    assert run_check(config, now=NOW, notifier=FakeNotifier(), fetch=lambda url: True) == (0, None)
+
+
+def test_the_set_aside_settings_file_of_the_web_app_is_named(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    (config.state_dir / "web").mkdir()
+    (config.state_dir / "web" / f"settings.json.corrupt-{int(NOW - 600)}").write_text("{broken")
+    found = findings(config, now=NOW, fetch=lambda url: True)
+    assert [f.key for f in found] == ["aside"] and "settings.json (latest 10 min ago)" in found[0].text
+
+
+# --- saved settings that are not in use ----------------------------------------------------------------------------
+
+def test_dropped_settings_are_named_by_key_in_the_notice_and_on_the_system_screen(tmp_path):
+    config = make_config(tmp_path, settings_dropped=("PA_MAIL_DAYS", "PA_A", "PA_B", "PA_C", "PA_D"))
+    healthy(tmp_path, config)
+    notifier = FakeNotifier()
+    _, text = run_check(config, now=NOW, notifier=notifier, fetch=lambda url: True)
+    assert text == ("Personal agent needs a look: saved settings no longer pass the checks and are not in use: "
+                    "PA_MAIL_DAYS, PA_A, PA_B, PA_C +1")
+    assert watch.status(config, now=NOW)["settings"] == {
+        "state": "dropped", "dropped": ["PA_MAIL_DAYS", "PA_A", "PA_B", "PA_C", "PA_D"]}
+    fixed = make_config(tmp_path)
+    beat(fixed.state_dir, now=NOW + 270)
+    _, text = run_check(fixed, now=NOW + 300, notifier=notifier, fetch=lambda url: True)
+    assert text == "Personal agent is fine again (was: saved settings; 5 min)"
+    assert watch.status(fixed, now=NOW)["settings"] == {"state": "ok", "dropped": []}
+
+
+# --- daily jobs that were off for a while --------------------------------------------------------------------------
+
+def test_a_job_switched_on_again_gets_its_full_limit_instead_of_the_age_of_the_old_mark(tmp_path):
+    off, on = make_config(tmp_path), make_config(tmp_path, brief_time=(7, 45), rhythm_midday=(12, 0))
+    healthy(tmp_path, off)
+    mark_brief(on, NOW - 10 * 86400)
+    mark_rhythm(on, midday=NOW - 10 * 86400)
+    ticked(off, {"trash-clock": (10, 30)})
+    assert keys(off) == []
+    assert keys(on) == []  # saved in the app, but serve has not been restarted: its threads do not run yet
+    watch._TICKS.clear()  # serve starts again
+    ticked(on, {"morning-brief": (10, 30), "rhythm": (10, 30)})
+    assert keys(on) == []  # just switched on
+    later = NOW + 40 * 3600
+    create_backup(on.state_dir, tmp_path / "no-vault", now=later - 3600)
+    ticked(on, {"morning-brief": (10, 30), "rhythm": (10, 30)}, now=later)
+    assert keys(on, now=later) == ["brief", "rhythm"]  # and it never ran since
+
+
+def test_a_job_that_stopped_before_the_record_existed_is_still_named(tmp_path):
+    config = make_config(tmp_path, brief_time=(7, 45))
+    healthy(tmp_path, config)
+    mark_brief(config, NOW - 40 * 3600)
+    ticked(config, {"morning-brief": (10, 30)})
+    assert keys(config) == ["brief"] and keys(config) == ["brief"]
