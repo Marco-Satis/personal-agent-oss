@@ -62,6 +62,41 @@ def test_a_smaller_total_means_a_new_process(tmp_path):
     assert "spend today $0.40" in g.describe()
 
 
+def test_a_new_conversation_counts_from_zero(tmp_path):
+    """The same session object goes on with another conversation id: its total starts again, also when it is larger."""
+    g = guard(tmp_path)
+    s = Session()
+    for number, total in enumerate((0.05, 0.05, 0.06, 0.04)):
+        s.session_id = f"conversation-{number}"
+        g.record_cost(s, total)
+    assert "spend today $0.20" in g.describe()
+
+
+def test_a_resumed_conversation_books_only_what_is_new(tmp_path):
+    """Claude Code goes on counting after a clean stop and --resume; the id stays the same."""
+    g = guard(tmp_path)
+    s = Session()
+    s.session_id = "conversation"
+    for total in (0.05, 0.10, 0.15):
+        s.running = False  # closed after the idle time, resumed by the next turn
+        g.record_cost(s, total)
+    assert "spend today $0.15" in g.describe()
+
+
+def test_after_a_dead_process_the_total_is_counted_from_zero(tmp_path):
+    g = SpendGuard(3.0, 40.0, tmp_path, clock=Clock(DAY1), aborted_usd=0.01)
+    s = Session()
+    s.session_id, s.running = "conversation", True
+    g.record_cost(s, 0.05)
+    g.record_aborted(s, "no cost reported")  # the process lives: its total goes on
+    g.record_cost(s, 0.10)
+    assert "spend today $0.11" in g.describe()
+    s.running = False
+    g.record_aborted(s, "BridgeError")  # the process died: the next total starts again
+    g.record_cost(s, 0.20)
+    assert "spend today $0.32" in g.describe()
+
+
 @pytest.mark.parametrize("value", [None, "1.0", float("nan"), float("inf"), -1.0, True])
 def test_invalid_costs_are_ignored(tmp_path, value):
     g = guard(tmp_path)
@@ -116,6 +151,48 @@ def test_a_corrupt_ledger_refuses_until_it_is_moved_away(tmp_path):
     assert not check.ok and "spend.json" in check.reason and "moved away" in check.reason
     (tmp_path / LEDGER_FILE).rename(tmp_path / "spend.json.broken")
     assert guard(tmp_path).check().ok
+
+
+@pytest.mark.parametrize("key", ["day_usd", "month_usd"])
+@pytest.mark.parametrize("value", ["2.90", None, -1, True, float("nan")])
+def test_a_ledger_with_an_invalid_amount_refuses_like_an_unreadable_one(tmp_path, key, value):
+    g = guard(tmp_path)
+    g.record_cost(Session(), 1.0)
+    data = json.loads((tmp_path / LEDGER_FILE).read_text())
+    data[key] = value
+    (tmp_path / LEDGER_FILE).write_text(json.dumps(data))
+    before = (tmp_path / LEDGER_FILE).read_text()
+    check = guard(tmp_path).check()
+    assert not check.ok and "spend.json" in check.reason
+    g.record_cost(Session(), 1.0)
+    assert (tmp_path / LEDGER_FILE).read_text() == before  # and it is not overwritten
+
+
+def test_an_invalid_amount_of_a_past_month_does_not_matter(tmp_path):
+    g = guard(tmp_path)
+    g.record_cost(Session(), 1.0)
+    data = json.loads((tmp_path / LEDGER_FILE).read_text())
+    data.update(day_usd="x", month_usd="x")
+    (tmp_path / LEDGER_FILE).write_text(json.dumps(data))
+    assert guard(tmp_path, clock=Clock(NEXT_MONTH)).check().ok
+
+
+def test_a_lock_that_cannot_be_opened_keeps_the_answer_and_stops_paid_turns(tmp_path):
+    (tmp_path / "spend.lock").mkdir()  # os.open fails, as with a wrong owner or a full disk
+    g = guard(tmp_path)
+    assert guarded_send(Session(totals=[0.2]), "question", g).text == "ok"
+    check = g.check()
+    assert not check.ok and "could not be saved" in check.reason
+
+
+def test_a_lock_that_fails_while_a_notice_is_reopened_does_not_break_the_turn(tmp_path):
+    def notice(percent, ledger):
+        (tmp_path / "spend.lock").unlink()
+        (tmp_path / "spend.lock").mkdir()
+        return False
+
+    g = guard(tmp_path, day=100.0, month=10.0, on_threshold=notice)
+    assert g.record_cost(Session(), 6.0) is True
 
 
 def test_thresholds_fire_once_per_month(tmp_path):
