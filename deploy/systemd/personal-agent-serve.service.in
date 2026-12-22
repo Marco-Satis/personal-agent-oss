@@ -1,14 +1,16 @@
 # personal-agent serve for ONE instance (systemd user unit, template with placeholders in at-signs, no values inside).
 # Render: sed -e "s|@INSTANCE@|NAME|g" ... FILE.in > ~/.config/systemd/user/personal-agent-ROLE-NAME.service (README, "Several instances").
 #   @INSTANCE@   instance name, 1-24 chars a-z 0-9 -  (becomes PA_INSTANCE and the unit name suffix)
-#   @REPO@       absolute path of the checkout
+#   @REPO@       absolute path of the checkout; the units start the Python of its virtual environment (.venv)
 #   @STATE_DIR@  absolute path of THIS instance's state folder (PA_STATE_DIR; serve refuses to start without it)
 #   @ENV_FILE@   absolute path of this instance's 0600 environment file (secrets and PA_* values live there only)
 #   @PORT@       local API port (PA_PORT, loopback), @WEB_PORT@ web app port (PA_WEB_PORT): unique per instance
+# The environment file wins over the Environment= lines below. Keep PA_INSTANCE, PA_STATE_DIR, PA_PORT and PA_WEB_PORT
+# out of it: a file copied from another instance would point this unit at the other instance without a message.
+# A user unit has a short PATH without ~/.local/bin: set PA_CLAUDE_BIN to the absolute path of claude in that file.
+# A user unit cannot wait for the network (network-online.target belongs to the system manager): Restart= covers it.
 [Unit]
 Description=Personal Agent (serve) - instance @INSTANCE@
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
@@ -19,7 +21,7 @@ Environment=PA_STATE_DIR=@STATE_DIR@
 Environment=PA_PORT=@PORT@
 Environment=PA_WEB_PORT=@WEB_PORT@
 EnvironmentFile=@ENV_FILE@
-ExecStart=/usr/bin/python3 -m personal_agent serve
+ExecStart=@REPO@/.venv/bin/python3 -m personal_agent serve
 Restart=on-failure
 RestartSec=30
 PrivateTmp=yes

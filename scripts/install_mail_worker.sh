@@ -5,7 +5,8 @@
 # needs sudo. Run it from the repository with sudo, from your own user (SUDO_USER is the user that may connect):
 #
 #   sudo scripts/install_mail_worker.sh install       system user, directories, root-owned copy, systemd units
-#   sudo scripts/install_mail_worker.sh config FILE   copy the mail config to /etc (FILE stays until you delete it)
+#   sudo scripts/install_mail_worker.sh config FILE   check the mail config and copy it to /etc (FILE stays until you
+#                                                     delete it, the version before is kept as pa_mail.json.old)
 #   sudo scripts/install_mail_worker.sh set-code      set up the send code (TOTP) in your authenticator app
 #   sudo scripts/install_mail_worker.sh unlock        allow sending again after too many wrong send codes (else after 24 h)
 #   sudo scripts/install_mail_worker.sh check         show what is in place, change nothing
@@ -13,9 +14,10 @@
 #   scripts/install_mail_worker.sh names              print every name and path this run would use (no root needed)
 #
 # A further instance on the same host (PA_INSTANCE=<name> for its serve) gets its own user, directories, socket
-# and units: put `--instance NAME` (or the variable PA_INSTANCE) before the command. Without it everything is as
-# before. The names come from the instance name only (pa-mail-NAME, /etc/personal-agent-NAME, ...), this script
-# never touches the units, files or user of another instance.
+# and units: put `--instance NAME` before every command. Do not rely on a PA_INSTANCE of your shell: sudo drops it,
+# and the command would act on the first instance. Every command prints the instance it acts on. Without --instance
+# everything is as before. The names come from the instance name only (pa-mail-NAME, /etc/personal-agent-NAME, ...),
+# this script never touches the units, files or user of another instance.
 #
 #   sudo scripts/install_mail_worker.sh --instance studio install
 #
@@ -200,14 +202,38 @@ cmd_install() {
     echo "installed the mail worker from commit $commit to $PKG; $SOCKET_UNIT listens on $SOCKET for $CALLER"
 }
 
+check_config() {
+    # Judged by the parser of the installed, root-owned copy: what it refuses, the worker would refuse on every
+    # call. Its messages name keys, never values.
+    "$PY" -I -S -B -c '
+import sys
+sys.path.append(sys.argv[1])
+from personal_agent.mailconfig import MailConfigError, parse_connector_config
+try:
+    with open(sys.argv[2], "rb") as handle:
+        parse_connector_config(handle.read())
+except (MailConfigError, OSError) as exc:
+    sys.exit(f"install_mail_worker: {exc}")
+' "$OPT" "$1"
+}
+
 cmd_config() {
     need_root
     need_user
     file="${1:-}"
     [ -n "$file" ] || die "usage: config FILE"
     [ -f "$file" ] && [ ! -L "$file" ] || die "$file is not a regular file"
+    [ -f "$PKG/mailconfig.py" ] || die "run install first"
     install -d -o root -g root -m 0755 "$ETC"
     install -o "$WORKER_USER" -g "$WORKER_USER" -m 0600 "$file" "$ETC/pa_mail.json.new"
+    if ! check_config "$ETC/pa_mail.json.new"; then  # the copy is checked, so nothing can change in between
+        rm -f "$ETC/pa_mail.json.new"
+        die "$file was not copied, the mail config in use is unchanged"
+    fi
+    if [ -f "$ETC/pa_mail.json" ]; then
+        install -o "$WORKER_USER" -g "$WORKER_USER" -m 0600 "$ETC/pa_mail.json" "$ETC/pa_mail.json.old"
+        echo "kept the version before as $ETC/pa_mail.json.old; it holds passwords too, delete it once mail works"
+    fi
     mv "$ETC/pa_mail.json.new" "$ETC/pa_mail.json"
     echo "copied to $ETC/pa_mail.json (owner $WORKER_USER, 0600); delete $file yourself once mail works"
 }
@@ -249,9 +275,10 @@ cmd_check() {
     if [ -S "$SOCKET" ]; then echo "ok    $(ls -l "$SOCKET" | awk '{print $1, $3, $4}') $SOCKET"; else echo "MISS  $SOCKET"; status=1; fi
     if [ -e "$OLD_SUDOERS" ]; then echo "OLD   $OLD_SUDOERS is left from the sudo version: run install"; status=1; fi
     if [ "$status" -eq 0 ] && [ -n "$CALLER" ] && [ "$CALLER" != root ]; then
-        # one describe over the socket, as the user that may connect: account names and switches, no password
+        # one describe over the socket, as the user that may connect: account names and switches, no password.
+        # An answer without "ok": true (a broken mail config, for example) is a failed check.
         sudo -u "$CALLER" "$PY" -I -S -c '
-import socket, sys
+import json, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(30)
 s.connect(sys.argv[1])
@@ -264,7 +291,12 @@ while True:
         break
     out += chunk
 print(out.decode("ascii", "replace") or "no answer from the worker")
-' "$SOCKET" || status=1
+try:
+    answer = json.loads(out)
+except ValueError:
+    answer = None
+sys.exit(0 if isinstance(answer, dict) and answer.get("ok") is True else 1)
+' "$SOCKET" || { echo "FAIL  the worker did not answer with ok"; status=1; }
     fi
     return "$status"
 }
@@ -284,6 +316,10 @@ cmd_names() {
     done
 }
 
+case "${1:-}" in
+    install|config|set-code|unlock|check|remove)
+        echo "instance: ${INSTANCE:-the first one (no --instance given)}, user $WORKER_USER, config in $ETC" ;;
+esac
 case "${1:-}" in
     names) cmd_names ;;
     install) cmd_install ;;
