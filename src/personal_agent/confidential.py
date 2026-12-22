@@ -50,7 +50,7 @@ MAX_TEXT = 8000
 MIN_TTL_MIN = 10
 MAX_TTL_MIN = 1440
 DEFAULT_TTL_MIN = 720
-MAX_NOTES = 50              # the oldest note falls out when a new one arrives
+MAX_NOTES = 50              # unread notes at once; a further one is refused (429), none is pushed out
 RATE_LIMIT = 30             # accepted notes ...
 RATE_WINDOW_S = 60 * 60     # ... per rolling hour
 # A valid note in the worst case: 8150 characters outside the BMP, each sent as a 12-byte
@@ -244,7 +244,7 @@ class Note:
 
 
 class NoteStore:
-    """Confidential notes in memory only: at most MAX_NOTES, the oldest falls out first.
+    """Confidential notes in memory only: at most MAX_NOTES, a further one is refused.
 
     Expired notes are removed on access. Log lines carry an id prefix, the level and the
     length, never the title, the area or the text.
@@ -305,7 +305,7 @@ class NoteStore:
     # --- API ---
 
     def add(self, title: str, level: str, area: str, text: str, ttl_min: int = DEFAULT_TTL_MIN) -> Note | None:
-        """Store a note; None when more than RATE_LIMIT arrived in the last hour."""
+        """Store a note; None (429) after RATE_LIMIT notes in an hour or while MAX_NOTES unread ones wait."""
         now = self.clock()
         with self._lock:
             self._prune(now)

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import shlex
+import socket
 import stat
 import sys
 import threading
@@ -343,6 +344,56 @@ def test_three_wrong_pins_deny():
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", APIN) == "invalid"
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_the_lockout_works_again_after_the_first_one_expired(tmp_path, restart):
+    clock = Clock()
+    lockout = remote.PinLockout(tmp_path, clock=clock)
+    for _ in range(2):  # the second round starts after the first lock ran out
+        for _ in range(remote.MAX_WRONG_PINS_PER_DAY):
+            assert not lockout.disabled()
+            lockout.record_wrong()
+        assert lockout.disabled()
+        clock.now += remote.PIN_LOCK_KEEP_S - 1
+        assert lockout.disabled()
+        clock.now += 1
+        assert not lockout.disabled()
+        if restart:
+            lockout = remote.PinLockout(tmp_path, clock=clock)
+
+
+def test_the_lockout_also_returns_for_wrong_authenticator_codes(tmp_path):
+    clock, tried = Clock(), []
+    inbox = ApprovalInbox(FakeNotifier(), PUBLIC, clock=clock, state_dir=tmp_path,
+                          code_check=lambda code: tried.append(code) or "pin_wrong")
+    for _ in range(2):
+        tried.clear()
+        for _ in range(4):
+            entry = inbox.register("mcp__mail__send", 3, SUMMARY, 120)
+            for _ in range(3 if entry is not None else 0):
+                inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "", "246813")
+        assert len(tried) == remote.MAX_WRONG_PINS_PER_DAY and inbox.lockout.disabled()
+        clock.now += remote.PIN_LOCK_KEEP_S
+
+
+def test_a_request_decided_during_the_notice_is_not_announced_as_new():
+    inbox, notifier, _ = make_inbox()
+    events = []
+    inbox.listeners.append(lambda event, entry: events.append(event))
+
+    class Slow(FakeNotifier):
+        def post(self, text):  # the person is faster than the webhook answers
+            [entry] = inbox.pending()
+            assert inbox.resolve(entry.id, entry.csrf, "deny") == "ok"
+            return super().post(text)
+
+    inbox.notifier = Slow()
+    entry = inbox.register("Write", 2, SUMMARY, 120)
+    assert entry.state == "denied" and "new" not in events
+    inbox.notifier = notifier
+    inbox.register("Write", 2, SUMMARY, 120)
+    assert events[-1] == "new"
+
+
 def test_expiry_denies_and_late_click_is_invalid():
     inbox, _, clock = make_inbox()
     entry = inbox.register("Write", 2, SUMMARY, 60)
@@ -519,6 +570,26 @@ def test_level3_wrong_pin_three_times_denies(served):
     assert state_of(served, approval_id) == (200, "denied")
 
 
+def test_level3_page_says_that_the_lockout_denied_it(served):
+    approval_id = register(served, level=3, tool="mcp__mail__send_message")
+    url = f"{served.base}/approve/{approval_id}"
+    csrf = csrf_of(http("GET", url)[2])
+    for _ in range(remote.MAX_WRONG_PINS_PER_DAY):  # wrong entries for other requests
+        served.inbox.lockout.record_wrong()
+    code, _, page = http("POST", url, form(csrf=csrf, decision="allow", confirm="confirm", pin=APIN), FORM)
+    assert code == 403 and "24 hours" in page and "--clear-lock" in page and "expired or already used" not in page
+    assert state_of(served, approval_id) == (200, "denied")
+
+
+def test_a_second_tap_during_the_code_check_says_so(served, monkeypatch):
+    approval_id = register(served)
+    url = f"{served.base}/approve/{approval_id}"
+    csrf = csrf_of(http("GET", url)[2])
+    monkeypatch.setattr(served.inbox, "resolve", lambda *a, **k: "checking")
+    code, _, page = http("POST", url, form(csrf=csrf, decision="allow"), FORM)
+    assert code == 409 and "still being checked" in page
+
+
 def test_level3_deny_needs_no_confirmation(served):
     approval_id = register(served, level=3, tool="mcp__mail__send_message")
     url = f"{served.base}/approve/{approval_id}"
@@ -553,6 +624,46 @@ def test_cancel_endpoint(served):
     assert state_of(served, approval_id) == (200, "expired")
     assert http("POST", f"{served.base}/internal/approvals/{'z' * 32}/cancel", b"{}", bearer())[0] == 404
     assert state_of(served, "z" * 32)[0] == 404
+
+
+def raw(served, data):
+    host, port = served.base.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=10) as s:
+        s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+        return b"".join(iter(lambda: s.recv(65536), b"")).decode("latin-1")
+
+
+@pytest.mark.parametrize("line,status", [
+    (b"nonsense\r\n\r\n", "400"),
+    (b"GET /approve/" + b"s" * 70_000 + b" HTTP/1.1\r\n\r\n", "414"),
+    (b"GET /approve/ssss HTTP/9.9\r\n\r\n", "505"),
+])
+def test_a_broken_request_line_gets_its_error_answer(served, caplog, capfd, line, status):
+    caplog.set_level(logging.DEBUG, logger="personal_agent.server")
+    answer = raw(served, line)
+    assert status in answer
+    assert "ssss" not in caplog.text and "Traceback" not in capfd.readouterr().err
+    assert "connection failed" not in caplog.text
+
+
+def test_a_failed_connection_logs_only_the_type(served, monkeypatch, caplog, capfd):
+    def boom(self):
+        raise ValueError("secret-in-the-message")
+
+    monkeypatch.setattr(Handler, "do_GET", boom)
+    raw(served, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    deadline = time.monotonic() + 5
+    while "connection failed" not in caplog.text and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "connection failed: ValueError" in caplog.text and "secret-in-the-message" not in caplog.text
+    assert capfd.readouterr().err == ""
+
+
+@pytest.mark.parametrize("path", ["/escalate", "/internal/approvals", "/internal/mail-send"])
+def test_deeply_nested_json_is_a_bad_request(served, path):
+    code, _, body = http("POST", served.base + path, b"[" * 5000, bearer())
+    assert code == 400 and "error" in json.loads(body)
 
 
 def test_handler_has_a_socket_timeout():
@@ -888,6 +999,30 @@ def test_escalate_ignores_http_proxy(served, monkeypatch, capsys):
     monkeypatch.setenv("PA_BIND_HOST", "0.0.0.0")  # mapped to loopback for the local call
     assert main(["escalate", "k", "info only", "--severity", "info"]) == 0
     assert '"called": false' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"])
+def test_escalate_explains_a_dropped_answer(monkeypatch, tmp_path, capsys, answer):
+    from personal_agent.cli import main
+
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def drop():
+        conn, _ = listener.accept()
+        conn.recv(65536)
+        conn.sendall(answer)
+        conn.close()
+
+    thread = threading.Thread(target=drop, daemon=True)
+    thread.start()
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("PA_API_TOKEN", TOKEN)
+    monkeypatch.setenv("PA_PORT", str(listener.getsockname()[1]))
+    assert main(["escalate", "k", "info only", "--severity", "info"]) == 1
+    thread.join(5)
+    listener.close()
+    err = capsys.readouterr().err
+    assert "could not reach the agent: " in err and err.strip()[-1] != ":"
 
 
 def test_local_opener_has_no_proxy():

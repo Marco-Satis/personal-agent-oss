@@ -94,6 +94,8 @@ TEXTS = {
         "approved": "Approved. You can close this page.",
         "denied": "Denied. You can close this page.",
         "locked": "Too many wrong entries. The request was denied.",
+        "pin_disabled": "Level-3 approvals away from the terminal are locked for up to 24 hours after too many wrong entries. The request was denied. On the server, `personal-agent telegram status --clear-lock` opens them at once.",
+        "checking": "The code from your first tap is still being checked, so this second tap did nothing. If the request is still open in a few seconds, open the link again.",
         "invalid": "This approval link is unknown, expired or already used.",
         "rejected": "Request rejected.",
     },
@@ -118,6 +120,8 @@ TEXTS = {
         "approved": "Erlaubt. Die Seite kann geschlossen werden.",
         "denied": "Abgelehnt. Die Seite kann geschlossen werden.",
         "locked": "Zu viele falsche Eingaben. Die Anfrage wurde abgelehnt.",
+        "pin_disabled": "Freigaben der Stufe 3 außerhalb des Terminals sind nach zu vielen falschen Eingaben bis zu 24 Stunden gesperrt. Die Anfrage wurde abgelehnt. Sofort öffnet sie `personal-agent telegram status --clear-lock` auf dem Server.",
+        "checking": "Der Code vom ersten Tippen wird noch geprüft, das zweite Tippen hat nichts ausgelöst. Ist die Anfrage in ein paar Sekunden noch offen, den Link neu öffnen.",
         "invalid": "Dieser Freigabe-Link ist unbekannt, abgelaufen oder schon benutzt.",
         "rejected": "Anfrage abgewiesen.",
     },
@@ -366,8 +370,9 @@ class PinLockout:
             if lockout:
                 self._locks = [t for t in self._locks if now - t < PIN_LOCK_KEEP_S][-49:] + [now]
             recent_locks = sum(1 for t in self._locks if now - t < PIN_LOCK_WINDOW_S)
-            if self._disabled_at is None and (len(self._wrong) >= MAX_WRONG_PINS_PER_DAY
-                                              or recent_locks > MAX_PIN_LOCKS_PER_HOUR):
+            # An expired lock keeps its timestamp, so ask whether it still holds, not whether one was ever set.
+            if not self._disabled_now(now) and (len(self._wrong) >= MAX_WRONG_PINS_PER_DAY
+                                                or recent_locks > MAX_PIN_LOCKS_PER_HOUR):
                 self._disabled_at = now
                 log.warning("level-3 remote approvals disabled: too many wrong PINs")
             self._save()
@@ -635,7 +640,10 @@ class ApprovalInbox:
             return None
         log.info("approval %s level %s pending, %s sent", entry.id[:6], entry.level,
                  f"{via} notice" if via in PAGE_ROUTES else "prompt")
-        self._emit("new", entry)
+        with self._lock:  # the notice took seconds: a request decided meanwhile is not announced as new any more
+            still_open = entry.state == "pending"
+        if still_open:
+            self._emit("new", entry)
         self._drain()
         return entry
 
@@ -667,7 +675,9 @@ class ApprovalInbox:
     def resolve(self, approval_id: str, csrf: str, decision: str, confirm: str = "", pin: str = "",
                 send_pin: str = "") -> str:
         """ok | invalid | bad_csrf | bad_request | need_confirm | need_send_pin | need_code | bad_pin | bad_code |
-        used_code | locked | code_locked | code_unavailable. send_pin carries the authenticator code for both."""
+        used_code | locked | pin_disabled | checking | code_locked | code_unavailable. send_pin carries the
+        authenticator code for both. pin_disabled: the lockout denied the request, whatever was typed. checking:
+        a second tap while the first one's code is still being checked; it changes nothing."""
         with self._lock:
             outcome = self._resolve(approval_id, csrf, decision, confirm, pin, send_pin)
         if outcome == "check_code":
@@ -687,7 +697,8 @@ class ApprovalInbox:
 
     def decide(self, approval_id: str, decision: str, *, person: str, role: str, owners: int,
                confirmed: bool = False, acting_for: str | None = None) -> str:
-        """A decision from the signed-in app (L1-5). ok | invalid | bad_request | forbidden | need_confirm | four_eyes.
+        """A decision from the signed-in app (L1-5). ok | invalid | bad_request | forbidden | need_confirm |
+        four_eyes | pin_disabled (level 3 is locked after too many wrong entries; the request is denied).
 
         Level 2: any role that may approve level 2 (an employee only for their own request).
         Level 3: an owner with a fresh second factor (`confirmed`) instead of the PIN, and with more
@@ -728,7 +739,7 @@ class ApprovalInbox:
                 return "four_eyes"
             if self.lockout.disabled():
                 self._finish(entry, "denied")
-                return "invalid"
+                return "pin_disabled"
         elif not allowed(role, "approve.level2", own=initiator == person):
             return "forbidden"
         entry.decided_by = person
@@ -796,7 +807,7 @@ class ApprovalInbox:
 
     def ask_send_pin(self, tool_name: str, summary: str, timeout_s: int, *, origin: str = "mail") -> str | None:
         """A level-3 approval whose one-time page also asks for the send code; serve then sends the mail
-        itself, so the PIN never leaves this process except on the mail worker's stdin. The PIN after an
+        itself, so the code never leaves this process except on the mail worker's stdin. The code after an
         approval, None for every other ending (denied, expired, no channel); the entry never outlives the call."""
         entry = self.register(tool_name, Level.DANGER, summary, timeout_s, via=self.page_route(), origin=origin,
                               send_pin=True)
@@ -839,14 +850,14 @@ class ApprovalInbox:
                 return "need_send_pin" if entry.send_pin else "need_code"
             if self.lockout.disabled():
                 self._finish(entry, "denied")
-                return "invalid"
+                return "pin_disabled"
             if entry.send_pin:
                 # Sending needs the send code only: the mail worker checks it and locks after five wrong ones.
                 # A fixed PIN next to it adds nothing (MB554).
                 entry.secret = send_pin.strip()
             elif entry.code:
                 if entry.checking:
-                    return "invalid"  # like a second tap after the decision
+                    return "checking"
                 entry.checking = True
                 return "check_code"
             elif not self._pin or not hmac.compare_digest(pin.strip().encode("utf-8"), self._pin.encode("utf-8")):

@@ -14,6 +14,7 @@ import pytest
 from fake_telegram import OWNER
 from personal_agent import remote
 from personal_agent.approval import ApprovalRequest, Level
+from personal_agent.cli import main
 from personal_agent.config import ConfigError
 from personal_agent.remote import ApprovalInbox, RemoteChannel
 from personal_agent.server import make_server
@@ -278,6 +279,23 @@ def test_clear_lock_reaches_a_running_serve(tmp_path):
     for _ in range(remote.MAX_WRONG_PINS_PER_DAY):
         other.record_wrong()
     assert serve_lockout.disabled()
+
+
+def test_clear_lock_works_without_a_bot_token(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("PA_TELEGRAM_TOKEN", raising=False)
+    (tmp_path / "state").mkdir()
+    lockout = remote.PinLockout(tmp_path / "state")
+    for _ in range(remote.MAX_WRONG_PINS_PER_DAY):
+        lockout.record_wrong()
+    assert main(["telegram", "status"]) == 2  # shows the counter, changes nothing
+    out = capsys.readouterr()
+    assert "wrong approval PINs (24 h): 6 · level-3 remote approvals disabled" in out.out
+    assert "PA_TELEGRAM_TOKEN" in out.err and lockout.disabled()
+    assert main(["telegram", "status", "--clear-lock"]) == 0
+    assert "PIN lockouts cleared" in capsys.readouterr().out and not lockout.disabled()
+    assert main(["telegram", "unpair"]) == 2 and capsys.readouterr().out == ""
 
 
 def test_pressing_approve_again_never_extends_the_pin_wait():

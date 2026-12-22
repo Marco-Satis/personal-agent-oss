@@ -216,6 +216,12 @@ def request(url, data=None, headers=None, method="POST"):
         return e.code, json.loads(e.read().decode())
 
 
+def test_deeply_nested_json_is_a_bad_request(server):
+    base, token, _ = server
+    headers = {**IDENTITY, "Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    assert request(f"{base}/chat", b"[" * 5000, headers) == (400, {"error": "invalid JSON"})
+
+
 def test_chat_over_http(server):
     base, token, _ = server
     headers = {**IDENTITY, "Authorization": f"Bearer {token}", "Content-Type": "application/json"}

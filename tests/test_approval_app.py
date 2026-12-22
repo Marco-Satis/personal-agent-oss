@@ -113,5 +113,5 @@ def test_bad_decisions_and_expired_entries(inbox):
 def test_level_3_stays_closed_after_the_pin_lockout(inbox):
     e = entry(inbox, 3)
     inbox.lockout.disabled = lambda: True  # level-3 remote approvals switched off after PIN lockouts
-    assert inbox.decide(e.id, "allow", person="marco", role="owner", owners=1, confirmed=True) == "invalid"
+    assert inbox.decide(e.id, "allow", person="marco", role="owner", owners=1, confirmed=True) == "pin_disabled"
     assert e.state == "denied"

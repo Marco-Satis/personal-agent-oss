@@ -620,6 +620,17 @@ def test_wrong_token_and_missing_socket_deny(running, tmp_path):
     assert ask_broker("", "", "Write", data, tid, 5)["behavior"] == "deny"
 
 
+def test_the_right_token_from_another_user_is_unauthorized(running, monkeypatch):
+    broker, channel, _ = running
+    data = {"file_path": "a.md", "content": "x"}
+    tid = announce(broker, "Write", data)
+    with monkeypatch.context() as patch:
+        patch.setattr(approval, "_peer_is_us", lambda conn: False)
+        verdict = ask_broker(str(broker.socket_path), broker.token, "Write", data, tid, 5)
+    assert verdict == {"behavior": "deny", "message": "unauthorized"} and channel.calls == []
+    assert ask_broker(str(broker.socket_path), broker.token, "Write", data, tid, 5)["behavior"] == "allow"
+
+
 def test_silent_broker_denies(tmp_path):
     path = str(tmp_path / "silent")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
