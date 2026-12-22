@@ -5,22 +5,24 @@ helpers of test_web_files. Nothing here touches the real home folder, the networ
 """
 
 import ast
+import errno
 import inspect
 import json
 import os
 import threading
+import time
 import unicodedata
 
 import pytest
 from test_web_auth import call, fast_scrypt  # noqa: F401 - fast_scrypt is an autouse fixture
 from test_web_files import app, clean_env, enter_root  # noqa: F401 - fixtures
 
-from personal_agent import fileorganize, files, filejournal
+from personal_agent import filejournal, fileorganize, files, fileupload
 from personal_agent.audit import AUDIT_FILE, read_audit
 from personal_agent.filecatalog import FileService
 from personal_agent.fileorganize import Organizer
-from personal_agent.files import (Conflict, InvalidName, LimitError, NotFound, NotUndoable, Precondition,
-                                  QuotaError, RootError)
+from personal_agent.files import (Conflict, InvalidName, LimitError, NotFound, NotUndoable, OpError,
+                                  Precondition, QuotaError, RootError)
 from personal_agent.web import auth
 from personal_agent.web.auth import RateLimit
 
@@ -410,6 +412,45 @@ def test_copy_limits_size_quota_and_free_space(svc, rec, org, tree, monkeypatch)
     assert "k.txt" not in os.listdir(rec.root.path)
 
 
+def test_a_copy_gets_its_name_only_when_it_is_complete(svc, rec, org, tree, monkeypatch):
+    """A crash at any moment of the copy leaves nothing under the final name, only a leftover in incoming/."""
+    item = find(svc, rec, "a.txt")
+    inc = os.path.join(rec.root.path, files.APP_DIR, fileupload.INCOMING_DIR)
+    real, seen = files.fdtree.write_all, []
+
+    def crash(fd, data):
+        real(fd, data)
+        seen.append((os.path.exists(os.path.join(rec.root.path, "k.txt")), len(os.listdir(inc))))
+
+    monkeypatch.setattr(files.fdtree, "write_all", crash)
+    monkeypatch.setattr(fileupload, "commit", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(fileupload.Incoming, "close", lambda self: None)       # a killed process cleans nothing up
+    with pytest.raises(KeyboardInterrupt):
+        org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
+    assert seen and seen[0] == (False, 1)
+    assert not os.path.exists(os.path.join(rec.root.path, "k.txt"))
+    monkeypatch.undo()
+    assert fileupload.leftover_bytes(rec.root, now=time.time() + fileupload.TEMP_MAX_AGE_S + 5) == 0
+    assert os.listdir(inc) == []                                               # the leftover is swept later
+    out = org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
+    assert out["name"] == "k.txt" and os.stat(os.path.join(rec.root.path, "k.txt")).st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("code, error", [(errno.ENOSPC, QuotaError), (errno.EDQUOT, QuotaError), (errno.EIO, OpError)])
+def test_a_failed_write_of_a_copy_is_a_clear_refusal(svc, rec, org, tree, monkeypatch, code, error):
+    item = find(svc, rec, "a.txt")
+
+    def broken(fd, data):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(files.fdtree, "write_all", broken)
+    with pytest.raises(error):
+        org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
+    monkeypatch.undo()
+    assert not os.path.exists(os.path.join(rec.root.path, "k.txt"))
+    assert os.listdir(os.path.join(rec.root.path, files.APP_DIR, fileupload.INCOMING_DIR)) == []
+
+
 def test_a_source_that_changes_while_copying_leaves_no_half_copy(svc, rec, org, tree, monkeypatch):
     item = find(svc, rec, "a.txt")
     real = files.fdtree.write_all
@@ -766,9 +807,9 @@ def test_the_new_modules_import_no_web_or_network():
 
 
 def test_nothing_in_the_ordering_code_deletes_a_file():
-    """The only unlink calls: the unfinished own copy (files.copy_file) and the old name of a moved inode."""
+    """The only unlink calls: the new name of a move that caught a foreign inode and the old name of a moved one."""
     source = inspect.getsource(files)
-    assert source.count("os.unlink(") == 3 and "os.remove(" not in source and "rmdir(" not in source
+    assert source.count("os.unlink(") == 2 and "os.remove(" not in source and "rmdir(" not in source
     for module in (fileorganize, filejournal):
         text = inspect.getsource(module)
         assert "unlink(" not in text and "os.remove(" not in text and "rmtree" not in text

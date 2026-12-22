@@ -18,11 +18,12 @@ Rules the code enforces (not a prompt):
   appears in the last instant is a Conflict as well, never an overwrite.
 * The only thing this module ever removes is an unfinished temporary file of its own in `incoming/`,
   found by its inode (own discard after a failed upload, and the sweep of leftovers older than an hour).
+* A copy inside the root (`copy_file`) takes the same way: a crash leaves a leftover in `incoming/`, never
+  half a file under the final name.
 """
 
 from __future__ import annotations
 
-import errno
 import logging
 import os
 import secrets
@@ -32,7 +33,8 @@ from typing import Callable
 
 from . import fdtree, files
 from .filejournal import _open_app_dir
-from .files import Conflict, FilesError, LimitError, OpError, QuotaError, Root, RootError, StaleError
+from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, OpError, QuotaError, Root, RootError,
+                    StaleError)
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ TEMP_PREFIX = "up-"
 TEMP_MAX_AGE_S = 3600                        # an unfinished temporary file older than this is a leftover
 SWEEP_LOOK_AT = 200                          # names looked at per sweep
 CHUNK = 64 * 1024
+COPY_CHUNK = 256 * 1024
 HEAD_BYTES = 8192                            # the start of the file the type check looks at
 MAX_SECONDS = 900                            # one upload may take this long, whatever the speed
 MIN_RATE_BYTES_S = 10 * 1024                 # slower than this over a whole window is a stalled sender (it holds a slot)
@@ -143,8 +146,9 @@ def leftover_bytes(root: Root, now: float | None = None) -> int:
 
     An upload is over after MAX_SECONDS at the latest (and every write moves the modification time), so a
     temporary file of ours whose last change is older than that is a leftover (a crash, a killed
-    process). It still fills the disk, so the quota counts it until the sweep removes it. Files that
-    are younger count as zero: a running upload is judged against the quota by its announced length.
+    process). It still fills the disk, so the quota counts it until the sweep removes it. The sweep runs
+    here first: leftovers that fill the quota would otherwise block the very upload that sweeps them.
+    Files that are younger count as zero: a running upload is judged against the quota by its announced length.
     """
     moment = time.time() if now is None else now
     try:
@@ -158,6 +162,7 @@ def leftover_bytes(root: Root, now: float | None = None) -> int:
     finally:
         os.close(root_fd)
     try:
+        sweep_incoming(inc_fd, moment)
         total = 0
         try:
             names = os.listdir(inc_fd)
@@ -203,11 +208,12 @@ class Incoming:
 # --- before the first byte ---------------------------------------------------------------------
 
 
-def _open_target(root: Root, parent_parts: tuple[str, ...], name: str, size: int, room: int | None) -> tuple[int, str]:
+def _open_target(root: Root, parent_parts: tuple[str, ...], name: str, size: int, room: int | None, *,
+                 disk: int | None = None) -> tuple[int, str]:
     """(descriptor of the target folder, the checked name) after the limits and the name were judged.
 
-    The caller closes the descriptor. QuotaError: the quota or the free space of the disk is used up;
-    Conflict: the name is taken (also by a look-alike) and `suggestion` names a free one.
+    `disk` is what still has to be written (default: the whole size). The caller closes the descriptor.
+    QuotaError: the quota or the free space of the disk is used up; Conflict: the name is taken (also by a look-alike) and `suggestion` names a free one.
     """
     name = files.check_name(name)
     parent_parts = files.safe_parts(parent_parts)
@@ -222,7 +228,7 @@ def _open_target(root: Root, parent_parts: tuple[str, ...], name: str, size: int
         os.close(root_fd)
     try:
         vfs = os.fstatvfs(dst)
-        if vfs.f_bavail * vfs.f_frsize - size < files.RESERVE_FREE_BYTES:
+        if vfs.f_bavail * vfs.f_frsize - (size if disk is None else disk) < files.RESERVE_FREE_BYTES:
             raise QuotaError("not enough free space on the disk")
         files._guard_free(dst, name, files._names(dst), is_dir=False)
     except BaseException:
@@ -241,10 +247,29 @@ def preflight(root: Root, parent_parts: tuple[str, ...], name: str, size: int, *
 # --- receiving ------------------------------------------------------------------------------
 
 
-def _write_error(exc: OSError) -> FilesError:
-    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-        return QuotaError("not enough free space on the disk")
-    return OpError("the file system refused the change")
+def _new_incoming(root: Root, now: float) -> Incoming:
+    """A new empty temporary file in `incoming/` (leftovers are swept first); the caller closes it."""
+    root_fd = files.open_root(root)
+    try:
+        inc_fd = _open_incoming(root, root_fd)
+    finally:
+        os.close(root_fd)
+    try:
+        sweep_incoming(inc_fd, now)
+        tmp_name = TEMP_PREFIX + secrets.token_hex(16)
+        try:
+            fd = os.open(tmp_name, fdtree.CREATE_FLAGS, 0o600, dir_fd=inc_fd)
+        except OSError as exc:
+            raise files.write_error(exc) from None
+        try:
+            mine = os.fstat(fd)
+        except BaseException:
+            os.close(fd)                                      # no leaked descriptor when fstat fails
+            raise
+    except BaseException:
+        os.close(inc_fd)
+        raise
+    return Incoming(inc_fd, tmp_name, fd, (mine.st_dev, mine.st_ino))
 
 
 def receive(root: Root, read: Callable[[int], bytes], length: int, name: str, *, magic: MagicCheck,
@@ -262,27 +287,7 @@ def receive(root: Root, read: Callable[[int], bytes], length: int, name: str, *,
     if length > cap:
         raise TooLarge("the file is larger than the allowed size")
     name = files.check_name(name)
-    root_fd = files.open_root(root)
-    try:
-        inc_fd = _open_incoming(root, root_fd)
-    finally:
-        os.close(root_fd)
-    try:
-        sweep_incoming(inc_fd, now())
-        tmp_name = TEMP_PREFIX + secrets.token_hex(16)
-        try:
-            fd = os.open(tmp_name, fdtree.CREATE_FLAGS, 0o600, dir_fd=inc_fd)
-        except OSError as exc:
-            raise _write_error(exc) from None
-        try:
-            mine = os.fstat(fd)
-        except BaseException:
-            os.close(fd)                                      # review A5: no leaked descriptor when fstat fails
-            raise
-    except BaseException:
-        os.close(inc_fd)
-        raise
-    incoming = Incoming(inc_fd, tmp_name, fd, (mine.st_dev, mine.st_ino))
+    incoming = _new_incoming(root, now())
     try:
         _stream(incoming, read, length, name, cap, magic, extra_waiting, clock)
         return incoming
@@ -326,13 +331,13 @@ def _stream(incoming: Incoming, read: Callable[[int], bytes], length: int, name:
         try:
             fdtree.write_all(incoming.fd, chunk)
         except OSError as exc:
-            raise _write_error(exc) from None
+            raise files.write_error(exc) from None
     if extra_waiting is not None and extra_waiting():
         raise BadLength("more bytes than announced")
     try:
         os.fsync(incoming.fd)
     except OSError as exc:
-        raise _write_error(exc) from None
+        raise files.write_error(exc) from None
     if os.fstat(incoming.fd).st_size != length:
         raise BadLength("the stored size does not match")
     incoming.size = length
@@ -345,11 +350,12 @@ def commit(root: Root, incoming: Incoming, parent_parts: tuple[str, ...], name: 
            room: int | None) -> tuple[os.stat_result, str]:
     """Give the received file its final name below a folder; returns (its stat, the name used).
 
-    The limits and the name are judged again now (time has passed). The name is taken by
+    The limits and the name are judged again now (time has passed); the bytes are on the disk already, so
+    its free space is not charged with them a second time. The name is taken by
     renameat2(RENAME_NOREPLACE) or its portable fallback, so a name that appeared in the last
     instant is a Conflict, never an overwrite. The file ends up 0640 without any execute bit.
     """
-    dst, name = _open_target(root, parent_parts, name, incoming.size, room)
+    dst, name = _open_target(root, parent_parts, name, incoming.size, room, disk=0)
     try:
         os.fchmod(incoming.fd, 0o640)
         files._hook("upload", name)
@@ -369,3 +375,50 @@ def commit(root: Root, incoming: Incoming, parent_parts: tuple[str, ...], name: 
         return after, name
     finally:
         os.close(dst)
+
+
+# --- a copy inside the root ------------------------------------------------------------------------
+
+
+def copy_file(root: Root, src_parts: tuple[str, ...], dst_parent_parts: tuple[str, ...], name: str,
+              expect: tuple[int, int], *, room: int | None = None) -> tuple[os.stat_result, str]:
+    """Copy a regular file into a folder of the same root under a free name; returns (the copy's stat, the name used).
+
+    The bytes are written and synced in `incoming/` and get their name by `commit`, so neither a failure
+    nor a crash leaves half a copy under the final name. `expect` is the (device, inode) the caller
+    believes lives at src_parts; a source that changes while it is read is StaleError. `room` is the
+    free quota in bytes (None = unchecked).
+    """
+    name = files.check_name(name)
+    src_parts = files.safe_parts(src_parts)
+    if not src_parts:
+        raise NotFound()
+    src, st = files._open_checked(root, src_parts, files.MAX_COPY_BYTES)
+    try:
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidName("only files can be copied")
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            raise StaleError("the file changed or is gone")
+        name = preflight(root, dst_parent_parts, name, st.st_size, room=room)
+        incoming = _new_incoming(root, time.time())
+        try:
+            copied = 0
+            try:
+                while copied < st.st_size:        # never more than the size seen at the start: a growing file ends here
+                    chunk = os.read(src, min(COPY_CHUNK, st.st_size - copied))
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    fdtree.write_all(incoming.fd, chunk)
+                os.fsync(incoming.fd)
+            except OSError as exc:
+                raise files.write_error(exc) from None
+            again = os.fstat(src)
+            if (again.st_size, again.st_mtime_ns) != (st.st_size, st.st_mtime_ns) or copied != st.st_size:
+                raise StaleError("the file changed while it was copied")
+            incoming.size = copied
+            return commit(root, incoming, dst_parent_parts, name, room=room)
+        finally:
+            incoming.close()
+    finally:
+        os.close(src)

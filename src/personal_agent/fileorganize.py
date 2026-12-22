@@ -7,8 +7,8 @@ the catalog row and then handed, as components, to the descriptor layer of `file
 Rules:
 
 * Nothing is deleted and nothing is overwritten. A taken name (also a look-alike) is a refusal
-  with a free suggestion ("name (2).txt"). The only unlink in the whole flow removes a copy that
-  this very call created and could not finish (files.copy_file).
+  with a free suggestion ("name (2).txt"). A copy is written in `incoming/` and named only when it is
+  complete (fileupload.copy_file); all that is ever removed is that temporary file of its own.
 * Every change on an existing entry carries the caller's ETag (`If-Match`). The entry is first
   judged on the disk (catalog.resolve); a different ETag, or a disk state that no longer matches
   the row, is a Precondition (HTTP 412) with the current ETag.
@@ -232,7 +232,7 @@ class Organizer:
             if not isinstance(target, str):
                 raise InvalidName("the name must be text")
             room = self._room(rec, journal)
-            st, shown = files.copy_file(rec.root, parts, parent_parts, target, (row["dev"], row["ino"]), room=room)
+            st, shown = fileupload.copy_file(rec.root, parts, parent_parts, target, (row["dev"], row["ino"]), room=room)
             new_id = self._register(rec, parent_id, shown, st)
             found = self.catalog.row(rec, new_id)
             seq = self._record(journal, self._base("copy", person, found[0], st, shown, created=True,

@@ -859,7 +859,7 @@ def test_the_trash_module_works_only_relative_to_descriptors():
 
 
 def test_other_modules_keep_their_delete_counts():
-    assert _source(files).count("os.unlink(") == 3 and "rmdir(" not in _source(files)
+    assert _source(files).count("os.unlink(") == 2 and "rmdir(" not in _source(files)
     for module in (fileorganize,):
         text = _source(module)
         assert "unlink(" not in text and "os.remove(" not in text and "rmtree" not in text and "rmdir(" not in text

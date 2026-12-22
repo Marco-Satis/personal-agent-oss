@@ -1,10 +1,10 @@
 """File management core: one root folder, descriptor-relative access, no network, no UI.
 
 Package D0/D1a of the file management (design MB622), plus the ordering primitives of D3 at the
-end (`make_dir`, `rename_entry`, `copy_file`). The module `files` is off by default and nothing
+end (`make_dir`, `rename_entry`; a copy goes through `fileupload.copy_file`). The module `files` is off by default and nothing
 here runs at import: the root folder is only created by `setup_root_dir`, on explicit request.
 No function here ever deletes or overwrites a file of the user: renaming, moving and copying only
-create a name that was free (renameat2 with RENAME_NOREPLACE, link or O_EXCL).
+create a name that was free (renameat2 with RENAME_NOREPLACE, or link).
 
 Rules the code enforces (not a prompt):
 
@@ -87,6 +87,13 @@ class NotFound(FilesError):
     code = "not_found"
 
 
+class Unreadable(NotFound):
+    """The folder is there but could not be read just now (permission, no descriptors, I/O error).
+
+    Callers outside see a plain NotFound; the catalog must not take it as proof that the folder is gone.
+    """
+
+
 class LimitError(FilesError):
     code = "limit"
 
@@ -135,6 +142,13 @@ class OpError(FilesError):
     """The file system refused the change for a reason the caller cannot fix."""
 
     code = "failed"
+
+
+def write_error(exc: OSError) -> FilesError:
+    """The answer for a failed write: a full disk is QuotaError, everything else OpError (never a raw OSError)."""
+    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return QuotaError("not enough free space on the disk")
+    return OpError("the file system refused the change")
 
 
 # --- names -----------------------------------------------------------------------------
@@ -351,7 +365,8 @@ def open_root(root: Root) -> int:
     info = os.fstat(fd)
     if (info.st_dev, info.st_ino) != (root.dev, root.ino):
         os.close(fd)
-        raise RootError("root changed (device or inode differs)")
+        raise RootError("root changed (device or inode differs); to use the folder again, clear the setting for "
+                        "the file folder, save, and set it again (labels are lost)")
     return fd
 
 
@@ -412,6 +427,11 @@ def _hook(stage: str, name: str) -> None:
         _race_hook(stage, name)
 
 
+def _missing_or_unreadable(exc: OSError) -> NotFound:
+    """Only these errors say that the folder is gone (or no longer a folder); all others leave that open."""
+    return NotFound() if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else Unreadable()
+
+
 def _open_dir_parts(root_fd: int, root: Root, parts: Sequence[str]) -> int:
     def check(part: str, fd: int) -> None:
         if os.fstat(fd).st_dev != root.dev:
@@ -420,8 +440,8 @@ def _open_dir_parts(root_fd: int, root: Root, parts: Sequence[str]) -> int:
     _hook("dir", "/".join(parts))
     try:
         return fdtree.open_chain(root_fd, parts, check)
-    except OSError:
-        raise NotFound() from None
+    except OSError as exc:
+        raise _missing_or_unreadable(exc) from None
 
 
 def _entry_from_stat(key: bytes, name: str, parts: tuple[str, ...], info: os.stat_result) -> Entry:
@@ -446,7 +466,8 @@ def read_dir(root: Root, rel: str | Sequence[str], key: bytes) -> tuple[list[Ent
     """All visible entries of a folder (folders first, then by name) and whether it was cut at MAX_DIR_ENTRIES.
 
     Locked, hidden, linked (symlink, hard link), foreign-device and special entries are left out
-    as if they did not exist. Used by list_dir (paging) and by the catalog (D1b).
+    as if they did not exist. A folder that is there but cannot be read is Unreadable. Used by
+    list_dir (paging) and by the catalog (D1b).
     """
     parts = safe_parts(rel)
     root_fd = open_root(root)
@@ -468,13 +489,13 @@ def read_dir(root: Root, rel: str | Sequence[str], key: bytes) -> tuple[list[Ent
                         continue
                     try:
                         info = dentry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
+                    except FileNotFoundError:
+                        continue                 # vanished since the listing; any other error ends the read below
                     if not _usable(info, root):
                         continue
                     found.append(_entry_from_stat(key, name, parts + (name,), info))
-        except OSError:
-            raise NotFound() from None
+        except OSError as exc:
+            raise _missing_or_unreadable(exc) from None
     finally:
         os.close(dir_fd)
     found.sort(key=lambda e: (e.kind != "dir", e.name.casefold(), e.name))
@@ -570,13 +591,12 @@ def read_file(root: Root, rel: str | Sequence[str], key: bytes, cap: int, *,
         os.close(fd)
 
 
-# --- ordering primitives (D3): create, rename/move, copy; never delete, never overwrite ------
+# --- ordering primitives (D3): create, rename/move; never delete, never overwrite ------
 
 MAX_COPY_BYTES = MAX_READ_BYTES         # largest file the app copies (same ceiling as an upload and as delivery, 25 MB)
 ROOT_QUOTA_BYTES = 5 * 1024 ** 3        # design 3.5: quota per root
 RESERVE_FREE_BYTES = 1024 ** 3          # free space on the disk never drops under this by a copy
 RENAME_NOREPLACE = 1
-_COPY_CHUNK = 256 * 1024
 
 # Test switch: True makes `_rename_noreplace` skip renameat2 and use the portable fallback.
 _force_fallback = False
@@ -774,77 +794,3 @@ def make_dir(root: Root, parent_parts: tuple[str, ...], name: str) -> tuple[os.s
         return made, name
     finally:
         os.close(parent)
-
-
-def copy_file(root: Root, src_parts: tuple[str, ...], dst_parent_parts: tuple[str, ...], name: str,
-              expect: tuple[int, int], *, room: int | None = None) -> tuple[os.stat_result, str]:
-    """Copy a regular file into a folder of the same root under a free name; returns (the copy's stat, the name used).
-
-    The copy is created with O_EXCL (never over an existing name), written in chunks and synced.
-    If the source changes while it is read, or anything fails after the copy was created, only
-    that own half-written copy is removed again (checked by inode); nothing else is ever unlinked.
-    `room` is the free quota in bytes (None = unchecked).
-    """
-    name = check_name(name)
-    src_parts = safe_parts(src_parts)
-    dst_parent_parts = safe_parts(dst_parent_parts)
-    if not src_parts:
-        raise NotFound()
-    if len(dst_parent_parts) + 1 > MAX_DEPTH:
-        raise LimitError("folders are nested too deep")
-    src, st = _open_checked(root, src_parts, MAX_COPY_BYTES)
-    dst_dir = out = -1
-    created = False
-    mine = None
-    try:
-        if not stat.S_ISREG(st.st_mode):
-            raise InvalidName("only files can be copied")
-        if (st.st_dev, st.st_ino) != tuple(expect):
-            raise StaleError("the file changed or is gone")
-        if room is not None and st.st_size > room:
-            raise QuotaError("the file area is full")
-        root_fd = open_root(root)
-        try:
-            dst_dir = _open_dir_parts(root_fd, root, dst_parent_parts)
-        finally:
-            os.close(root_fd)
-        vfs = os.fstatvfs(dst_dir)
-        if vfs.f_bavail * vfs.f_frsize - st.st_size < RESERVE_FREE_BYTES:
-            raise QuotaError("not enough free space on the disk")
-        names = _names(dst_dir)
-        _guard_free(dst_dir, name, names, is_dir=False)
-        try:
-            out = os.open(name, fdtree.CREATE_FLAGS, 0o640, dir_fd=dst_dir)
-        except FileExistsError:
-            raise Conflict("name taken", suggest_name(name, names)) from None
-        except OSError:
-            raise OpError("the file system refused the change") from None
-        mine = os.fstat(out)
-        created = True
-        copied = 0
-        while copied < st.st_size:            # never more than the size seen at the start: a growing file ends here
-            chunk = os.read(src, min(_COPY_CHUNK, st.st_size - copied))
-            if not chunk:
-                break
-            copied += len(chunk)
-            fdtree.write_all(out, chunk)
-        os.fsync(out)
-        again = os.fstat(src)
-        if (again.st_size, again.st_mtime_ns) != (st.st_size, st.st_mtime_ns) or copied != st.st_size:
-            raise StaleError("the file changed while it was copied")
-        result = os.fstat(out)
-        created = False
-        return result, name
-    except BaseException:
-        if created and dst_dir >= 0:
-            seen = _lstat_at(dst_dir, name)
-            if seen is not None and mine is not None and (seen.st_dev, seen.st_ino) == (mine.st_dev, mine.st_ino):
-                try:
-                    os.unlink(name, dir_fd=dst_dir)      # our own unfinished copy, nothing else
-                except OSError:
-                    log.warning("could not remove an unfinished copy")
-        raise
-    finally:
-        for fd in (src, out, dst_dir):
-            if fd >= 0:
-                os.close(fd)
