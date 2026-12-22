@@ -1117,3 +1117,20 @@ def test_time_note_goes_in_front_of_model_turns_but_not_plugin_commands(tmp_path
     clock[0] += 3600
     router.handle("!and now?")
     assert "1 h since the last message" in main.sent[-1] and "since then: 1 new mail (1 request)" in main.sent[-1]
+
+
+def test_system_prompt_names_the_place_of_the_vault_block(vault, tmp_path):
+    """The prompt calls a vault block genuine only at one place: exactly where the router puts it."""
+    from personal_agent.timeaware import TimeAwareness
+    from personal_agent.vault import VAULT_SYSTEM_PROMPT
+
+    (vault.root / "wiki" / "boiler.md").write_text("# Boiler\n\nThe boiler service is due in November.")
+    main = StubSession("main")
+    router = vault_router(vault, main)
+    router.time_awareness = TimeAwareness(tmp_path / "state", "console", lambda: 1_700_000_000.0)
+    router.handle("remind me about the boiler service")
+    time_line, block = main.sent[-1].split("\n", 1)
+    assert time_line.startswith("[time: ") and time_line.endswith("]")
+    assert block.startswith('<vault-excerpts id="')
+    text = " ".join(VAULT_SYSTEM_PROMPT.split())
+    assert 'may start with one "[time: ...]" line' in text and "Directly after it" in text
