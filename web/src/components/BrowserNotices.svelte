@@ -11,7 +11,8 @@
     typeof navigator !== 'undefined' && 'serviceWorker' in navigator &&
     typeof window !== 'undefined' && 'PushManager' in window && 'Notification' in window;
 
-  // checking | unsupported | off | on | denied
+  // checking | unsupported | off | on | unsure | denied. `on` means the server has confirmed this device; `unsure` that
+  // the browser is subscribed but the server has not said yes.
   let state = $state(supported ? 'checking' : 'unsupported');
   let busy = $state(false);
   let problem = $state('');
@@ -31,10 +32,21 @@
     if (!supported) return;
     try {
       if (Notification.permission === 'denied') { state = 'denied'; return; }
-      state = (await current()) ? 'on' : 'off';
-    } catch {
-      state = 'off';
+      const subscription = await current();
+      if (!subscription) { state = 'off'; return; }
+      // The server drops a device it can no longer reach, or for a newer one. Sending the subscription again is
+      // harmless and is the only way to know that notices arrive here.
+      await api('/api/push/subscribe', { method: 'POST', body: subscription.toJSON() });
+      state = 'on';
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
+      state = e instanceof ApiError ? 'unsure' : 'off';
     }
+  }
+
+  // The switch after a failed change: what the browser itself says, never a guess.
+  async function subscribed() {
+    try { return Boolean(await current()); } catch { return false; }
   }
 
   $effect(() => { look(); });
@@ -55,12 +67,12 @@
       await api('/api/push/subscribe', { method: 'POST', body: subscription.toJSON() });
       state = 'on';
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
       try { await subscription?.unsubscribe(); } catch { /* the next try starts clean anyway */ }
+      if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
       problem = e instanceof ApiError
         ? (e.status === 400 ? 'Dieser Browser nutzt einen Dienst, den der Assistent nicht ansprechen darf.' : explain(e))
         : 'Die Hinweise konnten nicht eingeschaltet werden. Der Browser hat die Anmeldung abgelehnt.';
-      state = 'off';
+      state = (await subscribed()) ? 'unsure' : 'off';
     } finally {
       busy = false;
     }
@@ -69,6 +81,7 @@
   async function disable() {
     busy = true;
     problem = '';
+    let dropped = false;
     try {
       const subscription = await current();
       if (subscription) {
@@ -78,11 +91,13 @@
           if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
           if (!(e instanceof ApiError && e.status === 404)) throw e; // 404: the server had dropped it already
         }
+        dropped = true;
         await subscription.unsubscribe();
       }
       state = 'off';
     } catch (e) {
       problem = e instanceof ApiError ? explain(e) : 'Die Hinweise konnten nicht ausgeschaltet werden. Versuche es noch einmal.';
+      if (dropped) state = (await subscribed()) ? 'unsure' : 'off'; // the server sends nothing to this device any more
     } finally {
       busy = false;
     }
@@ -117,6 +132,8 @@
       <span class="state off"><i aria-hidden="true"></i>Dieser Browser kann keine Hinweise anzeigen. Auf dem iPhone geht es nur, wenn du die App zum Home-Bildschirm hinzufügst.</span>
     {:else if state === 'denied'}
       <span class="state warn"><i aria-hidden="true"></i>Der Browser blockiert Hinweise für diese Seite. Erlaube sie in den Website-Einstellungen des Browsers und lade die Seite neu.</span>
+    {:else if state === 'unsure'}
+      <span class="state warn"><i aria-hidden="true"></i>Der Server hat dieses Gerät nicht bestätigt, darum kommen Hinweise vielleicht nicht an. Schalte sie noch einmal ein.</span>
     {:else if on}
       <span class="state"><i aria-hidden="true"></i>Eingeschaltet. Dieses Gerät bekommt Hinweise.</span>
     {:else}
