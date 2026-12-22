@@ -37,6 +37,7 @@ import personal_agent
 
 from .config import Config
 from .status import clean_text, read_statuses
+from .textsafe import strip_invisible
 from .timeaware import TimeAwareness
 
 if TYPE_CHECKING:
@@ -111,8 +112,10 @@ def workdir_problem(config: Config, workdir: Path, config_dir: Path) -> str | No
     its site-packages (.pth files run at startup), the Claude Code binary and
     config, the state, the session status files (they can trigger phone calls),
     the enabled plugins and the broker runtime directory (its MCP config holds the
-    approval token). The vault may live inside the state directory (the default is
-    state_dir/vault) as long as it contains no other state entry.
+    approval token). Neither may the vault lie in the web app's or the backups' state
+    folder, nor below a folder of keys or tool configuration (~/.ssh, .git, ~/.claude, ...):
+    the assistant reads its vault without asking. The vault may live inside the state
+    directory (the default is state_dir/vault) as long as it contains no other state entry.
     """
     if not os.path.isabs(sys.executable or ""):
         return "the Python interpreter path is not absolute"
@@ -125,13 +128,23 @@ def workdir_problem(config: Config, workdir: Path, config_dir: Path) -> str | No
     if _inside(root, config.status_dir.resolve()):
         return "workdir must not be inside the session status directory"
     state = config.state_dir.resolve()
+    from .approval import PROTECTED_PARTS
+    from .backup import BACKUP_DIR_NAME
+    from .files import LOCKED_DIRS, fold
     from .plugins import core_checkout_root, core_plugin_dir
+    from .settings import SETTINGS_SUBDIR
+
+    for part in root.parts:
+        if fold(part) in LOCKED_DIRS or fold(part) in PROTECTED_PARTS:
+            return f"vault must not be inside a {part} folder (keys or tool configuration)"
 
     core = core_plugin_dir(config)
     checkout = core_checkout_root(config)
     inside_checks = [
         ("the broker runtime directory", state / "run"),
         ("the plugins directory", state / "plugins"),
+        ("the web app's state directory", state / SETTINGS_SUBDIR),  # accounts, keys, settings
+        ("the backups directory", state / BACKUP_DIR_NAME),  # and backups skip it
         ("the Claude Code config directory", config_dir.resolve()),
     ]
     if core is not None:
@@ -407,7 +420,8 @@ def _scrub_home(text: str) -> str:
 def reply_lines(reply: "Reply", config_dir: Path, *, prefix: str = "agent[{tier}]> ",
                 local_paths: bool = True) -> list[str]:
     """The lines the chat prints for a reply. prefix "" for Telegram; local_paths=False keeps
-    absolute local paths out of the lines (they would leave the machine)."""
+    absolute local paths out of the lines (they would leave the machine). Escape sequences and
+    invisible characters of the model's text never reach the terminal."""
     if reply.refused:
         lines = [f"[{'safety' if reply.safety else 'quota'}] {reply.text}"]
     else:
@@ -427,6 +441,7 @@ def reply_lines(reply: "Reply", config_dir: Path, *, prefix: str = "agent[{tier}
                 if "logged in" in result.text.lower():
                     lines.append(LOGIN_HINT_LOCAL.format(config_dir=config_dir) if local_paths
                                  else LOGIN_HINT_REMOTE)
+    lines = [strip_invisible(line, keep="\n\t") for line in lines]
     if not local_paths:
         lines = [_scrub_home(line) for line in lines]
     return lines

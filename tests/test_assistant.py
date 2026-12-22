@@ -75,6 +75,14 @@ class Guard:
         return "quota"
 
 
+def test_escape_sequences_of_the_model_never_reach_the_terminal(tmp_path):
+    text = "gr\u00fcn\x1b]0;title\x07\x1b[2J\u202eabc\n\tzweite Zeile"
+    for local in (True, False):
+        [line] = assistant.reply_lines(Reply(text, 1), Path("/cfg"), prefix="", local_paths=local)
+        assert "\x1b" not in line and "\x07" not in line and "\u202e" not in line
+        assert line.startswith("gr\u00fcn") and line.endswith("abc\n\tzweite Zeile")
+
+
 def test_local_listings_stay_local():
     called = []
     router = Router(NoSession(), None, Guard(), RouterConfig(small_model=None),
