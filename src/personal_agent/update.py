@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from .backup import MAX_KEEP
 from .focus import DB_FILE
 from .instance_lock import is_locked
 from .mailconfig import check_instance
@@ -40,6 +41,8 @@ from .watch import ALIVE_MAX_S, read_alive
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
 UNIT_RE = re.compile(r"[A-Za-z0-9@._-]{1,80}\.service")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
+URL_LOGIN_RE = re.compile(r"://[^/\s@]+@")
+DETAIL_CHARS = 300
 DEFAULT_WAIT_S = 150.0  # serve beats at once on start; the unit may need a few seconds to come up
 POLL_S = 2.0
 GIT_TIMEOUT_S = 120.0
@@ -140,6 +143,14 @@ def default_runner(argv: Sequence[str], env: "Mapping[str, str] | None" = None, 
     return done.returncode, (done.stdout or "") + (done.stderr or "")
 
 
+def _detail(out: str) -> str:
+    """The last lines a failed command printed, on one line and short; a login inside a URL is masked."""
+    lines = [line.strip() for line in out.splitlines() if line.strip()][-3:]
+    text = URL_LOGIN_RE.sub("://***@", " | ".join(lines))
+    text = "".join(c if c.isprintable() else " " for c in text)
+    return f": {text[-DETAIL_CHARS:]}" if text else ""
+
+
 class Updater:
     def __init__(self, tag: str, *, run: bool = False, wait_s: float = DEFAULT_WAIT_S, require_signed: bool = False,
                  runner: Runner = default_runner, clock: Callable[[], float] = time.time,
@@ -183,12 +194,12 @@ class Updater:
             return fail("the code folder is not a git checkout")
         code, out = self._git(entry, "status", "--porcelain", "--untracked-files=no")
         if code != 0:
-            return fail("git status failed")
+            return fail("git status failed" + _detail(out))
         if out.strip():
             return fail("the checkout has local changes; commit or undo them first")
         code, old = self._git(entry, "rev-parse", "HEAD")
         if code != 0:
-            return fail("cannot read the current commit")
+            return fail("cannot read the current commit" + _detail(old))
         old = old.strip()
         _, old_build = self._git(entry, "describe", "--tags", "--always")
         old_build = old_build.strip()
@@ -200,6 +211,8 @@ class Updater:
         if is_locked(entry.state) and not active:
             return fail("another process holds the state folder, not this unit")
         say(f"now: {old_build or old[:12]} ({'unit running' if active else 'unit not running'}); target: {self.tag}")
+        if entry.env_file is None:
+            say("note: the list names no env= file; a vault outside the state folder (PA_VAULT_DIR) is then not in the backup")
         have = self._git(entry, "rev-parse", "--verify", "--quiet", f"refs/tags/{self.tag}^{{commit}}")
         if not self.run:
             say("plan: backup create -> fetch tags from origin -> checkout "
@@ -216,7 +229,7 @@ class Updater:
         # 2. fetch and verify the tag
         code, out = self._git(entry, "fetch", "--tags", "origin")
         if code != 0:
-            return fail("git fetch failed; nothing was changed")
+            return fail("git fetch failed; nothing was changed" + _detail(out))
         code, new = self._git(entry, "rev-parse", "--verify", "--quiet", f"refs/tags/{self.tag}^{{commit}}")
         if code != 0 or not new.strip():
             return fail(f"tag {self.tag} does not exist; nothing was changed")
@@ -225,15 +238,21 @@ class Updater:
             return fail(f"tag {self.tag} has no valid signature; nothing was changed")
         if new == old:
             say(f"already at {self.tag}; nothing to do")
+            running = self._other_build(entry, old) if active else None
+            if running:
+                say(f"WARNING: the running service still reports build {running}; restart it to run {self.tag}: "
+                    f"systemctl --user restart {shlex.quote(entry.unit)}")
             res.ok, res.status = True, "unchanged"
             return res
         # 3. move the code, restart, check
-        if self._git(entry, "checkout", "--detach", f"refs/tags/{self.tag}")[0] != 0:
-            return self._rollback(entry, res, old, branch, old_build, archive, "git checkout failed")
+        code, out = self._git(entry, "checkout", "--detach", f"refs/tags/{self.tag}")
+        if code != 0:
+            return self._rollback(entry, res, old, branch, old_build, archive, "git checkout failed" + _detail(out))
         expected = self._git(entry, "describe", "--tags", "--always")[1].strip()
         since = int(self._clock())
-        if self._ctl("restart", entry.unit)[0] != 0:
-            return self._rollback(entry, res, old, branch, old_build, archive, f"restart of {entry.unit} failed")
+        code, out = self._ctl("restart", entry.unit)
+        if code != 0:
+            return self._rollback(entry, res, old, branch, old_build, archive, f"restart of {entry.unit} failed" + _detail(out))
         if not self._healthy(entry, since, expected, strict=True):
             return self._rollback(entry, res, old, branch, old_build, archive, "no fresh sign of life with the new build in time")
         say(f"updated to {expected}; the backup {archive.name} was made before")
@@ -243,17 +262,29 @@ class Updater:
     def _backup(self, entry: Entry, say: Callable[[str], None]) -> Path | None:
         try:
             env = self._backup_env(entry)
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             say("the environment file could not be read")
             return None
-        code, out = self._cmd([sys.executable, "-m", "personal_agent", "backup", "create"], BACKUP_TIMEOUT_S, env)
+        # the operator's own rotation decides how many archives stay; an update must not remove any of them
+        code, out = self._cmd([sys.executable, "-m", "personal_agent", "backup", "create", "--keep", str(MAX_KEEP)],
+                              BACKUP_TIMEOUT_S, env)
         if code != 0:
+            say("backup create failed" + _detail(out))
             return None
         found = re.search(r"^backup: (.+?) \(\d+ files", out, re.MULTILINE)
         if not found:
+            say("backup create named no archive" + _detail(out))
             return None
         say(f"backup: {Path(found.group(1)).name}")
         return Path(found.group(1))
+
+    def _other_build(self, entry: Entry, commit: str) -> str | None:
+        """The build the running service reports, if that is not the code at `commit`; None if it fits or is unknown."""
+        build = (read_alive(entry.state) or {}).get("build")
+        if not isinstance(build, str) or not build or build.startswith("-"):
+            return None
+        code, found = self._git(entry, "rev-parse", "--verify", "--quiet", f"{build}^{{commit}}")
+        return None if code == 0 and found.strip() == commit else build
 
     def _healthy(self, entry: Entry, since: int, expected: str, *, strict: bool) -> bool:
         deadline = self._clock() + self.wait_s
@@ -285,6 +316,9 @@ class Updater:
         say(f"FAILED: {why}; putting the old code back")
         target = branch or old  # the branch still points at the old commit; a detached checkout goes back by hash
         back = self._git(entry, "checkout", *(() if branch else ("--detach",)), target)[0] == 0
+        if back:  # the fetch may have brought a tag for the old commit, which changes the build it reports
+            code, build = self._git(entry, "describe", "--tags", "--always")
+            old_build = build.strip() if code == 0 and build.strip() else old_build
         since = int(self._clock())
         restarted = back and self._ctl("restart", entry.unit)[0] == 0
         ok = restarted and self._healthy(entry, since, old_build, strict=False)
@@ -374,7 +408,7 @@ def main(tag: str, instances_file: Path | None, *, run: bool, only: str | None, 
             raise UpdateError(f"name the instance list: --instances FILE or {LIST_ENV}")
         try:
             entries = parse_instances(path.read_text(encoding="utf-8"))
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             raise UpdateError("the instance list cannot be read") from None
         if only:
             entries = [e for e in entries if e.name == only]

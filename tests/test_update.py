@@ -390,7 +390,7 @@ def test_cli_dry_run_needs_a_list_and_a_tag_and_reads_no_instance_environment(tm
     assert "state folder does not exist" in capsys.readouterr().out
 
 
-def test_beat_reports_the_build_and_status_shows_it(tmp_path):
+def test_beat_reports_the_build(tmp_path, monkeypatch):
     from personal_agent import watch
 
     _, repo = make_checkout(tmp_path)
@@ -398,7 +398,211 @@ def test_beat_reports_the_build_and_status_shows_it(tmp_path):
     assert watch.build_id(repo) == "v0.1.0"
     assert watch.build_id(tmp_path / "no-checkout") is None
     state = tmp_path / "state"
+    own = str(Path(watch.__file__).resolve().parents[2])
+    monkeypatch.setitem(watch._builds, own, "v1.2.3-4-gabcdef0")
     assert watch.beat(state)
     alive = watch.read_alive(state)
-    assert alive["agent"] == "0.1.0"
-    assert "build" not in alive or isinstance(alive["build"], str)
+    assert alive["agent"] == "0.1.0" and alive["build"] == "v1.2.3-4-gabcdef0"
+    monkeypatch.setitem(watch._builds, own, None)  # no git checkout: the key is left out, never empty
+    assert watch.beat(state) and "build" not in watch.read_alive(state)
+
+
+# --- every step that can fail --------------------------------------------------------------------------------
+
+def failing(world: World, *words: str, code: int = 1, out: str = "it broke") -> None:
+    """The first call that contains all `words` as arguments fails, everything else runs as before."""
+    real, hit = world.runner, []
+
+    def runner(argv, env, timeout):  # noqa: ANN001
+        if not hit and set(words) <= set(argv):
+            hit.append(1)
+            world.calls.append("failed " + " ".join(words))
+            return code, out
+        return real(argv, env, timeout)
+
+    world.runner = runner
+
+
+def edit_alive(world: World, entry: Entry, change) -> None:  # noqa: ANN001
+    """`change(data, restarts)` edits alive.json after every restart."""
+    real = world.runner
+
+    def runner(argv, env, timeout):  # noqa: ANN001
+        done = real(argv, env, timeout)
+        if list(argv)[2:3] == ["restart"]:
+            path = entry.state / "run" / "alive.json"
+            data = json.loads(path.read_text())
+            change(data, world.restarts)
+            path.write_text(json.dumps(data))
+        return done
+
+    world.runner = runner
+
+
+@pytest.mark.parametrize(("words", "message"), [
+    (("status", "--porcelain"), "git status failed: it broke"),
+    (("rev-parse", "HEAD"), "cannot read the current commit: it broke"),
+    (("fetch",), "git fetch failed; nothing was changed: it broke"),
+])
+def test_a_git_command_that_fails_early_changes_nothing(tmp_path, words, message):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    before = git(entry.repo, "rev-parse", "HEAD")
+    failing(world, *words)
+    updater, out = world.updater(run=True)
+    assert updater.update_all([entry]) is False
+    assert f"  FAILED: {message}" in out and "  -> failed" in out
+    assert git(entry.repo, "rev-parse", "HEAD") == before and world.restarts == 0
+    assert git(entry.repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
+
+def test_a_folder_that_is_no_git_checkout_is_refused(tmp_path):
+    world = World(tmp_path)
+    (tmp_path / "state").mkdir()
+    (tmp_path / "plain").mkdir()
+    entry = Entry("a", tmp_path / "state", tmp_path / "plain", "a.service")
+    updater, out = world.updater()  # the dry run says so too
+    assert updater.update_all([entry]) is False
+    assert "  FAILED: the code folder is not a git checkout" in out and world.calls == []
+
+
+def test_a_backup_that_names_no_archive_counts_as_failed(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    failing(world, "backup", code=0, out="done\n")
+    updater, out = world.updater(run=True)
+    assert updater.update_all([entry]) is False
+    assert any("named no archive: done" in line for line in out)
+    assert any("backup failed; nothing was changed" in line for line in out) and world.restarts == 0
+
+
+def test_an_unsigned_tag_is_refused_when_a_signature_is_required(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    updater, out = world.updater(run=True, require_signed=True)
+    assert updater.update_all([entry]) is False
+    assert "  FAILED: tag v0.2.0 has no valid signature; nothing was changed" in out
+    assert world.restarts == 0 and not any(c.startswith("git checkout") for c in world.calls)
+
+
+@pytest.mark.parametrize(("words", "message"), [
+    (("checkout", "refs/tags/v0.2.0"), "git checkout failed: it broke"),
+    (("restart",), "restart of personal-agent-serve-a.service failed: it broke"),
+])
+def test_a_failing_checkout_or_restart_puts_the_old_code_back(tmp_path, words, message):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    old = git(entry.repo, "rev-parse", "HEAD")
+    failing(world, *words)
+    updater, out = world.updater(run=True)
+    assert updater.update_all([entry]) is False
+    assert f"  FAILED: {message}; putting the old code back" in out
+    assert "  old code is back and alive" in out and "  -> rolled-back" in out
+    assert git(entry.repo, "rev-parse", "HEAD") == old and world.restarts == 1
+
+
+def test_a_detached_checkout_goes_back_to_its_commit(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    git(entry.repo, "checkout", "-q", "--detach")
+    old = git(entry.repo, "rev-parse", "HEAD")
+    broken_new_build(world, entry)
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False and "  -> rolled-back" in out
+    assert git(entry.repo, "rev-parse", "HEAD") == old and git(entry.repo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+
+
+def test_a_sign_of_life_from_before_the_restart_does_not_count(tmp_path):
+    world = World(tmp_path, serve_ok=False)
+    entry, _ = entry_for(tmp_path, world)
+    (entry.state / "run").mkdir()
+    (entry.state / "run" / "alive.json").write_text(json.dumps({"version": 1, "time": int(world.now) - 1, "build": "v0.2.0"}))
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False
+    assert any("no fresh sign of life with the new build in time" in line for line in out)
+
+
+def test_new_code_without_a_build_is_not_accepted_but_old_code_is(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    edit_alive(world, entry, lambda data, _restarts: data.pop("build"))
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False
+    assert any("no fresh sign of life with the new build in time" in line for line in out) and "  -> rolled-back" in out
+
+
+def test_a_new_tag_on_the_old_commit_does_not_spoil_the_rollback(tmp_path):
+    world = World(tmp_path)
+    entry, origin = entry_for(tmp_path, world)
+    git(origin, "tag", "-a", "-m", "same code, new name", "v0.1.5", "v0.1.0^{commit}")  # the fetch brings it
+    broken_new_build(world, entry)
+    updater, out = world.updater(run=True, wait_s=10)
+    assert updater.update_all([entry]) is False
+    assert git(entry.repo, "describe", "--tags", "--always") == "v0.1.5"
+    assert "  old code is back and alive" in out and "  -> rolled-back" in out
+
+
+def test_already_at_the_tag_warns_when_the_service_still_runs_another_build(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    git(entry.repo, "fetch", "-q", "--tags", "origin")
+    git(entry.repo, "checkout", "-q", "--detach", "v0.2.0")
+    (entry.state / "run").mkdir()
+    for build, warned in (("v0.1.0", True), ("v0.2.0", False), (git(entry.repo, "rev-parse", "--short", "HEAD"), False),
+                          ("v7.7.7", True), ("--help", False), (None, False)):
+        alive = {"version": 1, "time": int(world.now)} | ({"build": build} if build else {})
+        (entry.state / "run" / "alive.json").write_text(json.dumps(alive))
+        updater, out = world.updater(run=True)
+        assert updater.update_all([entry]) is True and "  -> unchanged" in out
+        assert any(f"still reports build {build}; restart it" in line for line in out) is warned, build
+    assert world.restarts == 0  # only a hint
+
+
+def test_the_list_without_an_environment_file_says_what_the_backup_may_miss(tmp_path):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    updater, out = world.updater()
+    assert updater.update_all([entry]) and any("PA_VAULT_DIR" in line and "not in the backup" in line for line in out)
+    env_file = tmp_path / "instance-env"
+    env_file.write_text("PA_VAULT_DIR=/v\n")
+    updater, out = world.updater()
+    assert updater.update_all([Entry(entry.name, entry.state, entry.repo, entry.unit, env_file)])
+    assert not any("PA_VAULT_DIR" in line for line in out)
+
+
+def test_the_backup_before_an_update_removes_no_older_archive(tmp_path):
+    world = World(tmp_path, real_backup=True)
+    entry, _ = entry_for(tmp_path, world)
+    (entry.state / "backups").mkdir(mode=0o700)
+    old = [entry.state / "backups" / f"pa-backup-20261101-0000{i:02d}.tar.gz" for i in range(12)]
+    for path in old:
+        path.write_bytes(b"x")
+    updater, out = world.updater(run=True)
+    assert updater.update_all([entry]) is True, out
+    assert all(path.exists() for path in old)
+
+
+def test_a_failure_shows_the_last_output_lines_without_a_login(tmp_path):
+    world = World(tmp_path, backup_ok=False)
+    entry, _ = entry_for(tmp_path, world)
+    updater, out = world.updater(run=True)
+    assert updater.update_all([entry]) is False
+    assert "  backup create failed: backup failed: disk full" in out
+    text = "first\n" + "x" * 900 + "\nfatal: unable to access 'https://user:geheim@example.org/r.git/'\n\x1b[31mred\n"  # pragma: allowlist secret
+    shown = upd._detail(text)
+    assert shown.endswith("'https://***@example.org/r.git/' |  [31mred") and "geheim" not in shown
+    assert len(shown) <= upd.DETAIL_CHARS + 2 and upd._detail(" \n") == ""
+
+
+def test_files_that_are_not_utf_8_are_reported_not_raised(tmp_path, capsys):
+    world = World(tmp_path)
+    entry, _ = entry_for(tmp_path, world)
+    env_file = tmp_path / "instance-env"
+    env_file.write_bytes(b"PA_LABEL=gr\xfcn\n")
+    updater, out = world.updater(run=True)
+    assert updater.update_all([Entry(entry.name, entry.state, entry.repo, entry.unit, env_file)]) is False
+    assert "  the environment file could not be read" in out and world.restarts == 0
+    listing = tmp_path / "list"
+    listing.write_bytes(b"# gr\xfcn\n")
+    assert upd.main("v0.2.0", listing, run=False, only=None, wait_s=1, require_signed=False) == 2
+    assert "the instance list cannot be read" in capsys.readouterr().err
