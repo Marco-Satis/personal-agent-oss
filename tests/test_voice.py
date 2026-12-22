@@ -79,6 +79,48 @@ def test_transcribe_failures_have_fixed_reasons(env, tmp_path, body, reason):
         transcribe(b"audio", config)
 
 
+@pytest.mark.parametrize("wrapper_exits", [False, True])
+def test_time_limit_ends_the_whole_process_group(env, tmp_path, wrapper_exits):
+    """A wrapper script starts the real recognizer: at the time limit both end, even if the wrapper is gone."""
+    import dataclasses
+    import time
+
+    pid_file = tmp_path / "pid"
+    body = f'sleep 60 &\necho $! > "{pid_file}"\n' + ("" if wrapper_exits else "wait\n")
+    env.setenv("PA_STT_COMMAND", str(script(tmp_path / "stt", body)))
+    started = time.monotonic()
+    with pytest.raises(SttError, match="timeout"):
+        transcribe(b"audio", dataclasses.replace(Config.from_env(), stt_timeout_s=1))
+    assert time.monotonic() - started < 20
+    stat_file = Path(f"/proc/{int(pid_file.read_text())}/stat")
+    for _ in range(100):
+        try:
+            state = stat_file.read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return  # gone
+        if state == "Z":
+            return  # dead, only waiting to be reaped
+        time.sleep(0.05)
+    pytest.fail("the recognizer is still running")
+
+
+def test_output_is_capped_while_reading(env, tmp_path):
+    import dataclasses
+    import tracemalloc
+
+    env.setenv("PA_STT_COMMAND", str(script(tmp_path / "stt", "echo hallo\nhead -c 30000000 /dev/zero\n")))
+    config = Config.from_env()
+    tracemalloc.start()
+    try:
+        assert transcribe(b"audio", config).startswith("hallo")
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+    env.setenv("PA_STT_COMMAND", str(script(tmp_path / "stt", "cat /dev/zero\n")))
+    with pytest.raises(SttError, match="timeout"):
+        transcribe(b"audio", dataclasses.replace(Config.from_env(), stt_timeout_s=1))
+
+
 def test_transcribe_refuses_oversized_audio(env, tmp_path):
     env.setenv("PA_STT_COMMAND", str(script(tmp_path / "stt", "echo hi\n")))
     with pytest.raises(SttError, match="too_large"):

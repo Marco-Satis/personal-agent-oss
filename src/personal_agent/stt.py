@@ -16,9 +16,12 @@ router, approvals and guards. A transcript that looks like a PIN is never used.
 from __future__ import annotations
 
 import os
+import selectors
 import shlex
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -52,16 +55,45 @@ def _env() -> dict[str, str]:
 
 
 def _run(argv: list[str], timeout_s: float) -> bytes:
+    """The first MAX_OUTPUT_BYTES of stdout; the rest is read and dropped, never collected.
+
+    The program runs in its own process group: at the time limit a recognizer started by a
+    wrapper script ends together with the wrapper.
+    """
+    deadline = time.monotonic() + timeout_s
     try:
-        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=_env(), timeout=timeout_s, check=False)
-    except subprocess.TimeoutExpired:
-        raise SttError("timeout") from None
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=_env(), start_new_session=True)
     except OSError:
         raise SttError("unavailable") from None
-    if done.returncode != 0:
+    output = bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SttError("timeout")
+                if not selector.select(remaining):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                output += chunk[:MAX_OUTPUT_BYTES - len(output)]
+        code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise SttError("timeout") from None
+    finally:
+        if proc.returncode is None:  # not reaped yet, so the group id is still ours
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        proc.stdout.close()
+    if code != 0:
         raise SttError("failed")
-    return done.stdout[:MAX_OUTPUT_BYTES]
+    return bytes(output)
 
 
 def transcribe(audio: bytes, config: "Config") -> str:
