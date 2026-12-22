@@ -216,6 +216,7 @@ class MailPoller:
         self.clock = clock
         self._labels: dict[str, str] = {}
         self._last_note = ""
+        self._unsaved: dict | None = None  # the last state while the file cannot be written
 
     def __repr__(self) -> str:
         return "MailPoller()"
@@ -224,14 +225,20 @@ class MailPoller:
 
     def _load(self) -> dict:
         # missing or unreadable: one check only notes where INBOX stands (no push), then it goes on;
-        # an unusable file is set aside, because the next save would overwrite it
+        # an unusable file is set aside, because the next save would overwrite it.
+        # A state that could not be saved goes first: read from the file, the same mail would be pushed again
+        # at every check
+        if self._unsaved is not None:
+            return _clean_state(self._unsaved)
         return _clean_state(read_private_json(self.config.state_dir, POLL_STATE, POLL_STATE_CAP, POLL_STATE_VERSION,
                                               set_aside=True))
 
     def _save(self, state: dict) -> None:
-        if not write_private_json(self.config.state_dir, POLL_STATE, {"version": POLL_STATE_VERSION, **state},
-                                  prefix=".mail-poll-"):
-            log.warning("mail poll: state not saved")
+        saved = write_private_json(self.config.state_dir, POLL_STATE, {"version": POLL_STATE_VERSION, **state},
+                                   prefix=".mail-poll-")
+        if not saved:
+            log.warning("mail poll: state not saved; kept in memory and tried again at the next check")
+        self._unsaved = None if saved else state
 
     # --- account names ---
 
@@ -249,10 +256,11 @@ class MailPoller:
             log.info("mail poll: %s", note)
         self._last_note = note
         state = self._load()
-        changed = self._push_new(view, state)
-        changed = self._push_paused(stamp, state) or changed
-        if changed:
+        new_changed, new_pushed = self._push_new(view, state)
+        paused_changed, paused_pushed = self._push_paused(stamp, state)
+        if new_changed or paused_changed or self._unsaved is not None:
             self._save(state)
+        if new_pushed or paused_pushed:
             from . import proactive  # P0b: one journal line when the check pushed something; never raises
 
             proactive.observe_run(self.config.state_dir, "existing.mailpoll", now=self.clock())
@@ -271,9 +279,10 @@ class MailPoller:
             for line in text.splitlines()[:20]:
                 (log.warning if failed else log.info)("mail sort: %s", clean_line(line, 300))
 
-    def _push_new(self, view: CacheView, state: dict) -> bool:
-        """Push new important INBOX mail per account; advance the mark only once the push went out."""
-        changed = False
+    def _push_new(self, view: CacheView, state: dict) -> tuple[bool, bool]:
+        """Push new important INBOX mail per account; advance the mark only once the push went out.
+        (state changed, something was pushed)"""
+        changed = pushed = False
         found: list[tuple[str, list[MessageMeta]]] = []
         marks: dict[str, dict] = {}
         for account in view.accounts:
@@ -283,7 +292,10 @@ class MailPoller:
             if inbox is None or inbox.error or not inbox.uidvalidity or not inbox.uidnext:
                 continue
             mark = state["inbox"].get(account.name)
-            current = {"uidvalidity": inbox.uidvalidity, "uidnext": inbox.uidnext}
+            # a mail that arrived between the folder status and the search is in the window already, although
+            # its UID is not below UIDNEXT: without the maximum it would be reported again at the next check
+            uidnext = max([inbox.uidnext, *(m.uid + 1 for m in inbox.window)])
+            current = {"uidvalidity": inbox.uidvalidity, "uidnext": uidnext}
             if mark is None or mark["uidvalidity"] != inbox.uidvalidity:
                 state["inbox"][account.name] = current  # first look (or folder ids changed): no push
                 changed = True
@@ -296,7 +308,7 @@ class MailPoller:
             if new:
                 found.append((account.name, new))
         if not marks:
-            return changed
+            return changed, False
         if found and self.config.mail_push != "off":
             # one channel that took the push is enough: a second one that is down must not repeat it
             # on the first every 5 minutes (review N2)
@@ -305,11 +317,12 @@ class MailPoller:
                                                               self._new_lines(found), rich),
                                          need_all=False, strict=True):
                 log.warning("mail poll: push about new mail not delivered; tried again after the next check")
-                return changed
+                return changed, False
+            pushed = True
         if self.config.mail_to_points and found:
             self._mail_points(found)
         state["inbox"].update(marks)
-        return True
+        return True, pushed
 
     def _mail_points(self, found: list[tuple[str, list[MessageMeta]]]) -> None:
         """PA_MAIL_TO_POINTS: park a proposal for the date a new deadline or payment mail names. Never raises:
@@ -439,29 +452,30 @@ class MailPoller:
             out += ["", _texts(self.config.language)["more"].format(n=total - len(shown))]
         return out
 
-    def _push_paused(self, stamp: str | None, state: dict) -> bool:
-        """Once per pause: tell the owner which account needs a renewed password."""
+    def _push_paused(self, stamp: str | None, state: dict) -> tuple[bool, bool]:
+        """Once per pause: tell the owner which account needs a renewed password.
+        (state changed, something was pushed)"""
         try:
             paused = self.service.cache.paused(stamp)
         except (OSError, TimeoutError) as exc:
             log.warning("mail poll: pause state unreadable (%s)", type(exc).__name__)
-            return False
+            return False, False
         changed = False
         for name in [n for n in state["paused"] if n not in paused]:
             del state["paused"][name]  # renewed: a later pause pushes again
             changed = True
         fresh = [n for n in paused if state["paused"].get(n) != stamp]
         if not fresh or stamp is None:
-            return changed
+            return changed, False
         t = _texts(self.config.language)
         lines = [t["paused_line"].format(account=self.account_label(n)) for n in fresh]
         if self.config.mail_push != "off" and not self.notifier.send_now("mail", mail_notice(t["paused"], lines),
                                                                          need_all=False, strict=True):
             log.warning("mail poll: push about a paused account not delivered; tried again after the next check")
-            return changed
+            return changed, False
         for name in fresh:
             state["paused"][name] = stamp
-        return True
+        return True, self.config.mail_push != "off"
 
 
 def _poll_loop(poller: MailPoller, stop: threading.Event, interval_s: float,

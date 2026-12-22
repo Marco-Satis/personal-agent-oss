@@ -72,6 +72,27 @@ def test_newsletter_offers_are_automated_not_requests(flags):
     assert classify("Unser Angebot der Woche") == "request"  # the same words from a person stay a request
 
 
+@pytest.mark.parametrize("subject", ["Leckere Gerichte für den Herbst", "Gerichten auf der Spur", "Courtesy reminder",
+                                     "Belegte Brötchen", "Unsere Belegschaft", "Garantiert günstig", "Ibanez Gitarren"])
+def test_advertising_words_that_only_begin_like_a_legal_or_payment_word(subject):
+    assert classify(subject) == "other"
+    assert sort_action(classify(subject, is_list=True), "news@shop.example", subject=subject) == "later"
+
+
+@pytest.mark.parametrize("subject,expected", [
+    ("Gerichtstermin am Montag", "deadline"),
+    ("Das Gericht hat entschieden", "deadline"),
+    ("Court order", "deadline"),
+    ("Belegnummer 4711", "payment"),
+    ("Belege Oktober", "payment"),
+    ("IBAN-Änderung", "payment"),
+    ("New IBAN", "payment"),
+    ("Garantiefall Bremse", "complaint"),
+])
+def test_the_words_themselves_still_count(subject, expected):
+    assert classify(subject, is_auto=True) == expected
+
+
 def test_each_category_has_a_label_in_both_languages():
     assert set(LABELS["en"]) == set(CATEGORIES) == set(LABELS["de"])
     assert label("receipt", "fr") == label("receipt", "en")  # an unknown language falls back to English
@@ -121,6 +142,14 @@ def test_a_mail_from_a_list_or_robot_is_moved_on_either_flag_but_never_when_impo
         assert sort_action(classify("Neuigkeiten im Dezember", **flags), "news@shop.example") == "later"
         assert sort_action(classify("Rechnung Dezember", **flags), "news@shop.example") == "flag"
     assert sort_action(classify("Neuigkeiten im Dezember"), "friend@example.org") == "keep"
+
+
+@pytest.mark.parametrize("subject", ["Ihre Telefonrechnung", "Stromrechnungen 2026", "Vertragskündigung", "Nachmahnung"])
+def test_an_automatic_mail_with_an_invoice_or_notice_compound_stays_in_the_inbox(subject):
+    category = classify(subject, is_auto=True)
+    assert category == "automated"  # no category of its own, so no flag and no push
+    assert sort_action(category, "bot@shop.example", subject=subject) == "keep"
+    assert sort_action(category, "bot@shop.example", subject="Neuigkeiten") == "later"
 
 
 @pytest.mark.parametrize("address,keep,expected", [
@@ -175,6 +204,53 @@ def test_mask_iban_and_mask_ibans_in_running_text():
     assert IBAN_A not in mask_ibans_in(f"Bitte auf {IBAN_A} überweisen")
 
 
+@pytest.mark.parametrize("before", ["RG24 ", "AT12 ", "USt-IdNr. DE123456789 ", f"{IBAN_B} ", "DE89 "])
+def test_an_iban_right_after_a_reference_a_vat_id_or_another_iban_is_found(before):
+    assert find_ibans(f"{before}{IBAN_A} danke")[-1] == IBAN_A
+    masked = mask_ibans_in(f"{before}{IBAN_A} danke")
+    assert masked.endswith("DE89 **** 3000 danke") and IBAN_B not in masked
+
+
+def test_a_known_account_does_not_hide_a_second_one_next_to_it(tmp_path):
+    store = PayeeStore(tmp_path)
+    store.trust("bill@shop.example", [IBAN_A])
+    both = "DE89 3704 0044 0532 0130 00 DE02 1203 0000 0000 2020 51"  # pragma: allowlist secret
+    assert statuses(store, "bill@shop.example", find_ibans(both)) == ["known", "changed"]
+    assert mask_ibans_in(both) == "DE89 **** 3000 DE02 **** 2051"
+
+
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "  ", "\u202f", "\u2009", "\t", ".", "\u2013", "\u2011", " - "])
+def test_an_iban_is_found_across_the_usual_separators(sep):
+    text = sep.join(("DE89", "3704", "0044", "0532", "0130", "00"))
+    assert find_ibans(f"Konto: {text} bei der Bank") == [IBAN_A]
+    assert mask_ibans_in(f"Konto: {text} bei der Bank") == "Konto: DE89 **** 3000 bei der Bank"
+
+
+def test_an_iban_of_a_country_outside_the_common_list_is_found():
+    assert find_ibans("IBAN TR33 0006 1005 1978 6457 8413 26") == ["TR330006100519786457841326"]  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize("iban", [
+    "BI4210000100010000332045181", "DJ2100010000000154000100186", "FK88SC123456789012",  # pragma: allowlist secret
+    "HN88CABF00000000000250005469", "MN121234123456789123", "NI45BAPR00000013000003558124",  # pragma: allowlist secret
+    "OM810180000001299123456", "RU0304452522540817810538091310419", "SD8811123456789012",  # pragma: allowlist secret
+    "SO211000001001000100141", "YE15CBYE0001018861234567891234",  # pragma: allowlist secret
+])
+def test_the_rest_of_the_registry_is_found_and_masked(iban):  # published example accounts
+    assert find_ibans(f"Konto {iban} danke") == [iban]
+    assert mask_ibans_in(f"Konto {iban} danke") == f"Konto {mask_iban(iban)} danke"
+
+
+@pytest.mark.parametrize("text", [
+    "Bestellung AB82 4280387012 wurde verschickt danke",  # a valid check sum by chance, but no such country
+    "Bestellung KD94 5319487809 wurde verschickt danke",
+    "Bestellung DE89 3704 ist unterwegs und kommt morgen an",
+    "Auftrag AB12345678901234567 liegt bei",
+])
+def test_masking_leaves_order_and_invoice_numbers_alone(text):
+    assert mask_ibans_in(text) == text
+
+
 # --- due date and urgency ------------------------------------------------------------------
 
 
@@ -204,6 +280,39 @@ def test_due_date_reads_the_subject_too_and_ignores_harmless_signals():
 def test_a_suspicious_mail_names_no_deadline(signal):
     assert due_date("Rechnung", "bis 31.12.", (signal,), TODAY) is None
     assert urgency("Rechnung", "bis 31.12. sofort", "payment", (signal,), TODAY) == ("check", "suspicious")
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Leistungszeitraum 01.12. bis 31.12.", None),  # a period, not a deadline
+    ("Leistungszeitraum 01.12.2026 bis 31.12.2026", None),
+    ("Leistungszeitraum 01.12. bis 31.12.\nZahlbar bis 15.01.", date(2027, 1, 15)),
+    ("Unser Büro ist vom 24.12. bis 06.01. geschlossen", None),
+    ("Unser Büro ist vom 24. bis 31.12. geschlossen", None),
+    ("Angebot gültig bis 24.12. Bitte zahlen Sie bis 30.12.", date(2026, 12, 30)),  # the payment date wins
+    ("Aktion bis 24.12., fällig am 30.12.", date(2026, 12, 30)),
+    ("Rechnung vom 01.12.2026. Bis 31.12. überweisen", date(2026, 12, 31)),  # a new sentence after a date
+    ("Rechnung vom 01.12.2026, bis 31.12. zu begleichen", date(2026, 12, 31)),  # an invoice date, no period
+    ("Rechnung vom 01.12.2026 bis 31.12.2026 auf unser Konto überweisen", date(2026, 12, 31)),
+    ("Rechnungsdatum: 01.12.2026\n\nbis zum 31.12.2026 bitte antworten", date(2026, 12, 31)),
+    ("Leistungszeitraum 01.12.2026\nbis 31.12.2026", None),  # the same period, wrapped
+    ("Leistungszeitraum 01.12. bis 31.12. Bitte zahlen Sie bald", None),
+])
+def test_the_end_of_a_period_is_no_deadline_and_a_payment_date_wins(text, expected):
+    assert due_date("Info", text, (), TODAY) == expected
+
+
+def test_a_far_payment_date_does_not_hide_a_near_plain_deadline_from_the_urgency():
+    text = "Bitte bis 20.12. antworten. Fällig am 01.06.2027"
+    assert urgency("Info", text, "other", (), TODAY) == ("now", "20.12.")
+    assert due_date("Info", text, (), TODAY) == date(2027, 6, 1)
+
+
+def test_a_date_without_a_year_means_the_nearer_one():
+    january = date(2027, 1, 5)
+    assert due_date("Info", "fällig am 20.12.", (), january) is None  # sixteen days ago, not in eleven months
+    assert urgency("Info", "fällig am 04.01.", "other", (), january) == ("now", "04.01.")
+    assert due_date("Info", "fällig am 20.01.", (), january) == date(2027, 1, 20)
+    assert due_date("Info", "fällig am 30.06.", (), january) == date(2027, 6, 30)
 
 
 @pytest.mark.parametrize("text,category,expected", [
@@ -342,6 +451,8 @@ def test_a_corrupt_file_starts_fresh_instead_of_crashing(tmp_path):
     store = PayeeStore(tmp_path)
     assert statuses(store, "bill@shop.example", [IBAN_A]) == ["new"]
     assert json.loads(path.read_text())["version"] == PayeeStore.VERSION
+    [kept] = [p for p in tmp_path.iterdir() if p.name.startswith(PayeeStore.FILE + ".") and p.name != PayeeStore.FILE
+              and p.read_text() == "this is not json"]  # the confirmations in it can still be recovered
 
 
 def test_payee_lines_in_both_languages_and_for_every_status():
@@ -398,3 +509,12 @@ def test_health_flags_a_mailbox_that_went_quiet_for_working_days():
     assert note.startswith("work: seit ") and "Werktagen keine neue Mail" in note
     no_dates = account(dates=(None, None))
     assert health_notes(SimpleNamespace(accounts=[no_dates]), NOW) == []  # nothing to measure, no false alarm
+
+
+def test_health_uses_the_last_arrival_when_the_window_is_empty():
+    quiet = account(dates=())
+    quiet.last_mail = NOW - 14 * 86400
+    [note] = health_notes(SimpleNamespace(accounts=[quiet]), NOW, "en")
+    assert note == "work: no new mail for 10 working days"
+    quiet.last_mail = NOW - 3600
+    assert health_notes(SimpleNamespace(accounts=[quiet]), NOW) == []

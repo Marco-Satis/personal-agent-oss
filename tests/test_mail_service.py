@@ -193,7 +193,81 @@ def test_health_flags_a_quiet_mailbox(config):
     assert any("working days" in n for n in health_notes(view, NOW))
 
 
+def test_a_mailbox_stays_noted_as_quiet_after_its_last_mail_left_the_window(config):
+    clock = [NOW]
+    worker = StubWorker(scan=scan_response([record(1, "x", date=NOW - 3600),
+                                            record(2, "tomorrow", date=NOW + 30 * 86400)]))
+    svc = service(config, worker, clock=lambda: clock[0])
+    view, _ = svc.refresh(True, "console")
+    assert view.accounts[0].last_mail == NOW - 3600  # a date in the future is the sender's claim
+    assert health_notes(view, NOW) == []
+    worker.scan = scan_response([])
+    clock[0] += 12 * 86400
+    view, _ = svc.refresh(True, "console")
+    assert view.accounts[0].folders[0].window == ()
+    assert any("working days" in n for n in health_notes(view, clock[0]))
+
+
+def test_a_cache_without_the_last_arrival_takes_it_from_its_old_window(config):
+    clock = [NOW]
+    worker = StubWorker(scan=scan_response([record(1, "x", date=NOW - 3600)]))
+    svc = service(config, worker, clock=lambda: clock[0])
+    svc.refresh(True, "console")
+    path = config.state_dir / "mail-cache.json"
+    data = json.loads(path.read_text())
+    del data["accounts"]["work"]["last_mail"]  # as an earlier version wrote it
+    path.write_text(json.dumps(data))
+    worker.scan = scan_response([])
+    clock[0] += 9 * 86400
+    view, _ = svc.refresh(True, "console")
+    assert view.accounts[0].last_mail == NOW - 3600
+
+
+# --- a cache that cannot be saved: no login may go uncounted ---------------------------------------
+
+
+def test_no_login_when_the_cache_cannot_be_saved(config, monkeypatch):
+    worker = StubWorker(scan=scan_response([], error="auth"))
+    svc = service(config, worker)
+    monkeypatch.setattr(MailCache, "_save", lambda self, data: False)
+    for _ in range(3):
+        _, note = svc.refresh(True, "poll")
+        assert "cache OSError" in note
+    assert not any(command == "scan" for command, _ in worker.calls)
+
+
+def test_a_pause_that_cannot_be_saved_is_logged(config, monkeypatch, caplog):
+    cache = MailCache(config.state_dir, clock=lambda: NOW)
+    monkeypatch.setattr(MailCache, "_save", lambda self, data: False)
+    refused = {"name": "work", "error": "auth"}
+    cache.record_logins({"accounts": [refused]}, "stamp")
+    cache.record_refusals([refused], "stamp")
+    assert caplog.text.count("the pause after a refused login could not be saved") == 2
+
+
 # --- overview ------------------------------------------------------------------------------
+
+
+def test_overview_names_what_the_check_did_not_see(config):
+    answer = scan_response([record(1, "Hallo"), record(2, "Termin")])
+    svc = service(config, StubWorker(scan=answer))
+    text, _ = svc.command(parse_mail_command("mail refresh"))
+    assert "could not be read" not in text and "PA_MAIL_MAX_PER_FOLDER" not in text
+    answer["accounts"][0]["folders"]["INBOX"]["skipped"] = 3
+    text, _ = service(config, StubWorker(scan=answer), clock=lambda: NOW + 120).command(
+        parse_mail_command("mail refresh"))
+    assert "3 could not be read" in text and "PA_MAIL_MAX_PER_FOLDER" not in text
+
+
+def test_overview_says_when_the_check_reached_its_limit(config, monkeypatch):
+    monkeypatch.setenv("PA_MAIL_MAX_PER_FOLDER", "10")
+    answer = scan_response([record(i, "Hallo") for i in range(1, 10)])
+    answer["accounts"][0]["folders"]["INBOX"]["skipped"] = 1  # nine read and one not: ten were asked for
+    svc = service(Config.from_env(), StubWorker(scan=answer))
+    text, _ = svc.command(parse_mail_command("mail refresh"))
+    assert "older mail not looked at (limit PA_MAIL_MAX_PER_FOLDER)" in text
+    view = svc.cache.load()
+    assert view.accounts[0].folders[0].cut is True and view.accounts[0].folders[0].skipped == 1
 
 
 def test_overview_shows_categories_and_labels(config):
@@ -791,6 +865,49 @@ def test_undo_that_stops_halfway_can_run_again(config, monkeypatch):
     assert second["back"] == [102]
 
 
+def test_undo_is_done_when_only_mails_changed_since_are_left(config, monkeypatch):
+    """Moved on or unflagged by the person: the worker went through, and the run must not come up again."""
+    passed = {"ok": True, "errors": [], "returned": [[101, 201]], "unflagged": [4], "skipped": 2, "code": None,
+              "back_code": "ok", "unflag_code": "ok"}
+    worker = SortWorker(unsort_answers=[passed])
+    svc = sort_service(config, monkeypatch, worker)
+    svc.sort_apply(force=True)
+    text, error = svc.sort_undo()
+    assert not error and "back in INBOX 1 · flag removed 1" in text
+    assert "2 changed since then and left as they are" in text
+    entry = svc._load_sort_state()[0][0]
+    assert entry["undone"] is True and entry["moved"] == [] and entry["flagged"] == []
+    text, error = svc.sort_undo()
+    assert error and "nothing to undo" in text
+
+
+def test_a_side_the_worker_did_not_finish_stays_open_next_to_a_finished_one(config, monkeypatch):
+    half = {"ok": False, "errors": [{"account": "webde1", "code": "timeout"}], "returned": [], "unflagged": [4],
+            "skipped": 1, "code": "timeout", "back_code": "timeout", "unflag_code": "ok"}
+    svc = sort_service(config, monkeypatch, SortWorker(unsort_answers=[half]))
+    svc.sort_apply(force=True)
+    _, error = svc.sort_undo()
+    entry = svc._load_sort_state()[0][0]
+    assert error and entry["undone"] is False and entry["moved"] == [[1, 101], [2, 102]] and entry["flagged"] == []
+
+
+def test_nothing_is_sorted_when_the_undo_log_cannot_be_saved(config, monkeypatch):
+    worker = SortWorker()
+    svc = sort_service(config, monkeypatch, worker)
+    monkeypatch.setattr(svc, "_save_sort_state", lambda entries, handled: False)
+    text, error = svc.sort_apply(force=True)
+    assert error and "webde1: not sorted (the undo log cannot be saved)" in text and "Undo:" not in text
+    assert not any(command == "sort" for command, _ in worker.calls)
+
+
+def test_undo_says_when_its_result_could_not_be_saved(config, monkeypatch):
+    svc = sort_service(config, monkeypatch, SortWorker())
+    svc.sort_apply(force=True)
+    monkeypatch.setattr(svc, "_save_sort_state", lambda entries, handled: False)
+    text, error = svc.sort_undo()
+    assert error and "back in INBOX 2" in text and "WARNING: the undo log could not be saved" in text
+
+
 def test_sort_log_drops_damaged_entries(config, monkeypatch):
     from personal_agent.statefiles import write_private_json
     good = {"id": "a1b2c3", "at": NOW, "account": "webde1", "folder": "Später", "uidvalidity": 7,
@@ -837,13 +954,12 @@ def test_a_second_run_leaves_decided_and_undone_mails_alone(config, monkeypatch)
     assert "nothing was changed" in svc.sort_preview() and "Would be flagged" not in svc.sort_preview()
 
 
-def test_no_answer_from_the_worker_leaves_a_pending_entry_for_a_hand_check(config, monkeypatch):
-    from personal_agent.mail import WorkerError
-
+@pytest.mark.parametrize("code", ["timeout", "no_answer"])
+def test_no_answer_from_the_worker_leaves_a_pending_entry_for_a_hand_check(config, monkeypatch, code):
     class DeadWorker(SortWorker):
         def call(self, command, payload, timeout_s=None):
             if command == "sort":
-                raise WorkerError("timeout")
+                raise WorkerError(code)
             return super().call(command, payload, timeout_s)
 
     svc = sort_service(config, monkeypatch, DeadWorker())
