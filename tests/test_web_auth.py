@@ -471,6 +471,56 @@ def test_cli_prints_a_one_time_link_and_lists_without_secrets(tmp_path, monkeypa
     assert main(["web", "reset", "marco"]) == 0 and "0 session(s) ended" in capsys.readouterr().out
 
 
+@pytest.fixture
+def cli_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("PA_WEB_ORIGIN", ORIGIN)
+    return tmp_path / "state"
+
+
+def test_cli_users_names_a_damaged_accounts_file(cli_state, capsys):
+    assert main(["web", "init", "anna"]) == 0
+    capsys.readouterr()
+    (cli_state / "web" / "users.json").write_text("{broken")
+    assert main(["web", "users"]) == 1
+    out = capsys.readouterr()
+    assert "no accounts" not in out.out and "users.json" in out.err and "unknown" in out.err
+
+
+def test_cli_users_lists_the_last_good_copy_of_a_damaged_file(cli_state, capsys):
+    assert main(["web", "init", "anna"]) == 0
+    assert main(["web", "reset", "anna"]) == 0  # the second write keeps the first as .last-good
+    capsys.readouterr()
+    (cli_state / "web" / "users.json").write_text("{broken")
+    assert main(["web", "users"]) == 1
+    out = capsys.readouterr()
+    assert "anna" in out.out and "last good copy" in out.err
+
+
+def test_cli_reset_changes_nothing_when_the_sessions_cannot_be_ended(cli_state, capsys):
+    assert main(["web", "init", "anna"]) == 0
+    before = (cli_state / "web" / "users.json").read_bytes()
+    sessions = cli_state / "web" / "sessions.json"
+    sessions.write_text("{broken")
+    sessions.chmod(0o600)
+    capsys.readouterr()
+    assert main(["web", "reset", "anna"]) == 1
+    out = capsys.readouterr()
+    assert "sessions.json" in out.err and "cleared" not in out.out and "#setup=" not in out.out
+    assert (cli_state / "web" / "users.json").read_bytes() == before
+
+
+def test_cli_reset_takes_no_role_and_keeps_the_one_of_the_account(cli_state, capsys):
+    assert main(["web", "init", "anna", "--role", "office"]) == 0
+    with pytest.raises(SystemExit) as refused:
+        main(["web", "reset", "anna", "--role", "owner"])
+    assert refused.value.code == 2
+    assert main(["web", "reset", "anna"]) == 0
+    assert Accounts(cli_state).get("anna")["role"] == "office"
+    assert main(["web", "reset", "ben"]) == 1 and "no such account" in capsys.readouterr().err
+
+
 def test_confirm_routes_need_a_fresh_factor_and_api_confirm_gives_one(web):
     server, base, config = web
     _, secret, done, headers = set_up(base, config)

@@ -687,6 +687,11 @@ def test_cli_mail_sort_is_off_until_switched_on(config, capsys):
     assert "PA_MAIL_SORT=on" in capsys.readouterr().out
     assert main(["mail", "sort", "--dry-run"]) == 0
     assert "nothing was changed" in capsys.readouterr().out
+    log = config.state_dir / "mail-sort-log.json"
+    log.write_text("{broken")
+    os.chmod(log, 0o600)
+    assert main(["mail", "sort", "--dry-run"]) == 1  # the real run would refuse as well
+    log.unlink()
     assert main(["mail", "undo"]) == 1
     assert "nothing to undo" in capsys.readouterr().out
     assert main(["mail", "undo", "xyz"]) == 1

@@ -1,9 +1,10 @@
-"""Command line: serve, escalate, status, simulate, chat, vault, plugins, brief, hooks, telegram, safety."""
+"""Command line of the personal agent. `personal-agent <command> --help` explains one command."""
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import http.client
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import personal_agent
 
@@ -22,6 +24,9 @@ from .config import Config, ConfigError, validate_pin
 from .conversation import Call
 from .escalation import SEVERITIES, Event
 from .status import clean_text, format_status_line, read_statuses, session_overview
+
+if TYPE_CHECKING:
+    from .remote import PinLockout
 
 
 def _cmd_serve(config: Config, _args: argparse.Namespace) -> int:
@@ -62,6 +67,9 @@ def _cmd_escalate(config: Config, args: argparse.Namespace) -> int:
         return 1
     except urllib.error.URLError as exc:
         print(f"could not reach the agent: {exc.reason}", file=sys.stderr)
+        return 1
+    except (OSError, http.client.HTTPException) as exc:  # connected, but no (complete) answer came back
+        print(f"could not reach the agent: {str(exc) or type(exc).__name__}", file=sys.stderr)
         return 1
     return 0
 
@@ -508,8 +516,12 @@ def _cmd_telegram(config: Config, args: argparse.Namespace) -> int:
 
     command = args.telegram_command
     if not config.telegram_token:
+        clear = command == "status" and args.clear_lock
+        if command == "status":  # the lockout also guards the one-time page, so it is usable without a bot
+            lockout = _clear_lock(config, clear)
+            _print_lock(lockout)
         print("[error] PA_TELEGRAM_TOKEN is not set", file=sys.stderr)
-        return 2
+        return 0 if clear else 2
     if command == "pair":
         return run_pairing(config, force=args.force, yes=args.yes, print_code=args.print_code)
     if command == "unpair":
@@ -527,16 +539,27 @@ def _telegram_unpair(config: Config) -> int:
     return 0
 
 
+def _clear_lock(config: Config, clear: bool) -> "PinLockout":
+    from .remote import PinLockout
+
+    lockout = PinLockout(config.state_dir)
+    if clear:
+        lockout.clear()
+        print("PIN lockouts cleared (a running serve picks this up at once)")
+    return lockout
+
+
+def _print_lock(lockout: "PinLockout") -> None:
+    wrong, disabled = lockout.status()
+    print(f"wrong approval PINs (24 h): {wrong}{' · level-3 remote approvals disabled' if disabled else ''}")
+
+
 def _telegram_status(config: Config, args: argparse.Namespace) -> int:
     from .notify import KINDS, resolve_route
-    from .remote import PinLockout
     from .telegram import OwnerStore, PairingStore, PollLock, TelegramClient, TelegramError
 
     client = TelegramClient.from_config(config)
-    lockout = PinLockout(config.state_dir)
-    if args.clear_lock:
-        lockout.clear()
-        print("PIN lockouts cleared (a running serve picks this up at once)")
+    lockout = _clear_lock(config, args.clear_lock)
     print(f"token: set (bot id {client.bot_id})")
     if not args.offline:
         try:
@@ -557,8 +580,7 @@ def _telegram_status(config: Config, args: argparse.Namespace) -> int:
     if pending is not None:
         print(f"pending pairing code: expires {time.strftime('%H:%M:%S', time.localtime(pending['expires_at']))}")
     print(f"poller running: {'yes' if PollLock(config.state_dir).held_elsewhere() else 'no'}")
-    wrong, disabled = lockout.status()
-    print(f"wrong approval PINs (24 h): {wrong}{' · level-3 remote approvals disabled' if disabled else ''}")
+    _print_lock(lockout)
     ready = owner is not None
     for kind in KINDS:
         route = resolve_route(config, kind, ready)
@@ -728,17 +750,23 @@ def _cmd_devices(config: Config, args: argparse.Namespace) -> int:
 
 def _cmd_web(config: Config, args: argparse.Namespace) -> int:
     """Accounts of the web app: a one-time setup link (15 min), reset, list. No secret is ever printed twice."""
-    from .web.auth import Accounts, AuthError, Sessions
+    from .statefiles import read_private_json
+    from .web.auth import MAX_FILE_BYTES, VERSION, Accounts, AuthError, Sessions
 
     accounts = Accounts(config.state_dir)
     if args.web_command in ("init", "reset"):
+        reset, ended = args.web_command == "reset", 0
         try:
-            token = accounts.start_setup(args.user, args.role, reset=args.web_command == "reset")
+            if reset and accounts.get(args.user) is not None:
+                # First: if the sessions cannot be ended, the factors stay as they are and nothing is half done.
+                ended = Sessions(config.state_dir).end_all(args.user)
+            token = accounts.start_setup(args.user, "owner" if reset else args.role, reset=reset)
+            if reset:  # a sign-in with the old factors between the two steps
+                ended += Sessions(config.state_dir).end_all(args.user)
         except (AuthError, ValueError, OSError) as exc:
             print(f"web: {exc}", file=sys.stderr)
             return 1
-        if args.web_command == "reset":
-            ended = Sessions(config.state_dir).end_all(args.user)
+        if reset:
             print(f"{args.user}: password, authenticator and recovery codes cleared, {ended} session(s) ended")
         base = config.web_origin or "https://<PA_WEB_ORIGIN>"
         print(f"setup link for {args.user}, valid 15 minutes, works once (open it only yourself):")
@@ -747,12 +775,18 @@ def _cmd_web(config: Config, args: argparse.Namespace) -> int:
             print("note: PA_WEB is off; the link works once serve runs with PA_WEB=on")
         return 0
     people = accounts.people()
-    if not people:
+    users_file = accounts.file.directory / accounts.file.name
+    broken = (os.path.lexists(users_file)
+              and read_private_json(users_file.parent, users_file.name, MAX_FILE_BYTES, VERSION) is None)
+    if broken:
+        print(f"web: {users_file} exists but cannot be read (damaged, wrong owner or a newer version); "
+              + ("the list below is the last good copy" if people else "the accounts are unknown"), file=sys.stderr)
+    elif not people:
         print("no accounts; create the first one with: personal-agent web init <id>")
     for user, role, has_password, has_totp, left in people:
         state = "ready" if has_password and has_totp else "setup pending"
         print(f"{user:<32} {role:<9} {state:<14} recovery codes left: {left}")
-    return 0
+    return 1 if broken else 0
 
 
 def _cmd_backup(config: Config, args: argparse.Namespace) -> int:
@@ -850,12 +884,13 @@ MAIL_SEND_HTTP = {
     401: "PA_API_TOKEN here differs from the one of `personal-agent serve`",
     404: "serve does not offer sending (an older version, or this is no local call)",
     429: "another send is waiting for its approval; finish or let it expire first",
-    503: "serve has no approval page (PA_PUBLIC_APPROVAL_URL, PA_APPROVAL_PIN) or no mail configuration",
+    503: "serve has no approval page (PA_PUBLIC_APPROVAL_URL with PA_NTFY_URL or PA_DISCORD_WEBHOOK) "
+         "or no mail configuration",
 }
 
 
 def mail_send_via_serve(config: Config, ref: str, write=print, opener=None) -> tuple[str, bool]:  # noqa: ANN001
-    """`mail send`: the running `serve` asks for the level-3 approval (one-time link with tap, approval PIN
+    """`mail send`: the running `serve` asks for the level-3 approval (one-time link: confirmation word
     and send code) and sends the draft itself, so the send code never reaches this process. No serve or no
     PA_API_TOKEN means nothing is sent, never a fallback."""
     if not config.api_token:
@@ -867,8 +902,8 @@ def mail_send_via_serve(config: Config, ref: str, write=print, opener=None) -> t
     request.add_unredirected_header("Authorization", f"Bearer {config.api_token}")
     request.add_header("Content-Type", "application/json")
     minutes = max(1, round(config.approval_timeout_s / 60))
-    write(f"[approval link goes out now: approve on the page with the approval PIN and the send code "
-          f"within {minutes} min]")
+    write(f"[approval link goes out now: type the confirmation word and the send code from the "
+          f"authenticator app on the page within {minutes} min]")
     try:  # the answer waits for the approval and the worker; serve gives up before this does
         with (opener or local_opener())(request, timeout=config.approval_timeout_s + config.mail_timeout_s + 30) \
                 as response:
@@ -914,7 +949,8 @@ def _cmd_mail_read(config: Config, args: argparse.Namespace) -> int:
             return 1 if error else 0
         if args.dry_run:
             print(service.sort_preview(force=args.refresh))
-            return 0
+            # the preview names a damaged undo log; the exit code says so too, like the real run
+            return 1 if service._load_sort_state() is None else 0
         text, error = service.sort_apply(force=args.refresh)
         print(text)
         return 1 if error else 0
@@ -1170,7 +1206,8 @@ def build_parser() -> argparse.ArgumentParser:
                        ("reset", "clear password, authenticator and recovery codes; new setup link")):
         cmd = web_sub.add_parser(name, help=text)
         cmd.add_argument("user", help="login id: a-z, 0-9, - and _")
-        cmd.add_argument("--role", default="owner", choices=("owner", "office", "employee", "device"))
+        if name == "init":  # a reset keeps the role of the account
+            cmd.add_argument("--role", default="owner", choices=("owner", "office", "employee", "device"))
     web_sub.add_parser("users", help="list the accounts (never a secret)")
 
     mail = sub.add_parser("mail", help="the read-only mail reader (PA_MAIL_CONFIG)")
@@ -1198,8 +1235,9 @@ def build_parser() -> argparse.ArgumentParser:
     mail_undo = mail_sub.add_parser("undo", help="undo a sort run: mails back to INBOX, flags off")
     mail_undo.add_argument("run", nargs="?", help="the run id from mail sort (default: the latest)")
     mail_send = mail_sub.add_parser("send", help="send the own draft for one mail after a level-3 approval "
-                                                 "(one-time page with approval PIN and send code; serve sends "
-                                                 "it, needs PA_MAIL_SEND=on and the hardened worker)")
+                                                 "(one-time page: confirmation word and the send code from the "
+                                                 "authenticator app; serve sends it, needs PA_MAIL_SEND=on "
+                                                 "and the hardened worker)")
     mail_send.add_argument("id")
     mail_send.add_argument("--mark", choices=("sent", "draft"),
                            help="settle an open send after looking into your sent mail (sends nothing)")
