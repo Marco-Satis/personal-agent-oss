@@ -40,7 +40,7 @@ from .textsafe import is_unsafe
 log = logging.getLogger(__name__)
 
 ROOT_NAME = "Nightporch-Dateien"
-MAX_ROOTS = 1                       # more roots only with Marco's own decision and a separate commit
+MAX_ROOTS = 1                       # more roots only with the owner's own decision and a separate commit
 APP_DIR = ".nightporch"             # journal, trash, incoming: owned by the app, invisible to everybody
 
 MAX_NAME_BYTES = 255

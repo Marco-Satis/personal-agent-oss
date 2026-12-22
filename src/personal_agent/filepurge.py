@@ -1,4 +1,4 @@
-"""The daily trash clock of the file area (MB666): a dry run until Marco switches permanent clean-up on.
+"""The daily trash clock of the file area: a dry run until the owner switches permanent clean-up on.
 
 Once a day after RUN_AFTER (local time) the scheduler looks at the trash of the registered root:
 

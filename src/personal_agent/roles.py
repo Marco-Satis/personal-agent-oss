@@ -12,7 +12,7 @@ assistant ask it, they never keep their own copy. `needs_passkey(action)` marks 
 need a fresh passkey check. `may_approve_level3` is the four-eyes rule: with more than one owner,
 nobody approves a level-3 action they started themselves.
 
-The revenue target is visible to every role (Marco 16.11.2026: employees may see it).
+The revenue target is visible to every role (decided 2026-11-16: employees may see it).
 """
 
 from __future__ import annotations

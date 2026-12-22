@@ -319,7 +319,7 @@ def state_dir_from(environ: Mapping[str, str] | None = None) -> Path:
         _ENVIRON.reset(token)
 
 
-# Pinned model id (Marco 14.11.2026, B7): an alias like "sonnet" silently moves to the next release.
+# Pinned model id (decided 2026-11-14): an alias like "sonnet" silently moves to the next release.
 # Checked against the Claude models overview on 14.11.2026. PA_CLAUDE_MODEL still accepts an alias.
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 
@@ -436,7 +436,7 @@ class Config:
     security_push: str = "auto"  # PA_SECURITY_PUSH: auto | on | off (browser web push for security notices, 2d)
     mail_summary_model: str | None = None  # PA_MAIL_SUMMARY_MODEL: local model that summarizes for "full"
     ollama_url: str = DEFAULT_OLLAMA_URL   # PA_OLLAMA_URL: loopback only, mail text never leaves the machine
-    # names of saved settings that settings.load_config left out because they no longer pass; never values.
+    # names of saved settings (or "settings.json" itself) that settings.load_config left out; never values.
     # No variable of its own: the watcher and the system view report it.
     settings_dropped: tuple[str, ...] = ()
 
@@ -801,7 +801,7 @@ class Config:
 
     def check_serve(self) -> None:
         """Checks that only matter when the HTTP server runs."""
-        # Phone escalation is optional (Marco 15.11.2026, MB195 B): without PA_CALL_TO and PA_CALL_PIN
+        # Phone escalation is optional (decided 2026-11-15): without PA_CALL_TO and PA_CALL_PIN
         # serve still starts, alerts still go to the notice channels, nobody is called.
         if self.api_token is not None and len(self.api_token) < 24:
             raise ConfigError("PA_API_TOKEN must be at least 24 characters long")

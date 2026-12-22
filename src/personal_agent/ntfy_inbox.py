@@ -1,6 +1,6 @@
 """Talk to the assistant over ntfy: the owner writes into the same topic the agent posts to.
 
-One topic for notices and conversation (Marco 15.11.2026: "messages and answers in one place").
+One topic for notices and conversation (decided 2026-11-15: "messages and answers in one place").
 `serve` polls the topic (PA_NTFY_INBOUND=on, default off) and treats every message that is not
 the agent's own as the owner's message:
 

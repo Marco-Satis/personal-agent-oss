@@ -1085,7 +1085,7 @@ def parse_focus_command(text: str) -> FocusCommand | None:
     A command starts with "/" directly followed by its word: "/fokus Angebot schreiben",
     "/erledigt 7", "/rückblick ...". Everything else goes on to the assistant, so a sentence
     like "review the draft" or "done with the call" is never taken for a shortcut (Tiefen-Audit
-    T-14, Marco 15.12.2026). "!/fokus ..." and "!fokus ..." always go to the assistant.
+    decided 2026-12-15). "!/fokus ..." and "!fokus ..." always go to the assistant.
     """
     s = (text or "").strip()
     if not s.startswith("/"):
@@ -1411,7 +1411,7 @@ class FocusService:
     def own_change(self, cmd: FocusCommand) -> bool:
         """Whether the command only reads or touches the person's own or the shared lists.
 
-        Those changes the assistant may make without asking (Marco 17.11.2026); a change to
+        Those changes the assistant may make without asking (decided 2026-11-17); a change to
         another person's list needs the person's approval. Unknown or invisible items count
         as not own, so the asking path gives the usual "no item" answer.
         """

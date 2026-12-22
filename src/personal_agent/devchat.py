@@ -1,6 +1,6 @@
 """Talk to the assistant from a phone shortcut (iOS Shortcuts, Android Tasker): POST /chat.
 
-A thin client, no logic on the phone (Marco 17.11.2026): the shortcut dictates, posts the text
+A thin client, no logic on the phone (decided 2026-11-17): the shortcut dictates, posts the text
 and reads the answer aloud. Everything runs here.
 
 Access (PA_CHAT_DEVICES=on, default off), three locks:

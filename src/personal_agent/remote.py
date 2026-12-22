@@ -703,7 +703,7 @@ class ApprovalInbox:
         Level 2: any role that may approve level 2 (an employee only for their own request).
         Level 3: an owner with a fresh second factor (`confirmed`) instead of the PIN, and with more
         than one owner never their own request (four-eyes rule, roles.may_approve_level3). MB334
-        (Marco 24.11.2026): a request the assistant started counts as one of the person it acts for
+        (decided 2026-11-24): a request the assistant started counts as one of the person it acts for
         (`acting_for`); is that unknown while there are several owners, the approval is refused.
         """
         with self._lock:
