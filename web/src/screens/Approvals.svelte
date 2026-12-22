@@ -139,7 +139,6 @@
         <dl class="meta">
           <div><dt>Werkzeug</dt><dd>{selected.tool}</dd></div>
           <div><dt>Ausgelöst durch</dt><dd>{originText(selected.origin)}</dd></div>
-          <div><dt>Nummer</dt><dd class="num">{selected.number}</dd></div>
         </dl>
         {#if selected.context}
           <p class="status-line warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><span>Der Auftrag kann aus Notiztext oder einer Erweiterung stammen. Lies ihn genau, bevor du freigibst.</span></p>
@@ -160,7 +159,7 @@
       {#if router.param}
         <p class="status-line warn" role="status"><span>Diese Freigabe gibt es nicht mehr. Sie ist entschieden oder abgelaufen.</span></p>
       {/if}
-      <p class="lead">Der Assistent bereitet vor, du entscheidest. Schreiben braucht ein Okay (Stufe 2), Senden, Löschen oder Bezahlen zusätzlich den Sende-Code (Stufe 3).</p>
+      <p class="lead">Der Assistent bereitet vor, du entscheidest. Schreiben braucht ein Okay (Stufe&nbsp;2), Senden, Löschen oder Bezahlen zusätzlich den Sende-Code (Stufe&nbsp;3).</p>
       <section class="card list-card" aria-labelledby="open-h">
         <div class="sec-head">
           <h2 id="open-h">Wartet auf dich</h2>
