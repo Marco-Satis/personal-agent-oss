@@ -41,6 +41,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import re
 import signal
 import sys
@@ -917,6 +918,27 @@ def start_proactive_thread(config: Config, stop: threading.Event,
     return thread
 
 
+def start_mirror_thread(config: Config, stop: threading.Event) -> threading.Thread | None:
+    """Copies of the assistant's decision journal for a local memory service (decision_mirror.py), or None when off.
+
+    A setting that cannot work switches only the copies off, never the server.
+    """
+    from .decision_mirror import MirrorScheduler, target_from_env
+
+    try:
+        target = target_from_env(os.environ)
+    except ValueError as exc:  # names the variable, never the key
+        log.error("decision journal copies off: %s", exc)
+        return None
+    if target is None:
+        return None
+    thread = threading.Thread(target=_brief_loop, args=(MirrorScheduler(config.state_dir, target), stop, 300),
+                              kwargs={"name": "journal-mirror"}, daemon=True, name="journal-mirror")
+    thread.start()
+    log.info("decision journal is copied to the memory service on this machine")
+    return thread
+
+
 def serve(config: Config) -> None:
     config.validate_for_serve()
     if config.web_enabled:
@@ -976,6 +998,7 @@ def _serve_locked(config: Config) -> None:
     start_rhythm_thread(config, stop, notifier)
     start_trash_thread(config, stop, notifier)
     start_proactive_thread(config, stop, notifier)
+    start_mirror_thread(config, stop)
     from .mailpoll import start_mail_poll_thread
 
     start_mail_poll_thread(config, stop, notifier)  # off unless PA_MAIL_POLL_MIN is set

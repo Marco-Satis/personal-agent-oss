@@ -1,6 +1,7 @@
 """Copies of the decision journal in a local memory service. A made-up service, no network beyond loopback."""
 
 import json
+import logging
 import threading
 import urllib.error
 from datetime import datetime
@@ -8,10 +9,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from personal_agent import decision_mirror, positive
+from personal_agent import decision_mirror, positive, server
 from personal_agent.agent_decisions import Draft
-from personal_agent.decision_mirror import MirrorError, Target, memory_text, mirror_pending, target_from_env
-from personal_agent.focus import FocusStore
+from personal_agent.config import Config
+from personal_agent.decision_mirror import (MirrorError, MirrorScheduler, Target, memory_text, mirror_pending,
+                                            target_from_env)
+from personal_agent.focus import DB_FILE, OWNER_ID, FocusStore
 
 T0 = datetime(2026, 12, 15, 9, 0).timestamp()
 TARGET = Target("http://127.0.0.1:9", "test-key", ("agent-decision",))
@@ -180,3 +183,52 @@ def test_the_request_carries_the_key_and_follows_no_redirect(journal):
 def test_the_text_of_an_entry_needs_no_optional_field(journal):
     journal.propose("anna", [draft(alternatives=(), basis=())])
     assert memory_text(journal.entries("anna")[0]).count("\n") == 2
+
+
+# --- the clock in serve ------------------------------------------------------------------------------------
+
+def test_the_clock_copies_only_what_belongs_to_the_owner(journal, tmp_path):
+    journal.propose(OWNER_ID, [draft(1)])
+    journal.propose("anna", [draft(2)])
+    service = Service()
+    clock = MirrorScheduler(tmp_path, TARGET, clock=lambda: T0, post=service)
+    assert clock.tick() == 1 and clock.tick() == 0
+    assert len(service.bodies) == 1 and "point 1" in service.bodies[0]["content"]
+    assert len(journal.unmirrored("anna")) == 1
+
+
+def test_the_clock_creates_no_database(tmp_path):
+    assert MirrorScheduler(tmp_path, TARGET, post=Service()).tick() == 0
+    assert not (tmp_path / DB_FILE).exists()
+
+
+def test_a_service_that_is_away_is_logged_once_until_it_is_back(journal, tmp_path, caplog):
+    journal.propose(OWNER_ID, [draft(1), draft(2)])
+    away = urllib.error.URLError("refused")
+    clock = MirrorScheduler(tmp_path, TARGET, clock=lambda: T0,
+                            post=Service(away, away, STORED, away, STORED))
+    with caplog.at_level(logging.WARNING):
+        assert [clock.tick(), clock.tick()] == [0, 0]
+        assert len(caplog.records) == 1 and "test-key" not in caplog.text and "point" not in caplog.text
+        assert clock.tick() == 0          # the first is stored, the second is refused: the text did not change
+        assert clock.tick() == 1
+    assert len(caplog.records) == 1
+    assert journal.unmirrored(OWNER_ID) == []
+
+
+def test_the_thread_runs_only_with_an_address_and_a_bad_setting_stops_nothing_else(tmp_path, monkeypatch, caplog):
+    config = Config(state_dir=tmp_path, status_dir=tmp_path / "s", language="en")
+    stop = threading.Event()
+    stop.set()   # the loop ends at once, the thread does not outlive the test
+    monkeypatch.delenv("PA_JOURNAL_MIRROR_URL", raising=False)
+    assert server.start_mirror_thread(config, stop) is None
+    monkeypatch.setenv("PA_JOURNAL_MIRROR_URL", "http://192.0.2.1:8000")
+    monkeypatch.setenv("PA_JOURNAL_MIRROR_TOKEN", "test-key")
+    with caplog.at_level(logging.ERROR):
+        assert server.start_mirror_thread(config, stop) is None
+    assert "PA_JOURNAL_MIRROR_URL" in caplog.text and "test-key" not in caplog.text
+    monkeypatch.setenv("PA_JOURNAL_MIRROR_URL", "http://127.0.0.1:9")
+    thread = server.start_mirror_thread(config, stop)
+    assert thread is not None and thread.name == "journal-mirror" and thread.daemon
+    thread.join(timeout=5)
+    assert not thread.is_alive()

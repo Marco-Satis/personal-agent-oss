@@ -15,14 +15,19 @@ only the person whose service it is, and entries marked private are left out (``
 from __future__ import annotations
 
 import json
+import logging
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Mapping
 
 from .agent_decisions import AgentDecision, AgentDecisions
+from .focus import DB_FILE, OWNER_ID, FocusStore
 from .mailsum import _NoRedirect, loopback_url
 
+log = logging.getLogger(__name__)
 
 DEFAULT_TAGS = ("agent-decision",)
 TIMEOUT_S = 10
@@ -104,6 +109,32 @@ def mirror_pending(journal: AgentDecisions, person_id: str, target: Target, limi
         journal.mark_mirrored(person_id, entry.id)
         done += 1
     return done
+
+
+class MirrorScheduler:
+    """The clock of `serve`: copies the owner's entries. A refusal is logged once until it changes or ends."""
+
+    def __init__(self, state_dir: Path, target: Target, clock: Callable[[], float] = time.time,
+                 post: Post | None = None) -> None:
+        self.state_dir = Path(state_dir)
+        self.target = target
+        self.clock = clock
+        self.post = post
+        self._said = ""
+
+    def tick(self) -> int:
+        if not (self.state_dir / DB_FILE).is_file():   # nothing written yet; do not create the database for this
+            return 0
+        try:
+            done = mirror_pending(FocusStore(self.state_dir, clock=self.clock).journal, OWNER_ID, self.target,
+                                  post=self.post)
+        except MirrorError as exc:
+            if str(exc) != self._said:
+                log.warning("decision journal not copied, will try again: %s", exc)
+                self._said = str(exc)
+            return 0
+        self._said = ""
+        return done
 
 
 def _send(post: Post, target: Target, body: bytes) -> bytes:

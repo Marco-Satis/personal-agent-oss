@@ -259,7 +259,8 @@ before Friday" goes to the assistant as usual:
 /fokus Angebot schreiben      # add to your focus list; a fourth open item goes to "later" instead
 /fokus gemeinsam Steuer       # add to the shared list
 /fokus #12 [gemeinsam]        # move item 12 (e.g. from the inbox) to a focus list; refused when it is full
-/erledigt 12 · /verwerfen 12  # done / dropped; nothing is ever deleted, but a drop cannot be undone yet
+/erledigt 12 · /verwerfen 12  # done / dropped; nothing is ever deleted
+/wieder 12                    # take "done" or "dropped" back
 /matrix 12 sofort|planen|abgeben|streichen   # Eisenhower: do, plan, hand over, drop
 /rückblick [<highlight>] · /guter tag sport paar …   # evening review: 1-2 highlights, what made a good day
 /inbox|/später|/einkauf|/freude [privat] [<text>]    # show a list, or add to it
@@ -268,6 +269,7 @@ before Friday" goes to the assistant as usual:
 /übertrag                           # carry your open focus items over to the next day
 /punkt [privat] <text> [bis 20.12.|wenn <condition>] [<n> min]   # an open point with a deadline or a condition
 /punkt erledigt|verwerfen P3 · /punkte                           # finish or drop a point, list the open ones
+/punkt wieder P3                                                 # take that back; a dropped mail suggestion is parked again
 ```
 
 Open points (steward, stage V0) are kept apart from the three focus items: no limit of three, a deadline
@@ -304,7 +306,20 @@ Stage V4 adds the decision log and takes a suggested deadline over, still withou
 /punkt frist P3 20.12.                                  # set the deadline of an open point (today or later)
 ```
 
-Only your own input writes here: the assistant tool, mail and imports cannot record a decision, set a deadline or mark
+The assistant keeps a journal of its own next to your log: each suggestion of the plan is noted once with what it rests
+on and why. It only records suggestions. The list of areas in which the program may decide alone (`positive.py`) is empty,
+and an entry never counts as your decision. If an entry stays unfinished, the watcher reports it (`journal`).
+
+The journal can be copied to a memory service on the same machine. This is off until an address is set. The database
+stays the source; `serve` sends what is missing every five minutes and tries again after a failure:
+
+```
+PA_JOURNAL_MIRROR_URL=http://127.0.0.1:8000   # loopback only; anything else is refused and logged
+PA_JOURNAL_MIRROR_TOKEN=...                   # sent as a bearer token
+PA_JOURNAL_MIRROR_TAGS=agent-decision         # comma-separated, this is the default
+```
+
+Only your own input writes to the decision log: the assistant tool, mail and imports cannot record a decision, set a deadline or mark
 anything as passed on. "Passed on" is a note in the log and sends nothing anywhere. A suggested day from `/punkte` or
 `/zeit` stays a suggestion; the line shows the command that takes it over. The audit log holds area, operation, actor and
 id only, never the text or the date.

@@ -79,6 +79,7 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 | `config.py`, `settings.py`, `modules.py` | Configuration from the environment; the fixed list of settings the app may change (`state_dir/web/settings.json`, the environment wins); the built-in modules an installation switches on |
 | `roles.py`, `audit.py` | The four roles and what each may do; the log of decided approvals and changes |
 | `focus.py`, `steward.py`, `availability.py` | Focus lists, inbox, shopping list, open points and the decision log in one SQLite file; the plan for open points (pure functions); the working plan file (3c-2) |
+| `agent_decisions.py`, `positive.py`, `decision_mirror.py` | The assistant's own journal: what it suggested, on what grounds and why; the list of areas it may decide alone (empty); optional copies of the journal to a memory service on the same machine |
 | `rhythm.py`, `timeaware.py` | The optional midday, evening and weekly updates; the time line in front of a model turn |
 | `mail.py`, `mail_worker.py`, `mailconfig.py`, `mailparse.py`, `mailtriage.py`, `mailpoll.py`, `mailsum.py`, `mail_mcp.py` | Mail: the commands without a model; the one process that holds the passwords (reading, drafts, and the opt-in sorting and approved sending); its config file; parsing to inert text; sorting rules and the payment check; the timer and its push; the summary by a local model; the `pa-mail` MCP server |
 | `files.py`, `fdtree.py`, `filecatalog.py`, `filejournal.py`, `fileorganize.py`, `fileupload.py`, `filetrash.py`, `filepurge.py`, `filetool.py` | The file area (3f-3 to 3f-7): access through directory descriptors, catalog, change journal and undo, ordering, upload, trash (the only place that deletes), its daily clock, the assistant's tool |
@@ -371,6 +372,11 @@ outside service, and it runs unattended. Hence:
   mail or imports can only create a "parked" suggestion that the person accepts. A condition is shown as a
   question and never evaluated. The audit log gets area `point`, the operation and the id, never the text.
   `GET /api/today` carries the open points as data, and the screen `Heute` shows them read only.
+- Journal of the assistant (`agent_decisions` in the same database): the plan's suggestions are noted once each with
+  basis and reason, separate from `decisions`, and per person. Nothing in it is ever read as the person's own
+  decision, and `positive.AREAS`, the list of areas the program may decide alone, is empty. The watcher reports
+  entries that never finished. With `PA_JOURNAL_MIRROR_URL` (loopback only, off by default) `serve` copies the
+  owner's entries to a local memory service every five minutes; the database stays the source.
 - Working plan (steward V2): `steward.plan` is a pure function (no I/O, no model) from open points, an
   availability and a fixed `today` to days with blocks of at most three points, oldest first. Budget per day by
   type (`frei` 60, `arbeit` 20, `wenig` 0 minutes, changeable), at most two tasks of 30 minutes or more per day,
