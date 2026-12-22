@@ -356,13 +356,30 @@ def test_dry_mode_pauses_but_keeps_the_notice_for_when_it_goes_live(config, _env
     assert [k for _, _, k in notifier.sent] == [f"proactive_{proactive_outcome.RULE_PAUSE}_{RULE}"]
 
 
-def test_a_notice_held_back_by_the_quiet_hours_is_tried_again_the_next_day(config, _env):
+def test_a_notice_that_waits_for_the_next_brief_is_not_sent_again(config, _env):
     _env.setenv("PA_PROACTIVE", "on")
-    _env.setenv("PA_PROACTIVE_QUIET", "0-23")  # 09:00 lies inside
+    _env.setenv("PA_PROACTIVE_QUIET", "9-8")  # 09:00 lies inside
     for i in range(6):
         seed_sent(config, f"item{100 + i}", T0 - (14 - 2 * i) * DAY)
     notifier, clock = Notifier(), Clock()
     run_scheduler(config, clock, notifier)
+    assert notifier.sent == [] and paused(config)[RULE]["reported"] is True
+    assert "pausiert" in proactive.collected_lines(config.state_dir, datetime.fromtimestamp(T0 + 60))[0]
+    _env.delenv("PA_PROACTIVE_QUIET")
+    clock.now = T0 + DAY
+    run_scheduler(config, clock, notifier)
+    assert notifier.sent == []
+
+
+def test_a_notice_that_could_not_be_kept_is_tried_again_the_next_day(config, _env):
+    _env.setenv("PA_PROACTIVE", "on")
+    _env.setenv("PA_PROACTIVE_QUIET", "9-8")
+    for i in range(6):
+        seed_sent(config, f"item{100 + i}", T0 - (14 - 2 * i) * DAY)
+    notifier, clock = Notifier(), Clock()
+    with _env.context() as broken:
+        broken.setattr(proactive, "_store_collected", lambda *_a: False)
+        run_scheduler(config, clock, notifier)
     assert notifier.sent == [] and paused(config)[RULE]["reported"] is False
     _env.delenv("PA_PROACTIVE_QUIET")
     clock.now = T0 + DAY

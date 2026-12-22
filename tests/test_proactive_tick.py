@@ -264,8 +264,8 @@ def test_quiet_hours_and_the_daily_limit_hold_back(config, _env):
     scheduler(config, notifier=notifier).tick()
     assert len(notifier.sent) == 2
     assert sorted(e["decision"] for e in journal(config)) == ["collected", "sent", "sent"]
-    # quiet hours reaching into the run window: nothing is sent, everything is journaled as suppressed
-    _env.setenv("PA_PROACTIVE_QUIET", "0-23")
+    # quiet hours that last beyond midnight: nothing is sent, everything is journaled as suppressed
+    _env.setenv("PA_PROACTIVE_QUIET", "9-8")
     notifier2 = Notifier()
     ProactiveScheduler(config, notifier=notifier2, clock=Clock(T0 + 8 * DAY)).tick()
     assert notifier2.sent == []
@@ -283,6 +283,51 @@ def test_the_run_waits_until_after_the_quiet_hours(config, _env):
     sched.clock.now = T0
     sched.tick()
     assert len(notifier.sent) == 1
+
+
+@pytest.mark.parametrize("quiet,end", [("22-9", 9), ("0-23", 23)])
+def test_quiet_hours_beyond_eight_postpone_the_run_instead_of_silencing_it(config, _env, quiet, end):
+    add_waiting(config, "2026-12-10")
+    _env.setenv("PA_PROACTIVE", "on")
+    _env.setenv("PA_PROACTIVE_QUIET", quiet)
+    notifier = Notifier()
+    sched = scheduler(config, clock=Clock(), notifier=notifier)
+    for minute in range(8 * 60, end * 60, 30):
+        sched.clock.now = datetime(2026, 12, 18, minute // 60, minute % 60).timestamp()
+        sched.tick()
+    assert notifier.sent == [] and journal(config) == [] and sched._attempts == 0
+    sched.clock.now = datetime(2026, 12, 18, end, 0).timestamp()
+    sched.tick()
+    assert len(notifier.sent) == 1 and [e["decision"] for e in journal(config)] == ["sent"]
+
+
+def test_every_overdue_item_gets_its_turn(config, _env):
+    """More overdue items than one run hands over: the ones suggested this week make room for the others."""
+    _env.setattr(proactive_tick, "MAX_PER_RULE", 2)
+    _env.setenv("PA_PROACTIVE", "on")
+    ids = [add_waiting(config, f"2026-12-{day:02d}") for day in (10, 11, 12)]
+    notifier, clock = Notifier(), Clock()
+    scheduler(config, clock=clock, notifier=notifier).tick()
+    clock.now = T0 + DAY
+    scheduler(config, clock=clock, notifier=notifier).tick()
+    assert [key for _, _, key in notifier.sent] == [f"proactive_wait.overdue_item{i}" for i in ids]
+
+
+def test_the_checks_see_items_beyond_the_display_limit(config, _env):
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    store = FocusStore(config.state_dir, clock=lambda: T0)
+    store.add(ME, "first", "focus")
+    conn = sqlite3.connect(config.state_dir / DB_FILE)
+    try:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(items)") if row[1] != "id"]
+        for _ in range(40):
+            conn.execute(f"INSERT INTO items ({', '.join(cols)}) SELECT {', '.join(cols)} FROM items WHERE id = 1")
+        conn.execute("UPDATE items SET waiting_for = 'x', waiting_until = '2026-12-10' WHERE id = 41")
+        conn.commit()
+    finally:
+        conn.close()
+    assert wait_overdue_triggers(config, T0) == [("item41", {"item": 41, "days": 8})]
+    assert proactive_tick.wait_overdue_outcome(config, "item41", T0, T0) is None   # open, not "taken up"
 
 
 def test_a_failing_source_is_skipped_and_the_others_still_run(config, _env, caplog):
