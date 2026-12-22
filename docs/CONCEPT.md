@@ -523,7 +523,8 @@ The person's other sessions belong to other projects and run with full user priv
 only **reads** about them:
 
 - **Sources.** By default the status files that `hooks/claude_status_hook.py` writes (UserPromptSubmit,
-  PreToolUse and PostToolUse → working, Notification, Stop, StopFailure → error, SessionEnd). `personal-agent hooks snippet`
+  PreToolUse and PostToolUse → working, Notification, Stop, StopFailure → error, SessionEnd). Notifications that
+  only inform, such as `auth_success`, leave the state as it is. `personal-agent hooks snippet`
   prints the settings snippet with absolute paths to the packaged copy of the hook; it never opens,
   reads or writes a settings file, because `~/.claude` is the person's territory. Optionally
   (`PA_SESSIONS_SOURCE=agents|both`) the documented `claude agents --json`, merged by session id with
@@ -961,7 +962,8 @@ Limits survive a restart.
 What the assistant may cost depends on the access mode (`PA_ACCESS_MODE`). In the mode `api` every token is
 billed: the spend guard (`spend.py`) books the cost Claude Code reports for each turn and refuses the next turn once the
 day or month cap is reached (`PA_SPEND_CAP_DAY_USD`, default 3; `PA_SPEND_CAP_MONTH_USD`, default 40). Turns that
-are already running can overrun a cap, so a spend limit in the Claude Console stays the outer bound.
+are already running can overrun a cap, so a spend limit in the Claude Console stays the outer bound. Paid turns also
+stay off while the lock of the spend ledger (`spend.lock`) cannot be opened, because their cost could not be booked.
 
 In the mode `subscription`, the default, the assistant uses only the subscription, never paid usage. Before each chat
 turn the quota guard checks the last `rate_limit_event` Claude Code reported. It refuses the turn without starting any

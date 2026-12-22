@@ -748,6 +748,8 @@ personal-agent web users           # who exists, whether set up, recovery codes 
 personal-agent web reset alpha     # clears password, authenticator and recovery codes, ends all sessions
 ```
 
+If a session opened during the reset cannot be ended, the link is still printed, the error goes to stderr and the
+command exits with 1; run the reset again.
 A reset keeps the role of the account and also forgets its browsers for notices. `me`, `shared` and `system` are
 reserved and cannot be the name of a new account.
 

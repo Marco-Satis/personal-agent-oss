@@ -1,7 +1,7 @@
 """Proactive agent, stage P0: rule register, shared throttle and journal (stdlib only, no model, no network).
 
 Nothing here is wired into `serve` yet and nothing sends by itself: delivery is an injected `deliver`
-function, and the default mode is `dry` (decide and journal, deliver nothing). The existing timers (brief,
+function, and the default mode is `dry` (decide and journal, deliver nothing); `serve` runs the round only when PA_PROACTIVE is set. The existing timers (brief,
 rhythm, mail poll, watcher, roadmap, trash clock) are listed as descriptive, informative entries
 (`existing=True`) so the register shows what already runs; they never pass through this throttle.
 

@@ -9,7 +9,7 @@ A service cannot report its own death, so there are two parts:
   on the local port (and the web port when PA_WEB=on), the age of alive.json, the age of the newest
   backup and the last restore probe, and, once a job has left a mark, the age of the last morning
   brief, of the rhythm updates and of the daily metrics line (C4-16: a job that silently stopped
-  must not wait for Marco to miss its message). It sends an alert only when the state changes (fine -> trouble,
+  must not wait for the owner to miss its message). It sends an alert only when the state changes (fine -> trouble,
   trouble -> other trouble, trouble -> fine; a further thread, slot, file or setting of a known kind of
   trouble counts as other trouble) and at most one reminder every 6 hours. The state lives in state/watch.json;
   while that file cannot be written (full disk) a substitute mark in the user's runtime folder keeps the notice
@@ -435,7 +435,7 @@ def _aside_findings(config: "Config", now: float, t: dict) -> list[Finding]:
     """State files that were set aside as unusable lately (O-06b).
 
     `read_private_json(set_aside=True)` and the task board move an unreadable or too-new state file next to itself
-    instead of overwriting it (O-06), and the program then runs as if it were empty. Nothing else would tell Marco
+    instead of overwriting it (O-06), and the program then runs as if it were empty. Nothing else would tell the owner
     that something was lost, so the check names the file for ASIDE_WINDOW_DAYS days after the newest set-aside.
     Older files stay in the folder for a look but raise no alarm, so the finding ends by itself and the end is
     announced. The state folder itself and its web folder (settings.json) are listed; the text carries the names of the
