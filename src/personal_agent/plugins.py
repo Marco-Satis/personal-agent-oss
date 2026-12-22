@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING
 
 import personal_agent
 
+from .statefiles import file_lock
 from .textsafe import is_invisible
 
 if TYPE_CHECKING:
@@ -1063,7 +1064,8 @@ def _install(config: "Config", report: CheckReport, files: dict[str, bytes], nam
     """Copy, swap and register. On any failure the previous state is restored:
 
     the new copy is removed and a replaced plugin moved back, so the registry and the
-    plugins folder always agree.
+    plugins folder always agree. The swap and the registry change run under one lock:
+    two commands at once would otherwise lose one of the entries.
     """
     directory = _prepare_plugins_dir(config)
     staging: Path | None = Path(tempfile.mkdtemp(prefix=".staging-", dir=directory))
@@ -1076,35 +1078,36 @@ def _install(config: "Config", report: CheckReport, files: dict[str, bytes], nam
         copied = check_plugin(staging)
         if not copied.ok or copied.digest != report.digest:
             raise PluginError("plugin changed while copying")
-        entries, _corrupt = load_registry(config)
-        entries[name] = {"digest": report.digest, "version": report.version, "enabled_at": int(time.time())}
-        if os.path.lexists(target):
-            if not replace:
-                raise PluginError("already enabled; use --replace")
-            info = os.lstat(target)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                raise PluginError("the existing plugin entry is not a real directory; remove it by hand")
-            old = directory / f".old-{secrets.token_hex(6)}"
-            os.replace(target, old)
-            try:
+        with file_lock(_registry_path(config)):
+            entries, _corrupt = load_registry(config)
+            entries[name] = {"digest": report.digest, "version": report.version, "enabled_at": int(time.time())}
+            if os.path.lexists(target):
+                if not replace:
+                    raise PluginError("already enabled; use --replace")
+                info = os.lstat(target)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    raise PluginError("the existing plugin entry is not a real directory; remove it by hand")
+                old = directory / f".old-{secrets.token_hex(6)}"
+                os.replace(target, old)
+                try:
+                    os.replace(staging, target)
+                except OSError:
+                    os.replace(old, target)
+                    old = None
+                    raise
+            else:
                 os.replace(staging, target)
+            staging = None
+            try:
+                _write_registry(config, entries)
             except OSError:
-                os.replace(old, target)
-                old = None
+                # Undo the swap: the new copy goes back to staging (removed below), the old one returns.
+                staging = directory / f".staging-{secrets.token_hex(6)}"
+                os.replace(target, staging)
+                if old is not None:
+                    os.replace(old, target)
+                    old = None
                 raise
-        else:
-            os.replace(staging, target)
-        staging = None
-        try:
-            _write_registry(config, entries)
-        except OSError:
-            # Undo the swap: the new copy goes back to staging (removed below), the old one returns.
-            staging = directory / f".staging-{secrets.token_hex(6)}"
-            os.replace(target, staging)
-            if old is not None:
-                os.replace(old, target)
-                old = None
-            raise
         if old is not None:
             shutil.rmtree(old, ignore_errors=True)  # only after the registry agrees with the new copy
     finally:
@@ -1118,6 +1121,18 @@ def disable_plugin(config: "Config", name: str) -> None:
         raise PluginError("invalid plugin name")
     if name == CORE_NAME:
         raise PluginError("the shipped core plugin cannot be disabled here; set PA_CORE_PLUGIN_DIR=off")
+    if not config.state_dir.is_dir():
+        raise PluginError("not enabled")
+    try:
+        with file_lock(_registry_path(config)):
+            _uninstall(config, name)
+    except OSError as exc:
+        raise PluginError(f"could not disable: {type(exc).__name__}") from exc
+    log.info("plugin %s disabled", name)
+
+
+def _uninstall(config: "Config", name: str) -> None:
+    """Forget and delete the plugin. The registry comes first: a folder without an entry is never loaded."""
     directory = plugins_dir(config)
     entries, _corrupt = load_registry(config)
     target = directory / name
@@ -1134,10 +1149,12 @@ def disable_plugin(config: "Config", name: str) -> None:
     info = os.lstat(target)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise PluginError("the plugin entry is not a real directory; remove it by hand")
-    shutil.rmtree(target)  # fd-based on Linux: does not follow symlinks inside
     entries.pop(name, None)
     _write_registry(config, entries)
-    log.info("plugin %s disabled", name)
+    try:
+        shutil.rmtree(target)  # fd-based on Linux: does not follow symlinks inside
+    except OSError as exc:
+        raise PluginError(f"disabled, but its folder could not be deleted ({type(exc).__name__}): {target}") from exc
 
 
 def _status(name: str, report: CheckReport, entries: dict[str, dict]) -> str:

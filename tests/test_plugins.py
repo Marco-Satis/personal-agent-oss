@@ -2,6 +2,8 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -507,6 +509,59 @@ def test_disable_removes_plugin_and_entry(env):
     assert "demo" not in load_registry(env.config())[0]
     with pytest.raises(PluginError, match="not enabled"):
         disable_plugin(env.config(), "demo")
+
+
+def test_disable_keeps_the_plugin_when_the_registry_cannot_be_written(env, capsys, monkeypatch):
+    enable_plugin(env.config(), make_plugin(env.tmp / "src"))
+    before = load_registry(env.config())[0]
+
+    def full_disk(config, entries):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(plugins, "_write_registry", full_disk)
+    assert main(["plugins", "disable", "demo"]) == 1
+    assert "could not disable: OSError" in capsys.readouterr().err
+    assert load_registry(env.config())[0] == before
+    assert check_plugin(env.state / "plugins" / "demo").digest == before["demo"]["digest"]
+
+
+def test_disable_unregisters_a_plugin_whose_folder_stays(env, monkeypatch):
+    enable_plugin(env.config(), make_plugin(env.tmp / "src"))
+
+    def locked(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins.shutil, "rmtree", locked)
+        with pytest.raises(PluginError, match="disabled, but its folder could not be deleted"):
+            disable_plugin(env.config(), "demo")
+    assert "demo" not in load_registry(env.config())[0]
+    disable_plugin(env.config(), "demo")  # a second try removes the rest
+    assert not (env.state / "plugins" / "demo").exists()
+
+
+@pytest.mark.parametrize("second", ["enable", "disable"])
+def test_two_plugin_commands_at_once_lose_no_entry(env, monkeypatch, second):
+    if second == "disable":
+        enable_plugin(env.config(), make_plugin(env.tmp / "b", name="other"))
+    write, writing = plugins._write_registry, threading.Event()
+
+    def slow_write(config, entries):
+        if not writing.is_set():  # the first writer has read the registry and takes its time
+            writing.set()
+            time.sleep(0.5)
+        write(config, entries)
+
+    monkeypatch.setattr(plugins, "_write_registry", slow_write)
+    first = threading.Thread(target=enable_plugin, args=(env.config(), make_plugin(env.tmp / "a")))
+    first.start()
+    assert writing.wait(10)
+    if second == "enable":
+        enable_plugin(env.config(), make_plugin(env.tmp / "b", name="other"))
+    else:
+        disable_plugin(env.config(), "other")
+    first.join(10)
+    assert set(load_registry(env.config())[0]) == ({"demo", "other"} if second == "enable" else {"demo"})
 
 
 @pytest.mark.parametrize("name", ["../x", "core", "Demo", ""])
