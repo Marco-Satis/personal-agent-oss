@@ -653,7 +653,7 @@ def test_telegram_brief_shows_session_counts_only(tmp_path):
 
 def test_polish_input_leaves_session_lines_out(tmp_path, monkeypatch):
     config = cfg(tmp_path, telegram_token=TOKEN, brief_polish=True, router_small_model="haiku")
-    fill_vault(config.vault_path)
+    (fill_vault(config.vault_path).root / "heute.md").write_text("# Today\n\n- one line\n")  # no links: polish may be used
     config.status_dir.mkdir(parents=True, exist_ok=True)
     (config.status_dir / "s1.json").write_text(json.dumps(
         {"session_id": "s1", "project": "secretproj", "state": "waiting", "summary": "approve payroll",
@@ -666,7 +666,7 @@ def test_polish_input_leaves_session_lines_out(tmp_path, monkeypatch):
         def send(self, text, on_event=None):
             sent.append(text)
             from personal_agent.bridge import TurnResult
-            return TurnResult("Ship it.", "sid", False, "success", [], 0.0, None)
+            return TurnResult(text.split("<brief>\n")[1].split("\n</brief>")[0] + "\nShip it.", "sid", False, "success", [], 0.0, None)
 
         def close(self, timeout_s=10):
             pass
@@ -677,7 +677,7 @@ def test_polish_input_leaves_session_lines_out(tmp_path, monkeypatch):
                      note=lambda s: None) == 0
     assert len(sent) == 1 and "1 waiting" in sent[0]
     assert "secretproj" not in sent[0] and "payroll" not in sent[0]
-    assert printed == ["Ship it."]
+    assert printed[0].endswith("Ship it.")
 
 
 def test_brief_to_two_channels_resumes_only_the_failed_one(tmp_path):
@@ -769,7 +769,7 @@ def test_scheduler_picks_telegram_when_paired_and_discord_counts_otherwise(tmp_p
 
 def test_scheduler_polishes_for_a_full_telegram_brief(tmp_path, monkeypatch):
     config = cfg(tmp_path, telegram_token=TOKEN, brief_time=(7, 30), brief_polish=True, router_small_model="haiku")
-    fill_vault(config.vault_path)
+    (fill_vault(config.vault_path).root / "heute.md").write_text("# Today\n\n- one line\n")
     calls = []
 
     class Stub:
@@ -778,7 +778,7 @@ def test_scheduler_polishes_for_a_full_telegram_brief(tmp_path, monkeypatch):
         def send(self, text, on_event=None):
             calls.append(text)
             from personal_agent.bridge import TurnResult
-            return TurnResult("Ship it.", "sid", False, "success", [], 0.0, None)
+            return TurnResult(text.split("<brief>\n")[1].split("\n</brief>")[0] + "\nShip it.", "sid", False, "success", [], 0.0, None)
 
         def close(self, timeout_s=10):
             pass
@@ -788,7 +788,7 @@ def test_scheduler_polishes_for_a_full_telegram_brief(tmp_path, monkeypatch):
     tg = FakeTelegram()
     notifier = Notifier(config, {"telegram": tg}, run_thread=False)
     assert BriefScheduler(config, clock=lambda: TS, notifier=notifier).tick() == "sent"
-    assert len(calls) == 1 and tg.posts[0].startswith("Brief 2026-10-18 (Sunday)\nShip it.")
+    assert len(calls) == 1 and "Ship it.\nFull brief: outputs/brief-2026-10-18.md" in tg.posts[-1]
 
 
 def test_scheduler_gives_up_with_one_info_notice(tmp_path):
