@@ -10,8 +10,8 @@ lock: users.json (accounts) and sessions.json (only hashes of session tokens).
 - A second factor is required: TOTP (RFC 6238, 30 s, 6 digits, one step of drift, every code once)
   or, from L1-4, a passkey. Ten recovery codes, stored as hashes, shown once.
 - Sessions: 32 random bytes in a `__Host-` cookie; the server keeps only the SHA-256. 12 h idle,
-  7 days at most; "sign out everywhere" drops all sessions of the person. The CSRF token is derived
-  from the session token (HMAC), so nothing extra is stored.
+  7 days at most; "sign out everywhere" drops all sessions and push subscriptions of the person. The
+  CSRF token is derived from the session token (HMAC), so nothing extra is stored.
 - Lockouts: per account and client address the wait grows after the fifth failure (1, 2, 4 ... 60
   min); per account at most 20 failures an hour over all addresses. Kept in memory: a restart clears
   them, which an attacker cannot trigger from outside.
@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -44,6 +45,8 @@ from pathlib import Path
 
 from ..roles import Role
 from ..statefiles import read_private_json, write_private_json
+
+log = logging.getLogger(__name__)
 
 WEB_SUBDIR = "web"
 USERS_FILE = "users.json"
@@ -590,6 +593,7 @@ class Sessions:
     """sessions.json: SHA-256 of each session token -> person, created, last seen."""
 
     def __init__(self, state_dir: Path, clock: Callable[[], float] = time.time) -> None:
+        self.state_dir = state_dir
         self.file = _LockedFile(state_dir, SESSIONS_FILE, lambda: {"version": VERSION, "sessions": {}})
         self.clock = clock
 
@@ -672,13 +676,22 @@ class Sessions:
         self.file.update(lambda data: self._sessions(data).pop(_sha256(token), None))
 
     def end_all(self, user: str) -> int:
+        """End every session of a person and forget their push subscriptions; returns the ended sessions."""
         def change(data: dict) -> int:
             sessions = self._sessions(data)
             keys = [k for k, v in sessions.items() if isinstance(v, dict) and v.get("user") == user]
             for key in keys:
                 del sessions[key]
             return len(keys)
-        return int(self.file.update(change))
+
+        from .push import Subscriptions  # late: push.py uses this module's file class
+
+        ended = int(self.file.update(change))
+        try:
+            Subscriptions(self.state_dir).remove_all(user)
+        except OSError as exc:  # the sessions are gone all the same
+            log.warning("push subscriptions not removed: %s", type(exc).__name__)
+        return ended
 
 
 # --- short-lived state in memory ------------------------------------------------------------------------

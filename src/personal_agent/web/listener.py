@@ -18,6 +18,7 @@ A route that needs a session answers 401 without one (`auth.py`).
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -407,13 +408,16 @@ class WebHandler(Handler):
     def _rate_limited(self, wait_s: int) -> None:
         self._reply(429, {"error": "rate limited", "retry_after": wait_s}, extra={"Retry-After": str(wait_s)})
 
-    def _notice(self, text: str, key: str | None = None, code: str | None = None, person: str | None = None) -> None:
+    def _notice(self, text: str, key: str | None = None, code: str | None = None, person: str | None = None,
+                always_ntfy: bool = False) -> None:
         """A security notice. `code` and `person` name it for web push (PA_SECURITY_PUSH, 2d): the browser notice
-        has a fixed title from push.NOTICE_TITLES and the time only; `text` (with the address) goes to ntfy."""
+        has a fixed title from push.NOTICE_TITLES and the time only; `text` (with the address) goes to ntfy.
+        `always_ntfy`: the push never replaces ntfy, for a notice about the push way itself."""
         notifier = self.agent.notifier
         mode = self.agent.config.security_push
         via_push = "none"
         send_ntfy = notifier is not None
+        replaces = mode == "auto" and not always_ntfy
 
         def ntfy() -> None:
             if notifier is None:
@@ -425,10 +429,10 @@ class WebHandler(Handler):
 
         if code and person and mode != "off":
             try:
-                via_push = self.web.push.notice(code, person, key, fallback=ntfy if mode == "auto" else None)
+                via_push = self.web.push.notice(code, person, key, fallback=ntfy if replaces else None)
             except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in; ntfy stays the way out
                 log.warning("web push notice failed: %s", type(exc).__name__)
-            if mode == "auto" and via_push == "queued":
+            if replaces and via_push == "queued":
                 # A subscription takes it; ntfy follows only if the push reaches nobody. "limited" (same key within the
                 # hour, or the rate cap) sends no push at all, so ntfy stays the way out: a second sign-in with stolen
                 # credentials must not go unreported (review 17.12., C3-01).
@@ -647,7 +651,8 @@ class WebHandler(Handler):
                           target=note_id)
         except Exception as exc:  # noqa: BLE001 - the note is stored; a missing audit line must not fail it
             log.warning("feedback audit failed: %s", type(exc).__name__)
-        self._notice(f"New feedback ({data['category']})", key="feedback")
+        # one key per note: a second note within the hour must not be swallowed as a repeat
+        self._notice(f"New feedback ({data['category']})", key=f"feedback:{note_id}")
         self._json(200, {"ok": True})
 
     def _web_focus_add(self, params: dict, query: str, body: bytes) -> None:
@@ -844,7 +849,14 @@ class WebHandler(Handler):
         except PushError as exc:
             self._json(400, {"error": str(exc)})
             return
-        self.web.push.subscriptions.add(self.user or "", subscription)
+        person, endpoint = self.user or "", subscription["endpoint"]
+        if not any(p == person and s.get("endpoint") == endpoint for p, s in self.web.push.subscriptions.all()):
+            # before it is stored, so the devices known so far hear of it; and always over ntfy, because a new
+            # subscription is what could redirect every later notice
+            self._notice(f"web: {person} added a device for notices from {self._address()}",
+                         key="push_add:" + hashlib.sha256(endpoint.encode()).hexdigest()[:16], code="push_add",
+                         person=person, always_ntfy=True)
+        self.web.push.subscriptions.add(person, subscription)
         self._json(200, {"ok": True})
 
     def _web_push_unsubscribe(self, params: dict, query: str, body: bytes) -> None:

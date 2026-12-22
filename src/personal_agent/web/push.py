@@ -8,8 +8,8 @@
 - The browser's subscription names the URL to post to. That is outside input, so only the known push
   services are allowed (FCM, Mozilla, Apple, Windows): https, port 443, no IP literals, no redirects.
   Nothing else can be reached through a subscription (no SSRF).
-- A notice holds only a title and an id ("approval waiting"), never mail content; the app fetches
-  details after sign-in.
+- A notice holds only a title and a grouping tag ("approval waiting"), never mail content or an id that
+  opens anything; the app fetches details after sign-in.
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
+import logging
 import os
 import struct
 import threading
@@ -29,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..statefiles import read_private_json, write_private_json
+
+log = logging.getLogger(__name__)
 
 VAPID_FILE = "vapid.json"
 RECORD_SIZE = 4096
@@ -57,8 +61,8 @@ def unb64url(text: object) -> bytes:
 
 def check_endpoint(url: object) -> str:
     """The subscription URL if it points to a known push service, else PushError."""
-    if not isinstance(url, str) or len(url) > 1000:
-        raise PushError("push endpoint not allowed")
+    if not isinstance(url, str) or len(url) > 1000 or not all("!" <= c <= "~" for c in url):
+        raise PushError("push endpoint not allowed")  # spaces, control or non-ASCII characters cannot be posted to
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
@@ -205,8 +209,8 @@ def send(subscription: dict, title: str, ref: str, keys: VapidKeys, subject: str
             return "ok" if 200 <= response.status < 300 else "failed"
     except urllib.error.HTTPError as exc:
         return "gone" if exc.code in (404, 410) else "failed"
-    except (urllib.error.URLError, OSError):
-        return "failed"
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
+        return "failed"  # also an endpoint the HTTP client itself refuses, or an answer that is no HTTP
 
 
 # --- subscriptions and sending (L1-7, part 2) -----------------------------------------------------------
@@ -228,12 +232,14 @@ NOTICE_TITLES = {
     "passkey_remove": ("Passkey entfernt", "Passkey removed"),
     "signout_all": ("Überall abgemeldet", "Signed out everywhere"),
     "account": ("Konto eingerichtet", "Account set up"),
+    "push_add": ("Neues Gerät für Hinweise", "New device for notices"),
 }
 NOTICE_BODIES = {"de": "Um {time} Uhr. Wenn du das nicht warst, öffne die App und prüfe die Anmeldungen.",
                  "en": "At {time}. If this was not you, open the app and check the sign-ins."}
 NOTICE_KEY_WINDOW_S = 60 * 60   # the same key once per hour per person, as Notifier does for LIMITED_KINDS
 NOTICE_RATE_WINDOW_S = 10 * 60  # and at most this many per person and window
 NOTICE_RATE_LIMIT = 10
+IDLE_S = 30  # the sender thread ends after this long without a job
 
 
 def check_subscription(data: object) -> dict:
@@ -264,10 +270,13 @@ class Subscriptions:
 
     def add(self, person: str, subscription: dict) -> None:
         def change(data: dict) -> None:
-            mine = [s for s in self._people(data).get(person, []) if isinstance(s, dict)
-                    and s.get("endpoint") != subscription["endpoint"]]
-            mine.append({**subscription, "created": int(time.time())})
-            self._people(data)[person] = mine[-MAX_SUBSCRIPTIONS_PER_PERSON:]
+            people = self._people(data)
+            for name, subs in people.items():  # one browser belongs to the person who subscribed last
+                if isinstance(subs, list):
+                    people[name] = [s for s in subs if isinstance(s, dict)
+                                    and s.get("endpoint") != subscription["endpoint"]]
+            mine = people.get(person) if isinstance(people.get(person), list) else []
+            people[person] = [*mine, {**subscription, "created": int(time.time())}][-MAX_SUBSCRIPTIONS_PER_PERSON:]
 
         self.file.update(change)
 
@@ -279,6 +288,14 @@ class Subscriptions:
             return len(kept) != len(mine)
 
         return bool(self.file.update(change))
+
+    def remove_all(self, person: str) -> int:
+        """Forget every browser of a person (signed out everywhere, account reset)."""
+        def change(data: dict) -> int:
+            mine = self._people(data).pop(person, None)
+            return len(mine) if isinstance(mine, list) else 0
+
+        return int(self.file.update(change))
 
     def all(self) -> list[tuple[str, dict]]:
         people = self._people(self.file.read())
@@ -328,9 +345,13 @@ class PushSender:
 
         while True:
             try:
-                job = self._queue.get(timeout=30)
+                job = self._queue.get(timeout=IDLE_S)
             except queue.Empty:
-                return
+                with self._lock:  # a job queued just now either is seen here or finds no thread in _start
+                    if not self._queue.empty():
+                        continue
+                    self._thread = None
+                    return
             try:
                 if job[0] == "approval":
                     self.deliver(job[1])
@@ -341,11 +362,12 @@ class PushSender:
 
     def deliver(self, ref: str) -> int:
         """Send one notice to every allowed subscription; drops the ones the service reports gone."""
-        sent = 0
+        # the push service and the browser get a hash to group by, never the id that opens /approve/<id>
+        tag, sent = hashlib.sha256(ref.encode()).hexdigest()[:16], 0
         for person, sub in self.subscriptions.all():
             if not self.may_receive(person, ref):
                 continue
-            sent += self._post(person, sub, self.title, ref) == "ok"
+            sent += self._post(person, sub, self.title, tag) == "ok"
         return sent
 
     def _post(self, person: str, sub: dict, title: str, ref: str, body: str | None = None) -> str:
@@ -353,8 +375,14 @@ class PushSender:
             result = send(sub, title, ref, self.keys, self.subject, opener=self.opener, body=body)
         except PushError:
             result = "gone"  # a stored subscription that no longer passes the checks
+        except Exception as exc:  # noqa: BLE001 - one bad subscription never keeps the notice from the next one
+            log.warning("web push failed: %s", type(exc).__name__)
+            result = "failed"
         if result == "gone":
-            self.subscriptions.remove(person, str(sub.get("endpoint")))
+            try:
+                self.subscriptions.remove(person, str(sub.get("endpoint")))
+            except OSError as exc:
+                log.warning("push subscription not removed: %s", type(exc).__name__)
         return result
 
     # --- security notices (2d) ---
