@@ -535,7 +535,8 @@ async function filesFlow(browser, viewport, label, password) {
       await sleep(200);
       const second = (await viewer.getByRole('status').innerText()).trim();
       ok(first !== second, `the counter changed with ArrowRight (${first} -> ${second})`);
-      ok((await viewer.locator('img').first().getAttribute('alt')) !== '', 'the picture has an alt text (its file name)');
+      const alt = await viewer.locator('img').first().getAttribute('alt');
+      ok(Boolean(alt && alt.trim()), `the picture has an alt text, its file name (got ${JSON.stringify(alt)})`);
       await shot(page, `${label}-dateien-bild`);
       await page.keyboard.press('Escape');
       await viewer.waitFor({ state: 'detached', ...T });
@@ -549,6 +550,7 @@ async function filesFlow(browser, viewport, label, password) {
       await d.getByLabel('Neuer Name').fill('Meer.png');
       await d.getByRole('button', { name: 'Umbenennen', exact: true }).last().click();
       await d.getByText('Umbenannt in „Meer.png“.').waitFor(T);
+      await page.waitForFunction(() => document.activeElement?.id === 'fd-title', null, T); // the keyboard goes on in the sheet
       await shot(page, `${label}-dateien-umbenannt`);
       await d.getByRole('button', { name: 'Rückgängig' }).click();
       await d.getByText('Rückgängig gemacht.').waitFor(T);
@@ -615,8 +617,16 @@ async function filesFlow(browser, viewport, label, password) {
       await shot(page, `${label}-dateien-auswahl`);
       if (!phone) await row('Strand.png').getByRole('checkbox').check();
       ok((await bar.getByRole('status').innerText()).includes('1 ausgewählt'), 'one entry is selected');
-      await bar.getByRole('button', { name: 'Fertig' }).click();
+      await row('Wiese.png').getByRole('checkbox').check();
+      ok((await bar.getByRole('status').innerText()).includes('2 ausgewählt'), 'two entries are selected');
+      await bar.getByRole('button', { name: 'Papierkorb' }).click();
+      await page.getByText('2 Einträge in den Papierkorb gelegt.').waitFor(T);
       await bar.waitFor({ state: 'detached', ...T });
+      await page.waitForFunction(() => document.activeElement?.tagName === 'H1', null, T); // the bar is gone, the focus is not
+      for (const name of ['Strand.png', 'Wiese.png']) await row(name).waitFor({ state: 'detached', ...T });
+      await page.getByRole('button', { name: 'Rückgängig' }).click();
+      await page.getByText('Rückgängig gemacht.').waitFor(T);
+      for (const name of ['Strand.png', 'Wiese.png']) await row(name).waitFor(T);
     });
 
     await step(page, 'permanent delete: needs a fresh factor on demand, then the file is really gone', async () => {
