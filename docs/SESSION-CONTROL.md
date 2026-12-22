@@ -46,8 +46,8 @@ and run with the person's full privileges.
   is not documented whether it starts the agent-view supervisor). Only the basename of a working
   directory is shown; nothing from that listing is logged or sent to Discord or the phone, and it is
   read only for the typed command.
-- **Escalate.** The existing session watch calls the person when a session has waited longer than
-  `PA_WAITING_ESCALATE_MIN`.
+- **Escalate.** With `PA_WAITING_ESCALATE_MIN` set (off by default), the session watch raises a critical
+  alert, which may call the person, when a session has waited that long.
 - **Point the person to the answer.** Answering stays with the person: attach in a terminal
   (`claude attach <id>` or the session's own terminal), agent view, or Remote Control on the phone.
   The agent only says so in text.
