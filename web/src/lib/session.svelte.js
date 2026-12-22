@@ -37,7 +37,7 @@ async function check() {
   if (session.state !== 'in') return;
   let data;
   try {
-    data = await api('/api/session');
+    data = await api('/api/session', { background: true });
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 401)) return; // no answer: the stream tries again and asks again
   }

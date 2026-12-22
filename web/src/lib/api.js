@@ -47,13 +47,16 @@ export async function withToken(write) {
 }
 
 // `headers`: extra request headers a write may need (the file area names the version it saw with If-Match).
+// `background`: a GET nobody asked for (a timer, a live event). The server is told so, because an open tab that keeps
+// itself fresh is no sign that the person is still there. The first load of a screen and every click leave it out.
 export function api(path, options = {}) {
   if ((options.method || 'GET') === 'GET') return send(path, options);
   return withToken((token) => send(path, options, token));
 }
 
-async function send(path, { method = 'GET', body, headers: extra } = {}, token = '') {
+async function send(path, { method = 'GET', body, headers: extra, background = false } = {}, token = '') {
   const headers = { Accept: 'application/json', ...(extra || {}) };
+  if (background && method === 'GET') headers['X-Background'] = '1';
   if (method !== 'GET') {
     headers['Content-Type'] = 'application/json';
     if (token) headers['X-CSRF-Token'] = token;

@@ -161,7 +161,7 @@ button { cursor: pointer; }
 .linkish:hover { color: var(--text); }
 .error .linkish { min-height: 44px; margin-top: 0; font-size: 14px; color: var(--text); }
 .note { margin-top: 16px; font-size: 13px; color: var(--muted); }
-.note a { color: var(--text-2); text-underline-offset: 3px; }
+.note a, .muted a { color: var(--text-2); text-underline-offset: 3px; }
 
 .needs .sec-head h2 { font-size: 20px; }
 .need { display: grid; grid-template-columns: 20px 1fr; gap: 10px; padding: 14px 0; border-top: 1px solid var(--border); }
@@ -215,6 +215,7 @@ button { cursor: pointer; }
 .lead { margin-top: 10px; color: var(--text-2); font-size: 18px; max-width: 62ch; }
 .panel > .lead + *, .panel > .lead + .set-grid { margin-top: 28px; }
 .panel .error, .panel .status-line { margin-top: 20px; }
+.panel > :is(.error, .status-line, .linkish) + :is(.lead, .set-grid) { margin-top: 20px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-surface); padding: 24px 28px; box-shadow: var(--shadow); }
 .muted { color: var(--muted); }
 small { font-size: 13px; color: var(--muted); }
@@ -278,13 +279,13 @@ select.field { appearance: auto; }
 .locked { flex-basis: 100%; }
 .save-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--border); }
 .msg { flex: 1; min-width: 0; font-size: 14px; }
-.msg .state { align-items: flex-start; }
-.msg .state i { margin-top: 5px; }
+.msg .state, .svc .state { align-items: flex-start; }
+.msg .state i, .svc .state i { margin-top: 5px; }
 .foot-note { margin-top: 24px; max-width: 62ch; }
 .svc li { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid var(--border); }
 .svc li:first-child { border-top: 0; }
 .svc .nm { font-weight: 500; }
-.svc .state { margin-left: auto; text-align: right; }
+.svc .state { margin-left: auto; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .chips li { padding: 4px 12px; border: 1px solid var(--border-strong); border-radius: 999px; font-size: 14px; color: var(--text-2); background: var(--sunken); }
 

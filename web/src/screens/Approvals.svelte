@@ -35,10 +35,10 @@
   const left = (entry) => secondsLeft(entry.expires_in, loadedAt, clock);
   const short = (text, n = 140) => (text.length > n ? `${text.slice(0, n)}…` : text);
 
-  async function refresh() {
+  async function refresh(background = false) {
     const own = ++seq;
     try {
-      const next = (await api('/api/approvals')).approvals ?? [];
+      const next = (await api('/api/approvals', { background })).approvals ?? [];
       if (own !== seq) return;
       loadedAt = Date.now();
       clock = loadedAt;
@@ -56,13 +56,13 @@
 
   $effect(() => {
     refresh();
-    const stop = listen(['approval.new', 'approval.resolved', 'reset'], refresh, (s) => { live = s; });
+    const stop = listen(['approval.new', 'approval.resolved', 'reset'], () => refresh(true), (s) => { live = s; });
     const visible = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange', visible);
     // The time left runs down on the screen as well; when one is over, the server has the list without it.
     const ticker = setInterval(() => {
       clock = Date.now();
-      if (!document.hidden && approvals?.some((a) => left(a) === 0)) refresh();
+      if (!document.hidden && approvals?.some((a) => left(a) === 0)) refresh(true);
     }, EXPIRY_TICK_MS);
     return () => { clearInterval(ticker); stop(); document.removeEventListener('visibilitychange', visible); };
   });
@@ -74,8 +74,14 @@
     heading?.focus({ preventScroll: true });
   });
 
+  // Too many wrong entries lock level 3 for a while. The server denies the request with it, so the list has changed.
+  const levelLocked = (e) => e.status === 403 && e.body.error === 'level-3 approvals are locked';
+
   function problemText(e, entry, decision) {
     if (e instanceof ApiError) {
+      if (levelLocked(e)) {
+        return 'Freigaben der Stufe 3 sind nach zu vielen falschen Eingaben bis zu 24 Stunden gesperrt. Diese Anfrage wurde abgelehnt.';
+      }
       if (e.status === 403 && /another owner/.test(String(e.body.error))) {
         return 'Das muss eine andere Inhaberin oder ein anderer Inhaber freigeben (Vier-Augen-Regel). Ablehnen kannst du trotzdem.';
       }
@@ -111,7 +117,7 @@
       }
       const which = router.param === entry.id ? '' : `Freigabe Nr. ${entry.number}: `;
       notice = { kind: 'error', text: which + problemText(e, entry, decision) };
-      if (e instanceof ApiError && e.status === 404) await refresh();
+      if (e instanceof ApiError && (e.status === 404 || levelLocked(e))) await refresh();
     } finally {
       busy = '';
     }
@@ -143,7 +149,7 @@
   {:else}
     {#if stale}
       <p class="error" role="alert">Die Liste konnte nicht aktualisiert werden und ist vielleicht nicht mehr aktuell.</p>
-      <button class="linkish" type="button" onclick={refresh}>Noch einmal laden</button>
+      <button class="linkish" type="button" onclick={() => refresh()}>Noch einmal laden</button>
     {/if}
     <div role="status">
       {#if notice.kind === 'ok'}<p class="status-line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>{notice.text}</span></p>{/if}
@@ -179,7 +185,7 @@
         </div>
       </article>
     {:else}
-      {#if router.param}
+      {#if router.param && notice.kind !== 'error'}
         <p class="status-line warn" role="status"><span>Diese Freigabe gibt es nicht mehr. Sie ist entschieden oder abgelaufen.</span></p>
       {/if}
       <p class="lead">Der Assistent bereitet vor, du entscheidest. Schreiben braucht ein Okay (Stufe&nbsp;2), Senden, Löschen oder Bezahlen zusätzlich den Sende-Code (Stufe&nbsp;3).</p>

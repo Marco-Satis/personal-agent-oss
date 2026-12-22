@@ -8,7 +8,7 @@
 //   PA_E2E_CHROME      path to the chrome binary
 //                      (default ~/.cache/ms-playwright/chromium-1228/chrome-linux64/chrome)
 //   PA_E2E_SHOTS       optional folder for screenshots (never inside the repo; default: none)
-//   PA_E2E_ONLY        files = run only the file area scenarios (D7)
+//   PA_E2E_ONLY        files = run only the file area scenarios (D7), states = only the states the server reports
 //   PA_E2E_NO_SANDBOX  set to 1 where Chromium refuses to start with its sandbox (containers)
 // If one of them is missing the run prints "E2E SKIP: ..." and exits 0. A failure exits 1.
 //
@@ -208,6 +208,10 @@ async function mainFlow(browser, viewport, label, password) {
       await heading(page, 'Wiederherstellungscodes').waitFor(T);
       ok((await page.locator('.codes span').count()) === 10, 'ten recovery codes');
       await shot(page, `${label}-recovery-codes`);
+      // another setup link opened now: the codes stay, and the token does not stay in the address bar
+      await page.evaluate(() => { location.hash = `#setup=${'x'.repeat(43)}`; });
+      await page.waitForFunction(() => location.hash === '', null, T);
+      ok((await page.locator('.codes span').count()) === 10, 'the recovery codes are still there');
       await page.getByRole('button', { name: 'Ich habe die Codes gespeichert' }).click();
     });
 
@@ -542,6 +546,41 @@ async function filesFlow(browser, viewport, label, password) {
       await viewer.waitFor({ state: 'detached', ...T });
     });
 
+    await step(page, 'picture viewer: a picture that did not load gets another try when the list loads again', async () => {
+      let refuse = true;
+      await page.route('**/api/files/*/raw', (route) => (refuse ? route.fulfill({ status: 500, body: '' }) : route.continue()));
+      await page.reload(); // no picture from the memory of the browser
+      await row('Strand.png').locator('button.main').click();
+      const viewer = page.getByRole('dialog', { name: 'Bildansicht' });
+      const gone = viewer.getByText('Dieses Bild lässt sich nicht anzeigen.');
+      await gone.waitFor(T);
+      await shot(page, `${label}-dateien-bild-fehlt`);
+      refuse = false;
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // back to the tab: the list loads again
+      await viewer.locator('img').waitFor(T);
+      ok((await gone.count()) === 0, 'the message is gone');
+      await page.unroute('**/api/files/*/raw');
+      await page.keyboard.press('Escape');
+      await viewer.waitFor({ state: 'detached', ...T });
+    });
+
+    await step(page, 'a search that fails shows no old rows and can be tried again', async () => {
+      const found = page.locator('ul[aria-label="Suchergebnisse"] > li.fc');
+      await page.route('**/api/files/search?*', (route) => route.fulfill({ status: 500, json: { error: 'internal' } }));
+      await page.getByLabel('Dateien suchen').fill('Strand');
+      const alert = page.getByRole('alert').filter({ hasText: 'Die Suche hat gerade nicht geklappt.' });
+      await alert.waitFor(T);
+      ok((await page.locator('li.fc').count()) === 0, 'no row of the folder under the heading of the search');
+      ok((await page.getByText('Nicht geladen').count()) === 1, 'no number of hits is claimed');
+      await shot(page, `${label}-dateien-suche-fehler`);
+      await page.unroute('**/api/files/search?*');
+      await alert.getByRole('button', { name: 'Noch einmal versuchen' }).click();
+      await found.first().waitFor(T);
+      ok((await found.count()) === 1 && (await page.getByText('1 Treffer').count()) === 1, 'the one hit is listed');
+      await page.getByRole('button', { name: 'Suche beenden' }).click();
+      await rows.nth(1).waitFor(T); // the folder with its two pictures is back
+    });
+
     await step(page, 'rename inline, undo brings the old name back', async () => {
       await detailsOf('Strand.png').click();
       const d = detail();
@@ -561,6 +600,8 @@ async function filesFlow(browser, viewport, label, password) {
     });
 
     await step(page, 'a second tab sees changes of the first live (files.changed)', async () => {
+      const marks = []; // which list requests of the first tab call themselves automatic
+      page.on('request', (r) => { if (/\/api\/files\?/.test(r.url())) marks.push(r.headers()['x-background'] ?? ''); });
       const other = await context.newPage();
       await other.goto(`${host.origin}/app/#/dateien`);
       await heading(other, 'Dateien').waitFor(T);
@@ -569,9 +610,13 @@ async function filesFlow(browser, viewport, label, password) {
       await other.getByRole('dialog', { name: 'Neuer Ordner' }).getByRole('button', { name: 'Anlegen' }).click();
       await other.getByText('Ordner „Live-Test“ angelegt.').waitFor(T);
       await other.close();
+      for (let i = 0; i < 50 && !marks.length; i += 1) await sleep(100);
+      ok(marks.length > 0 && marks.every((m) => m === '1'), `the reload after the live event is marked as automatic (${JSON.stringify(marks)})`);
       // the first tab is in Fotos: go to the root and check the new folder appears without a reload
+      marks.length = 0;
       await page.getByRole('navigation', { name: 'Pfad' }).getByRole('link', { name: /Nightporch-Dateien/ }).click();
       await row('Live-Test').waitFor(T);
+      ok(marks[0] === '', 'opening a folder is not');
     });
 
     await step(page, 'upload by the picker: progress ends as "Fertig", the file is listed', async () => {
@@ -721,6 +766,79 @@ async function filesFlow(browser, viewport, label, password) {
   }
 }
 
+// --- scenario 5: states the real server reports only when something is wrong; its answers are changed on the way ---
+
+async function statesFlow(browser, viewport, label, password) {
+  log(`scenario states @ ${label} (${viewport.width}x${viewport.height})`);
+  const host = await startHost({ password });
+  const { context, page, problems } = await openPage(browser, viewport);
+  const changed = (url, change) => page.route(url, async (route) => {
+    if (route.request().method() !== 'GET') { await route.continue(); return; }
+    const response = await route.fetch();
+    await route.fulfill({ response, json: change(await response.json()) });
+  });
+  const fits = async (what) => {
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    ok(overflow <= 0, `${what}: no horizontal scroll (${overflow}px)`);
+  };
+  try {
+    await page.clock.install(); // time runs on by itself and can be moved forward
+    await signUp(page, host, password);
+
+    await step(page, 'System: settings that do not apply and a missing backup; only the timer calls itself automatic', async () => {
+      const marks = [];
+      page.on('request', (r) => { if (r.url().endsWith('/api/system')) marks.push(r.headers()['x-background'] ?? ''); });
+      await changed('**/api/system', (data) => ({
+        ...data,
+        health: { ...data.health, settings: { state: 'dropped', dropped: ['PA_BRIEF_TIME', 'PA_NTFY_TOPIC'] }, backup: { state: 'bad', time: null } },
+      }));
+      await page.evaluate(() => { location.hash = '#/system'; });
+      await heading(page, 'System').waitFor(T);
+      await page.getByText('gelten teilweise nicht: PA_BRIEF_TIME, PA_NTFY_TOPIC').waitFor(T);
+      await page.getByText('die letzte Sicherung fehlt, ist beschädigt oder ungeprüft').waitFor(T);
+      ok(marks.length === 1 && marks[0] === '', `opening the screen is not automatic (${JSON.stringify(marks)})`);
+      await shot(page, `${label}-system-warnungen`);
+      await fits('System');
+      await page.clock.fastForward(61000);
+      for (let i = 0; i < 50 && marks.length < 2; i += 1) await sleep(100);
+      ok(marks[1] === '1', `the timer is (${JSON.stringify(marks)})`);
+    });
+
+    await step(page, 'Freigaben: a locked level 3 says so and the list loads again', async () => {
+      let denied = false;
+      const entry = { id: 'e2e-lock', number: 7, level: 3, tool: 'mail_send', summary: 'Eine Mail senden', origin: 'chat', expires_in: 600, link_only: false, context: false };
+      await page.route('**/api/approvals', (route) => route.fulfill({ json: { approvals: denied ? [] : [entry] } }));
+      await page.route('**/api/approvals/*', (route) => { denied = true; return route.fulfill({ status: 403, json: { error: 'level-3 approvals are locked' } }); });
+      await page.evaluate(() => { location.hash = '#/freigaben/e2e-lock'; });
+      await page.getByRole('button', { name: 'Freigeben', exact: true }).click(T);
+      await page.getByRole('alert').filter({ hasText: 'Freigaben der Stufe 3 sind nach zu vielen falschen Eingaben bis zu 24 Stunden gesperrt.' }).waitFor(T);
+      await page.getByText('Gerade wartet nichts auf dich.').waitFor(T);
+      await shot(page, `${label}-freigaben-gesperrt`);
+      await fits('Freigaben');
+    });
+
+    await step(page, 'Einstellungen: saved values that no longer pass', async () => {
+      const text = page.getByText('Die gespeicherten Werte passen nicht mehr zur Umgebung und gelten nach dem nächsten Start nicht.');
+      await page.evaluate(() => { location.hash = '#/einstellungen'; });
+      await page.locator('section.set-card').first().waitFor(T);
+      ok((await text.count()) === 0, 'no hint while the saved values pass');
+      await changed('**/api/settings', (data) => ({ ...data, ignored: true }));
+      await page.reload();
+      await text.waitFor(T);
+      await shot(page, `${label}-einstellungen-gelten-nicht`);
+      await fits('Einstellungen');
+    });
+
+    for (const problem of problems) {
+      if (/^dialog:/.test(problem)) throw new Error(`an injected script opened a ${problem}`);
+      findings.push(`${label} states: ${problem}`);
+    }
+  } finally {
+    await context.close();
+    await host.stop();
+  }
+}
+
 // --- run ---
 
 const started = Date.now();
@@ -741,6 +859,10 @@ try {
     await filesFlow(browser, { width: 1280, height: 800 }, 'desktop', password);
     await filesFlow(browser, { width: 390, height: 844 }, 'phone', password);
   }
+  if (!only || only === 'states') {
+    await statesFlow(browser, { width: 1280, height: 800 }, 'desktop', password);
+    await statesFlow(browser, { width: 390, height: 844 }, 'phone', password);
+  }
 } catch (error) {
   failure = error;
 } finally {
@@ -752,4 +874,4 @@ if (failure) {
   console.error(`E2E FAIL after ${seconds}s: ${failure.message}`);
   process.exit(1);
 }
-log(`E2E OK in ${seconds}s (${only ? 'selected' : '11'} scenarios, ${findings.length} notes)`);
+log(`E2E OK in ${seconds}s (${only ? 'selected' : '13'} scenarios, ${findings.length} notes)`);
