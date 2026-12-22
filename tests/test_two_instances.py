@@ -446,7 +446,7 @@ def test_the_hardened_mail_worker_is_one_per_instance(tmp_path):
         return {"PA_STATE_DIR": str(tmp_path / name), "PA_MODULES": "mail", "PA_MAIL_WORKER_SERVICE": "on",
                 "PA_INSTANCE": instance}
 
-    a, b = Config.from_env(env("a", "")), Config.from_env(env("b", "marina"))
+    a, b = Config.from_env(env("a", "")), Config.from_env(env("b", "studio"))
     assert a.mail_config != b.mail_config
     pa, pb = worker_paths(a.instance), worker_paths(b.instance)
     assert {pa.socket, pa.state_dir, pa.send_code_file} .isdisjoint({pb.socket, pb.state_dir, pb.send_code_file})

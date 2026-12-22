@@ -986,10 +986,10 @@ script derives the same names (a test compares them), so two instances never sha
 unit. Without `PA_INSTANCE` the names are the ones above, unchanged.
 
 ```bash
-scripts/install_mail_worker.sh --instance marina names     # print the names, change nothing
-sudo scripts/install_mail_worker.sh --instance marina install
-sudo scripts/install_mail_worker.sh --instance marina config FILE
-sudo scripts/install_mail_worker.sh --instance marina set-code
+scripts/install_mail_worker.sh --instance studio names     # print the names, change nothing
+sudo scripts/install_mail_worker.sh --instance studio install
+sudo scripts/install_mail_worker.sh --instance studio config FILE
+sudo scripts/install_mail_worker.sh --instance studio set-code
 ```
 
 The script never touches the units, files or user of another instance (`--instance` or the variable
@@ -1003,9 +1003,9 @@ config and the send code stay apart). Give a person who must be fully separate t
 
 ```bash
 for f in deploy/systemd/*.in; do
-  sed -e 's|@INSTANCE@|marina|g' -e "s|@REPO@|$PWD|g" -e 's|@STATE_DIR@|/srv/pa/marina/state|g' \
-      -e 's|@ENV_FILE@|/srv/pa/marina/env|g' -e 's|@PORT@|8801|g' -e 's|@WEB_PORT@|8802|g' "$f" \
-      > ~/.config/systemd/user/"$(basename "${f%.in}" | sed 's/^personal-agent-\([a-z]*\)\./personal-agent-\1-marina./')"
+  sed -e 's|@INSTANCE@|studio|g' -e "s|@REPO@|$PWD|g" -e 's|@STATE_DIR@|/srv/pa/studio/state|g' \
+      -e 's|@ENV_FILE@|/srv/pa/studio/env|g' -e 's|@PORT@|8801|g' -e 's|@WEB_PORT@|8802|g' "$f" \
+      > ~/.config/systemd/user/"$(basename "${f%.in}" | sed 's/^personal-agent-\([a-z]*\)\./personal-agent-\1-studio./')"
 done
 ```
 
@@ -1212,7 +1212,7 @@ forced). The instance list is a text file, one instance per line, the first one 
 ```
 # name  state folder             code folder            optional: unit=…  env=…
 marco   state=/srv/pa/marco/state  repo=/srv/pa/marco/repo
-marina  state=/srv/pa/marina/state repo=/srv/pa/marina/repo env=/srv/pa/marina/env
+studio  state=/srv/pa/studio/state repo=/srv/pa/studio/repo env=/srv/pa/studio/env
 ```
 
 ```bash

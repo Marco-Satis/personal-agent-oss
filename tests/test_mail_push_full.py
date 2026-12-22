@@ -122,7 +122,7 @@ Shop * { mso-line-height-rule: exactly !important; }
 td, p, span { font-family: Arial !important; }
 @media screen { h1 { margin: 0 !important; } }
 [link: click.example.org]
-Hallo Alex Beispiel,
+Hallo Max Beispiel,
 Deine Zahlung war erfolgreich.
 Vielen Dank [image]
 Deine Zahlung war erfolgreich!
@@ -155,7 +155,7 @@ def test_a_receipt_needs_no_action():
 
 def test_excerpt_leaves_no_brackets_lone_words_or_torn_sentences():
     text = ("Etsy\nKim\nhat dir heute geschrieben (\n[link: example.org]\n)\n"
-            "Zahlungsmethode\nHallo Alex Beispiel, wir haben deine Zahlung für die fünf Bestellungen\n"
+            "Zahlungsmethode\nHallo Max Beispiel, wir haben deine Zahlung für die fünf Bestellungen\n"
             "erhalten.\nDie Zahlung für die fünf Bestellungen\nist erledigt.")
     assert excerpt(text, "x") == ("Kim hat dir heute geschrieben. Wir haben deine Zahlung für "
                                   "die fünf Bestellungen erhalten. Die Zahlung für die fünf Bestellungen ist erledigt.")

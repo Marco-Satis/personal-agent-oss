@@ -17,7 +17,7 @@
 # before. The names come from the instance name only (pa-mail-NAME, /etc/personal-agent-NAME, ...), this script
 # never touches the units, files or user of another instance.
 #
-#   sudo scripts/install_mail_worker.sh --instance marina install
+#   sudo scripts/install_mail_worker.sh --instance studio install
 #
 # Run `install` again after every update of the mail modules: the running worker is always the copy.
 set -eu

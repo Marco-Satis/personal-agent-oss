@@ -107,7 +107,7 @@ def entry_for(tmp: Path, world: World, name: str = "a") -> tuple[Entry, Path]:
 
 
 def test_parse_instances_reads_quoted_lines_and_refuses_bad_ones():
-    text = "# trial first\nmarco state=/srv/m/state repo=/srv/m/repo\nmarina state='/srv/a b/state' repo=/srv/ma unit=x@1.service env=/srv/ma.env\n"
+    text = "# trial first\nmarco state=/srv/m/state repo=/srv/m/repo\nstudio state='/srv/a b/state' repo=/srv/ma unit=x@1.service env=/srv/ma.env\n"
     one, two = parse_instances(text)
     assert one.unit == "personal-agent-serve-marco.service" and one.env_file is None
     assert two.state == Path("/srv/a b/state") and two.unit == "x@1.service" and two.env_file == Path("/srv/ma.env")

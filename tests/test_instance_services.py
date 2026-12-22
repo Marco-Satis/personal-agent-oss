@@ -33,8 +33,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "install_mail_worker.sh"
 UNIT_DIR = ROOT / "deploy" / "systemd"
 
-GOOD = ["a", "marina", "x1", "a-b", "abc-def-1", "z" * 24, "a1-b2-c3"]
-BAD = ["", "A", "Marina", "1a", "-a", "a-", "a--", "a_b", "a b", "a/b", "../x", "a..b", "a.b", "a\n", "a" * 25,
+GOOD = ["a", "studio", "x1", "a-b", "abc-def-1", "z" * 24, "a1-b2-c3"]
+BAD = ["", "A", "Studio", "1a", "-a", "a-", "a--", "a_b", "a b", "a/b", "../x", "a..b", "a.b", "a\n", "a" * 25,
        "ä", "a\x00b", "/etc", "~"]
 
 
@@ -76,7 +76,7 @@ def _all_values(paths):
 
 
 def test_two_instances_never_share_a_user_file_socket_or_unit():
-    names = ["", *GOOD, "mail", "personal-agent", "pa-mail", "marina-2", "marina"[:-1]]
+    names = ["", *GOOD, "mail", "personal-agent", "pa-mail", "studio-2", "studio"[:-1]]
     names = list(dict.fromkeys(names))
     by_field: dict[str, dict[str, str]] = {}
     for name in names:
@@ -111,15 +111,15 @@ def env(tmp_path, name, **extra):
 
 
 def test_pa_instance_selects_the_worker_config(tmp_path):
-    first, other = Config.from_env(env(tmp_path, "")), Config.from_env(env(tmp_path, "marina"))
+    first, other = Config.from_env(env(tmp_path, "")), Config.from_env(env(tmp_path, "studio"))
     assert first.instance == "" and first.mail_config == SYSTEM_CONFIG  # unchanged for the running installation
-    assert other.instance == "marina" and other.mail_config == Path("/etc/personal-agent-marina/pa_mail.json")
+    assert other.instance == "studio" and other.mail_config == Path("/etc/personal-agent-studio/pa_mail.json")
     assert other.mail_config != first.mail_config
 
 
 def test_an_instance_refuses_the_config_of_another(tmp_path):
     with pytest.raises(ConfigError, match="PA_MAIL_WORKER_SERVICE=on"):
-        Config.from_env(env(tmp_path, "marina", PA_MAIL_CONFIG=str(SYSTEM_CONFIG)))
+        Config.from_env(env(tmp_path, "studio", PA_MAIL_CONFIG=str(SYSTEM_CONFIG)))
 
 
 @pytest.mark.parametrize("name", ["../x", "A", "a-", "a" * 25, "a b"])
@@ -135,8 +135,8 @@ def test_the_app_cannot_change_the_instance_name():
 def test_the_client_of_each_instance_connects_to_its_own_socket(tmp_path):
     from personal_agent.mail import worker_client
 
-    config = Config.from_env(env(tmp_path, "marina"))
-    assert worker_client(config).socket_path == Path("/run/personal-agent-mail-marina/worker.sock")
+    config = Config.from_env(env(tmp_path, "studio"))
+    assert worker_client(config).socket_path == Path("/run/personal-agent-mail-studio/worker.sock")
     assert worker_client(Config.from_env(env(tmp_path, ""))).socket_path == WORKER_SOCKET
 
 
@@ -204,14 +204,14 @@ def test_the_units_of_the_first_instance_are_the_historic_ones(tmp_path):
 def test_the_units_of_two_instances_do_not_overlap(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir(), b.mkdir()
-    one, two = render_units(a, "marina"), render_units(b, "kunde-2")
+    one, two = render_units(a, "studio"), render_units(b, "kunde-2")
     assert {p.name for p in one.values()}.isdisjoint({p.name for p in two.values()})
     assert {p.name for p in one.values()}.isdisjoint({"personal-agent-mail.socket", "personal-agent-mail@.service"})
     s1, s2 = one["SERVICE_UNIT"].read_text(), two["SERVICE_UNIT"].read_text()
-    assert "User=pa-mail-marina\n" in s1 and "ReadWritePaths=/var/lib/personal-agent-mail-marina\n" in s1
-    assert "Environment=PA_INSTANCE=marina\n" in s1 and "Environment=PA_INSTANCE=kunde-2\n" in s2
-    assert "ListenStream=/run/personal-agent-mail-marina/worker.sock" in one["SOCKET_UNIT"].read_text()
-    assert not {line for line in s1.splitlines() if "marina" in line} & {line for line in s2.splitlines()}
+    assert "User=pa-mail-studio\n" in s1 and "ReadWritePaths=/var/lib/personal-agent-mail-studio\n" in s1
+    assert "Environment=PA_INSTANCE=studio\n" in s1 and "Environment=PA_INSTANCE=kunde-2\n" in s2
+    assert "ListenStream=/run/personal-agent-mail-studio/worker.sock" in one["SOCKET_UNIT"].read_text()
+    assert not {line for line in s1.splitlines() if "studio" in line} & {line for line in s2.splitlines()}
 
 
 def test_the_worker_reads_the_variable_the_unit_sets():
@@ -219,19 +219,19 @@ def test_the_worker_reads_the_variable_the_unit_sets():
 
     assert mail_worker.INSTANCE_ENV == "PA_INSTANCE"
     assert "Environment=PA_INSTANCE=$INSTANCE" in SCRIPT.read_text()
-    assert mail_worker.system_mode(worker_paths("marina").user) is False  # the test user is nobody's worker
+    assert mail_worker.system_mode(worker_paths("studio").user) is False  # the test user is nobody's worker
 
 
 def test_the_script_never_names_another_instance():
     text = SCRIPT.read_text()
     assert not re.search(r"personal-agent-mail-[a-z]", text.replace("personal-agent-mail-$INSTANCE", "").replace(
-        "personal-agent-mail-marina", ""))  # no literal name of an instance outside the derivation
+        "personal-agent-mail-studio", ""))  # no literal name of an instance outside the derivation
 
 
 def test_the_instance_units_pass_systemd_analyze(tmp_path):
     if shutil.which("systemd-analyze") is None:
         pytest.skip("no systemd-analyze")
-    paths = render_units(tmp_path, "marina")
+    paths = render_units(tmp_path, "studio")
     out = subprocess.run(["systemd-analyze", "verify", *map(str, paths.values())], capture_output=True, text=True,
                          cwd=tmp_path, timeout=60)
     ours = [line for line in (out.stdout + out.stderr).splitlines() if "personal-agent-mail" in line]
@@ -242,7 +242,7 @@ def test_the_instance_units_pass_systemd_analyze(tmp_path):
 
 
 PLACEHOLDERS = {"INSTANCE", "REPO", "STATE_DIR", "ENV_FILE", "PORT", "WEB_PORT"}
-SAMPLE = {"INSTANCE": "marina", "REPO": "/srv/repo", "STATE_DIR": "/srv/state/marina", "ENV_FILE": "/srv/marina.env",
+SAMPLE = {"INSTANCE": "studio", "REPO": "/srv/repo", "STATE_DIR": "/srv/state/studio", "ENV_FILE": "/srv/studio.env",
           "PORT": "9001", "WEB_PORT": "9002"}
 
 
@@ -280,7 +280,7 @@ def test_rendered_templates_leave_no_placeholder_and_timers_point_at_their_servi
         match = re.search(r"^Unit=(.+)$", text, re.M)
         if path.name.endswith(".timer.in"):
             role = path.name.split(".")[0]
-            assert match and match.group(1) == f"{role.removeprefix('personal-agent-').join(['personal-agent-', '-marina.service'])}"
+            assert match and match.group(1) == f"{role.removeprefix('personal-agent-').join(['personal-agent-', '-studio.service'])}"
     serve = (UNIT_DIR / "personal-agent-serve.service.in").read_text()
     assert "PA_STATE_DIR=@STATE_DIR@" in serve and "PA_INSTANCE=@INSTANCE@" in serve
 
@@ -350,9 +350,9 @@ def test_each_instance_has_its_own_block(registry, tmp_path):
     seen = []
     registry.register(connections.Connection("demo", "mail.read", lambda c, w: seen.append(c.instance) or {"i": c.instance}))
     one = cfg(tmp_path / "a", instance="")
-    two = cfg(tmp_path / "b", instance="marina")
+    two = cfg(tmp_path / "b", instance="studio")
     assert registry.collect(one, object(), can_all)["demo"] == {"i": ""}
-    assert registry.collect(two, object(), can_all)["demo"] == {"i": "marina"}
+    assert registry.collect(two, object(), can_all)["demo"] == {"i": "studio"}
 
 
 def test_the_system_page_lists_every_registered_kind(registry, tmp_path):

@@ -42,7 +42,7 @@ def test_one_person_has_a_limit_and_the_others_keep_their_slots():
     for _ in range(live.MAX_STREAMS_PER_PERSON):
         assert hub.open_stream("marco")
     assert not hub.open_stream("marco")  # the person's own limit, long before MAX_STREAMS
-    assert hub.open_stream("marina")  # another person is not locked out
+    assert hub.open_stream("studio")  # another person is not locked out
     hub.close_stream("marco")
     assert hub.open_stream("marco")  # a closed stream frees a slot at once
 

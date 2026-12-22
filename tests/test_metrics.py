@@ -57,7 +57,7 @@ def test_dead_pid_gives_none():
 
 
 def test_snapshot_holds_numbers_and_never_contents(tmp_path):
-    config = make_config(tmp_path, instance="marina")
+    config = make_config(tmp_path, instance="studio")
     state = config.state_dir
     state.mkdir()
     (state / "notes.txt").write_bytes(b"x" * 1500)
@@ -71,7 +71,7 @@ def test_snapshot_holds_numbers_and_never_contents(tmp_path):
                                                       "paused": {"b": "stamp"}}))
     os.chmod(state / "mail-poll.json", 0o600)
     snap = snapshot(config, now=NOON)
-    assert snap["instance"] == "marina" and snap["day"] == "2026-12-15"
+    assert snap["instance"] == "studio" and snap["day"] == "2026-12-15"
     assert snap["state_bytes"] >= 2000
     assert snap["cost_day_usd"] == 1.25 and snap["cost_month_usd"] == 9.5
     assert snap["mail_accounts"] == 1 and snap["mail_paused"] == 1
@@ -159,20 +159,20 @@ def test_a_failing_snapshot_never_raises(tmp_path, monkeypatch):
 
 
 def test_cli_metrics_text_and_json(tmp_path, monkeypatch, capsys):
-    config = make_config(tmp_path, instance="marina")
+    config = make_config(tmp_path, instance="studio")
     state = config.state_dir
     monkeypatch.setenv("PA_STATE_DIR", str(state))
-    monkeypatch.setenv("PA_INSTANCE", "marina")
+    monkeypatch.setenv("PA_INSTANCE", "studio")
     assert main(["metrics"]) == 0
     assert "no measurements yet" in capsys.readouterr().out
     record_daily(config, now=NOON)
     record_daily(config, now=NOON + DAY)
     assert main(["metrics"]) == 0
     out = capsys.readouterr().out
-    assert "latest:" in out and "history" in out and "[marina]" in out and "serve_rss_kb=" in out
+    assert "latest:" in out and "history" in out and "[studio]" in out and "serve_rss_kb=" in out
     assert main(["metrics", "--json", "--last", "1"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert len(data["history"]) == 1 and data["latest"]["instance"] == "marina"
+    assert len(data["history"]) == 1 and data["latest"]["instance"] == "studio"
 
 
 def test_the_session_watch_loop_takes_the_snapshot(tmp_path, monkeypatch):
