@@ -123,6 +123,23 @@ def test_stage_b_screens_are_routed_and_hide_the_telegram_settings():
 
 
 @needs_dist
+def test_focus_goes_to_a_field_only_after_it_is_enabled_again():
+    """A field that is still disabled takes no focus: after `busy` ends the page has to be updated first."""
+    for name in ("AddForm", "ConfirmDialog", "FeedbackDialog", "FileDetail"):
+        src = (WEB / "src" / "components" / f"{name}.svelte").read_text(encoding="utf-8")
+        assert re.search(r"busy = false;(?:\n[^\n]*){1,3}await tick\(\);[^\n]*\n[^\n]*focus\(", src), name
+
+
+def test_the_file_screen_writes_only_into_the_folder_it_shows():
+    src = (WEB / "src" / "screens" / "Files.svelte").read_text(encoding="utf-8")
+    assert "target: shownFolder || root.id" in src and "folderParent = shownFolder" in src
+    assert "parent: folder," not in src and "target: folder" not in src
+    assert "location.replace('#/dateien')" in src  # a folder that is gone leaves no entry for "back"
+    pump = src[src.index("async function pump()"):src.index("async function send(item)")]
+    assert "working +=" not in pump  # a running upload holds back no other reload
+    assert "addEventListener('drop', beside)" in src and "scrollPaddingBottom" in src
+
+
 def test_built_app_contains_the_stage_b_screens():
     code = "".join(p.read_text() for p in (DIST_DIR / "assets").glob("*.js"))
     for needle in ("/api/approvals", "/api/settings", "/api/system", "/api/confirm", "one-time-code"):
@@ -262,6 +279,8 @@ def test_today_keeps_private_items_of_others_private(web):
     store.add(Person("mia"), "Für alle sichtbar", "focus", owner="mia")
     code, _, body = call(base + "/api/today", headers=head)
     texts = {i["text"] for entry in body["focus"]["lists"] for i in entry["items"]}
+    assert code == 200
+    assert "Für alle sichtbar" in texts
     assert "Nur für Mia" not in texts
 
 

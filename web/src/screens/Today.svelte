@@ -1,8 +1,10 @@
 <script>
+  import { untrack } from 'svelte';
   import { api, ApiError, explain } from '../lib/api.js';
   import { session, signedOut } from '../lib/session.svelte.js';
   import { listen } from '../lib/live.js';
-  import { setOrbState, setPaused, prefersReducedMotion } from '../lib/orb.js';
+  import { setOrbState, setPaused, isPaused, prefersReducedMotion } from '../lib/orb.js';
+  import { EXPIRY_TICK_MS, expiryText, secondsLeft } from '../lib/format.js';
   import OrbStage from '../layout/OrbStage.svelte';
   import OpenPoints from '../components/OpenPoints.svelte';
   import AddForm from '../components/AddForm.svelte';
@@ -14,16 +16,17 @@
   let approvals = $state(null); // null: not allowed to see them
   let approvalsError = $state(false); // the last load failed: do not show a possibly outdated list as if it were current
   let load = $state('loading'); // loading | ready | error
+  let stale = $state(false); // a refresh failed after the first load: what is shown may be out of date
   let live = $state('connecting'); // connecting | on | off
-  let paused = $state(false);
+  let paused = $state(isPaused());
   const reduced = prefersReducedMotion();
 
-  const now = new Date();
-  const hour = now.getHours();
-  const hello = hour >= 4 && hour < 11 ? 'Guten Morgen' : hour >= 11 && hour < 17 ? 'Guten Tag' : 'Guten Abend';
+  let now = $state(new Date()); // set again on every load: the page may stay open over night
+  const hour = $derived(now.getHours());
+  const hello = $derived(hour >= 4 && hour < 11 ? 'Guten Morgen' : hour >= 11 && hour < 17 ? 'Guten Tag' : 'Guten Abend');
   const name = $derived(session.user ? session.user.charAt(0).toUpperCase() + session.user.slice(1) : '');
-  const dateLine = new Intl.DateTimeFormat('de-DE', { weekday: 'long', day: 'numeric', month: 'long' }).format(now);
-  const monthName = new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(now);
+  const dateLine = $derived(new Intl.DateTimeFormat('de-DE', { weekday: 'long', day: 'numeric', month: 'long' }).format(now));
+  const monthName = $derived(new Intl.DateTimeFormat('de-DE', { month: 'long' }).format(now));
 
   const lists = $derived(today?.focus?.lists ?? []);
   const own = $derived(lists.find((l) => l.kind === 'own'));
@@ -48,22 +51,45 @@
     if (e instanceof ApiError && e.status === 401) signedOut();
   }
 
+  // Numbers of the last requests: an answer that comes late never replaces a newer one.
+  let todaySeq = 0;
+  let todaySettled = 0;
+  let approvalsSeq = 0;
+  let approvalsAt = 0; // the server names the time left at this moment
+  let clock = $state(0);
+  const left = (entry) => secondsLeft(entry.expires_in, approvalsAt, clock);
+
   async function loadToday() {
+    const own = ++todaySeq;
+    now = new Date();
     try {
-      today = await api('/api/today');
+      const next = await api('/api/today');
+      if (own !== todaySeq) return;
+      todaySettled = own;
+      today = next;
       load = 'ready';
+      stale = false;
     } catch (e) {
       fail(e);
-      if (load !== 'ready') load = 'error';
+      if (own !== todaySeq) return;
+      todaySettled = own;
+      if (load === 'ready') stale = true;
+      else load = 'error';
     }
   }
 
   async function loadApprovals() {
+    const own = ++approvalsSeq;
     try {
-      approvals = (await api('/api/approvals')).approvals ?? [];
+      const next = (await api('/api/approvals')).approvals ?? [];
+      if (own !== approvalsSeq) return;
+      approvalsAt = Date.now();
+      clock = approvalsAt;
+      approvals = next;
       approvalsError = false;
     } catch (e) {
       fail(e);
+      if (own !== approvalsSeq) return;
       if (e instanceof ApiError && e.status === 403) {
         approvals = null;
         approvalsError = false;
@@ -106,8 +132,10 @@
 
   async function send(path, body) {
     const res = await api(path, { method: 'POST', body });
-    if (res?.focus && !res.focus.unavailable) today.focus = res.focus;
-    else loadToday();
+    if (res?.focus && !res.focus.unavailable) {
+      today.focus = res.focus;
+      if (todaySettled !== todaySeq) loadToday(); // a load from before this change is under way: its lists are older
+    } else loadToday();
     return res;
   }
 
@@ -186,24 +214,31 @@
   }
 
   $effect(() => {
-    refresh();
+    untrack(() => refresh());
     const stop = listen(['approval.new', 'approval.resolved', 'reset'], () => { loadToday(); loadApprovals(); }, (s) => { live = s; });
     const visible = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange', visible);
-    return () => { stop(); document.removeEventListener('visibilitychange', visible); };
+    const ticker = setInterval(() => {
+      clock = Date.now();
+      if (!document.hidden && approvals?.some((a) => left(a) === 0)) loadApprovals();
+    }, EXPIRY_TICK_MS);
+    return () => { clearInterval(ticker); stop(); document.removeEventListener('visibilitychange', visible); };
   });
 
-  $effect(() => { setOrbState(load === 'loading' ? 'think' : 'idle'); });
+  $effect(() => {
+    setOrbState(load === 'loading' ? 'think' : 'idle');
+    return () => setOrbState('idle'); // the sphere in the header stays when this screen goes
+  });
 
   function toggleMotion() {
     paused = !paused;
     setPaused(paused);
   }
 
-  const minutes = (s) => Math.max(1, Math.ceil(s / 60));
-  const stateText = $derived(load === 'loading' ? 'Lädt' : load === 'error' ? 'Keine Verbindung' : 'Bereit');
+  const stateText = $derived(load === 'loading' ? 'Lädt' : load === 'error' ? 'Keine Verbindung' : stale ? 'Nicht aktuell' : 'Bereit');
   const stateSub = $derived(
     load === 'error' ? 'Die Übersicht lässt sich gerade nicht laden.'
+      : stale ? 'Die Übersicht ließ sich zuletzt nicht aktualisieren.'
       : live === 'on' ? 'Live verbunden, Änderungen erscheinen sofort.'
         : live === 'off' ? 'Live-Verbindung getrennt, sie wird neu aufgebaut. Die Seite lädt dann selbst neu.' : 'Verbindung wird aufgebaut.',
   );
@@ -216,6 +251,12 @@
       <p>{dateLine}. {needsLine}</p>
     </section>
 
+    {#if stale}
+      <p class="error" role="alert">
+        Die Übersicht konnte nicht aktualisiert werden. Du siehst den letzten geladenen Stand.
+        <button class="linkish" type="button" onclick={refresh}>Noch einmal laden</button>
+      </p>
+    {/if}
     {#if load === 'error'}
       <p class="error" role="alert">
         Die Übersicht konnte nicht geladen werden.
@@ -285,7 +326,9 @@
               {#each inbox as item (item.id)}
                 <li class="in-row">
                   <p class="in-text">{item.text}</p>
-                  {#if dropping === item.id}
+                  {#if item.mine === false}
+                    <p class="small">Diesen Gedanken hat ein anderes Konto eingetragen. Nur dort lässt er sich zuordnen oder verwerfen.</p>
+                  {:else if dropping === item.id}
                     <div class="in-actions" role="group" aria-label={`Verwerfen bestätigen: ${item.text}`}>
                       <span class="small in-ask">Diesen Gedanken verwerfen?</span>
                       <button type="button" class="btn sm" onclick={() => { dropping = 0; }}>Abbrechen</button>
@@ -369,7 +412,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.5"/></svg>
                 <div>
                   <b>{entry.summary.length > 160 ? `${entry.summary.slice(0, 160)}…` : entry.summary}</b>
-                  <small class="num">Stufe {entry.level}, läuft in {minutes(entry.expires_in)} min ab</small>
+                  <small class="num">Stufe {entry.level}, {expiryText(left(entry))}</small>
                 </div>
               </li>
             {/each}

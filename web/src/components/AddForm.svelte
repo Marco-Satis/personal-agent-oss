@@ -1,4 +1,6 @@
 <script>
+  import { tick } from 'svelte';
+
   // One line to add an entry to one list. The label is always visible (no placeholder as a label). The text goes
   // out once to the server, which cleans and limits it; the field is emptied only after the server took it.
   let { id, label, button = 'Hinzufügen', onadd, disabled = false } = $props();
@@ -16,6 +18,7 @@
       if (await onadd(sent)) text = '';
     } finally {
       busy = false;
+      await tick(); // the field is still disabled until the page is updated, and a disabled field takes no focus
       input?.focus();
     }
   }

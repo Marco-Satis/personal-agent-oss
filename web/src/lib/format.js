@@ -13,6 +13,17 @@ export function when(epochSeconds, now = new Date()) {
   return `${day.format(d)}, ${time}`;
 }
 
+// Seconds left of a span the server named when the data was loaded (both times in ms): it runs down while it is shown.
+export function secondsLeft(seconds, loadedAt, now) {
+  return Math.max(0, (Number(seconds) || 0) - Math.max(0, now - loadedAt) / 1000);
+}
+
+export const EXPIRY_TICK_MS = 15000; // how often a screen counts the time left of an approval down
+
+export function expiryText(seconds) {
+  return seconds > 0 ? `läuft in ${minutes(seconds)} min ab` : 'ist abgelaufen';
+}
+
 export function minutes(seconds) {
   return Math.max(1, Math.ceil((Number(seconds) || 0) / 60));
 }

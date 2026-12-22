@@ -1,6 +1,6 @@
 // Helpers of the file area. Names, labels and content that come from the server are data: they are shown as text
 // only (never as markup), never put into a log line or an error text, and never stored in the browser.
-import { api, ApiError, explain, csrfToken } from './api.js';
+import { api, ApiError, explain, withToken } from './api.js';
 
 // What the server may show inline (D2): safe raster images only. Everything else is a download.
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -52,13 +52,13 @@ export function problem(e) {
   if (!(e instanceof ApiError)) return explain(e);
   const reason = String(e.body.error || '');
   switch (e.status) {
-    case 400: return 'Dieser Name oder diese Eingabe ist nicht erlaubt. Namen dürfen nicht leer sein und keine Steuerzeichen enthalten.';
+    case 400: return 'Dieser Name oder diese Eingabe ist nicht erlaubt. Namen dürfen nicht leer sein und weder „/“ noch Steuerzeichen enthalten.';
     case 403: return 'Das ist für deine Rolle nicht vorgesehen.';
     case 404: return 'Das gibt es nicht mehr. Die Ansicht wird neu geladen.';
     case 409:
       if (reason === 'name taken') return 'Dieser Name ist an der Stelle schon vergeben.';
       if (reason === 'cannot be undone') return 'Das lässt sich nicht mehr rückgängig machen, weil sich danach etwas geändert hat.';
-      if (reason === 'origin folder missing') return 'Der alte Ordner gibt es nicht mehr. Wähle einen anderen.';
+      if (reason === 'origin folder missing') return 'Den alten Ordner gibt es nicht mehr. Wähle einen anderen.';
       if (reason === 'too many files') return `Das sind mehr als ${Number(e.body.limit) || 20} Dateien. Zum Löschen musst du die genaue Zahl bestätigen.`;
       if (reason === 'the file root is not available') return 'Der Dateibereich ist gerade nicht erreichbar.';
       return 'Der Ordner hat sich geändert. Die Ansicht wird neu geladen.';
@@ -76,13 +76,14 @@ export const suggestion = (e) => (e instanceof ApiError && e.status === 409 && t
 
 // Upload as one raw PUT stream (D4): progress and abort need XMLHttpRequest. The file name travels percent-encoded
 // in the query; the CSRF token of the session in its header. Resolves with the parsed answer, rejects with ApiError.
-export function upload(folderId, file, { onprogress, signal } = {}) {
+export const upload = (folderId, file, options = {}) => withToken((token) => put(folderId, file, token, options));
+
+function put(folderId, file, token, { onprogress, signal }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', `/api/files/folders/${encodeURIComponent(folderId)}/upload?name=${encodeURIComponent(file.name)}`);
     xhr.withCredentials = false; // same origin: the cookie goes along anyway
     xhr.setRequestHeader('Accept', 'application/json');
-    const token = csrfToken();
     if (token) xhr.setRequestHeader('X-CSRF-Token', token);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) onprogress?.(event.loaded / event.total);
@@ -101,6 +102,40 @@ export function upload(folderId, file, { onprogress, signal } = {}) {
     }
     xhr.send(file);
   });
+}
+
+// How long an upload has to pause before the next try: seconds after a rate limit, 0 for every other failure.
+export function pauseSeconds(e) {
+  if (!(e instanceof ApiError) || e.status !== 429) return 0;
+  const wait = Number(e.body.retry_after);
+  return Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 5;
+}
+
+// Waits, and rejects like an aborted upload when the person cancels meanwhile.
+export function pause(seconds, signal) {
+  return new Promise((resolve, reject) => {
+    const stop = () => { clearTimeout(timer); reject(new DOMException('aborted', 'AbortError')); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(); }, seconds * 1000);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+
+// Loads a folder again as far as it was loaded before: `get(offset)` answers one page {entries, next_offset, ...}. Without
+// this a refresh would cut a long list back to its first page.
+export async function samePages(get, loaded) {
+  const page = await get(0);
+  const entries = [...(page.entries || [])];
+  const seen = new Set(entries.map((e) => e.id));
+  let next = page.next_offset ?? null;
+  while (entries.length < loaded && next !== null) {
+    const more = await get(next);
+    for (const e of more.entries || []) {
+      if (!seen.has(e.id)) { seen.add(e.id); entries.push(e); }
+    }
+    next = more.next_offset ?? null;
+  }
+  return { ...page, entries, next_offset: next };
 }
 
 // The text preview: the download route (no Range: the server has no ranges), plain text only, never markup.

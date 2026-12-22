@@ -37,7 +37,7 @@
     timeout: 'Das Postfach hat nicht rechtzeitig geantwortet.',
     connect: 'Das Postfach ist nicht erreichbar.',
     tls: 'Die sichere Verbindung zum Postfach ist fehlgeschlagen.',
-    folder_missing: 'Ein eingestellter Ordner gibt es im Postfach nicht.',
+    folder_missing: 'Einen eingestellten Ordner gibt es im Postfach nicht.',
     protocol: 'Das Postfach hat unerwartet geantwortet.',
   };
   function describe(a) {

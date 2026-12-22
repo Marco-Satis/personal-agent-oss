@@ -159,6 +159,7 @@ button { cursor: pointer; }
 .orb-state span { display: block; color: var(--muted); font-size: 14px; margin-top: 2px; }
 .linkish { background: none; border: 0; padding: 6px 0; margin-top: 14px; font-size: 13px; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; min-height: 32px; }
 .linkish:hover { color: var(--text); }
+.error .linkish { min-height: 44px; margin-top: 0; font-size: 14px; color: var(--text); }
 .note { margin-top: 16px; font-size: 13px; color: var(--muted); }
 .note a { color: var(--text-2); text-underline-offset: 3px; }
 
@@ -358,6 +359,7 @@ textarea.field.area { height: auto; min-height: 140px; padding: 12px 14px; line-
   .side { position: static; }
   .side .needs { order: 1; } .side .assist { order: 2; }
   .head-orb { display: block; }
+  html { scroll-padding-top: 76px; } /* a focused control never ends up under the sticky header */
   .top { position: sticky; top: 0; z-index: 4; background: var(--bg); margin: 0 -16px; padding: 0 16px; min-height: 64px; }
   .orb { display: none; }
   .theme button { padding: 0; width: 40px; justify-content: center; min-height: 40px; }

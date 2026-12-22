@@ -4,6 +4,7 @@
   import { session, logout } from '../lib/session.svelte.js';
   import { theme, setTheme } from '../lib/theme.svelte.js';
   import { BRAND } from '../lib/brand.js';
+  import { refreshColors } from '../lib/orb.js';
   import OrbStage from './OrbStage.svelte';
   import FeedbackDialog from '../components/FeedbackDialog.svelte';
 
@@ -29,7 +30,7 @@
     {/if}
     <div class="theme" role="group" aria-label="Farbschema">
       {#each modes as m (m.id)}
-        <button type="button" aria-pressed={theme.value === m.id} onclick={() => setTheme(m.id)}>
+        <button type="button" aria-pressed={theme.value === m.id} onclick={() => { setTheme(m.id); refreshColors(); }}>
           {#if m.id === 'light'}
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
           {:else if m.id === 'dark'}
@@ -42,7 +43,7 @@
       {/each}
     </div>
     {#if signedIn}
-      <span class="head-orb" aria-hidden="true"><OrbStage /></span>
+      <span class="head-orb" aria-hidden="true"><OrbStage still={router.id !== 'heute'} /></span>
     {/if}
   </header>
 
@@ -50,7 +51,7 @@
 
   {#if signedIn}
     <footer class="foot">
-      <span>Alles bleibt auf deinem Server. Abgeschickt wird erst nach deiner Freigabe.</span>
+      <span>Gespeichert wird auf deinem Server. Was der Assistent liest, verarbeitet der Anbieter des Hauptmodells. Abgeschickt wird erst nach deiner Freigabe.</span>
       <nav aria-label="Bereiche">
         {#each nav as r (r.id)}
           <a href={`#/${r.id}`} aria-current={router.id === r.id ? 'page' : undefined}>{r.label}</a>

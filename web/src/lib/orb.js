@@ -119,13 +119,13 @@ function draw(st, t, w, h) {
 function frame(now) {
   running = false;
   if (!cur) return;
-  const st0 = still(), t = st0 ? frozenT : (now - t0.value) / 1000, tgt = P[state];
+  const vis = stages.filter((st) => st.el.offsetParent !== null);
+  const st0 = still() || vis.every((st) => st.still), t = st0 ? frozenT : (now - t0.value) / 1000, tgt = P[state];
   const dt = lastNow === null ? 0 : Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
   lastNow = now;
   const k = st0 ? 1 : 1 - Math.exp(-dt / BLEND_S); // a still frame shows the target state, not a step towards it
   for (const key in cur) cur[key] = lerp(cur[key], tgt[key], k);
   rot += Math.min(0.05, Math.max(0, t - lastT)) * cur.speed * 0.6; lastT = t;
-  const vis = stages.filter((st) => st.el.offsetParent !== null);
   lead = vis[0] || null;
   for (const st of vis) { const [w, h] = size(st); draw(st, t, w, h); }
   if (!st0 && !document.hidden && vis.length) { running = true; requestAnimationFrame(frame); }
@@ -140,12 +140,13 @@ addEventListener('resize', kick);
 reduceQuery.addEventListener('change', kick);
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refreshColors);
 
-// A stage is an element the canvas is placed in. Returns the function that removes it again.
-export function addStage(el) {
+// A stage is an element the canvas is placed in. A `still` stage shows one resting picture and never moves by itself.
+// Returns the function that removes it again.
+export function addStage(el, { still: resting = false } = {}) {
   const canvas = document.createElement('canvas');
   canvas.setAttribute('aria-hidden', 'true');
   el.append(canvas);
-  const stage = { el, canvas, ctx: canvas.getContext('2d') };
+  const stage = { el, canvas, ctx: canvas.getContext('2d'), still: resting };
   stages.push(stage);
   refreshColors();
   return () => { stages = stages.filter((s) => s !== stage); canvas.remove(); };
@@ -163,4 +164,5 @@ export function setPaused(value) {
   kick();
 }
 
+export const isPaused = () => paused;
 export const prefersReducedMotion = () => reduceQuery.matches;

@@ -23,9 +23,12 @@
     stage.focus();
   });
 
-  // A new picture starts unzoomed.
+  // A new picture starts unzoomed. The list behind it may load again meanwhile: the same picture keeps its zoom.
+  let shownId;
   $effect(() => {
-    void current?.id;
+    const id = current?.id;
+    if (id === shownId) return;
+    shownId = id;
     scale = 1; tx = 0; ty = 0; failed = false;
   });
 

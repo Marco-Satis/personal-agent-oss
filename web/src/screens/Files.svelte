@@ -1,11 +1,12 @@
 <script>
   import { untrack, tick } from 'svelte';
   import { api, ApiError } from '../lib/api.js';
-  import { signedOut } from '../lib/session.svelte.js';
+  import { session, signedOut } from '../lib/session.svelte.js';
   import { router } from '../lib/router.svelte.js';
   import { listen } from '../lib/live.js';
   import {
     isImage, sizeText, dateText, daysLeftText, change, undo as undoSeq, restoreFromTrash, problem, suggestion, upload,
+    pause, pauseSeconds, samePages,
     MAX_UPLOAD_BYTES, MAX_THUMB_BYTES,
   } from '../lib/files.js';
   import FileCard from '../components/FileCard.svelte';
@@ -53,9 +54,11 @@
   let noticeBusy = $state(false);
   let uploads = $state([]);
   let dragging = $state(false);
-  let working = 0; // changes of this screen in flight: live events wait until they are done
-  let dirty = false;
+  let working = 0; // changes of this screen in flight: live events wait until they are done (uploads do not count)
   let trail = $state([]);
+  let shownFolder = $state(''); // the folder the rows on the screen belong to: writing goes there and nowhere else
+  let shownView = ''; // folder, search and label of the rows on the screen
+  let dockHeight = $state(0);
   let heading;
   let pickInput = $state();
   let photoInput = $state();
@@ -63,6 +66,7 @@
   let folderName = $state('');
   let folderProblem = $state('');
   let folderBusy = $state(false);
+  let folderParent = '';
   let folderInput;
   let purgeDialog;
   let manyDialog;
@@ -95,6 +99,17 @@
     if (pool.size !== labelPool.length) labelPool = [...pool].sort((a, b) => a.localeCompare(b, 'de'));
   }
 
+  // The chain from the root down to the open folder, when the server sends it ([{ id, name }, ...]). Without it only the
+  // folders seen on the way here have names.
+  function learnPath(path) {
+    let parent = '';
+    for (const step of Array.isArray(path) ? path : []) {
+      names.set(step.id, step.name);
+      parents.set(step.id, parent);
+      parent = step.id;
+    }
+  }
+
   function buildTrail() {
     const out = [];
     let id = folder;
@@ -110,8 +125,16 @@
     if (kind === 'list') {
       if (e instanceof ApiError && e.status === 403) load = 'forbidden';
       else if (e instanceof ApiError && e.status === 404 && load === 'loading' && !folder) load = 'off';
-      else if (e instanceof ApiError && e.status === 404 && folder) location.hash = '#/dateien'; // the folder is gone
-      else if (load !== 'ready') load = 'error';
+      else if (e instanceof ApiError && e.status === 404 && folder) { // replaced, so that "back" does not lead here again
+        fail('Diesen Ordner gibt es nicht mehr. Du siehst jetzt den obersten Ordner.');
+        location.replace('#/dateien');
+      } else if (load !== 'ready' || shownFolder !== folder) { // never show the rows of one folder under another one
+        entries = [];
+        picked = [];
+        detailId = '';
+        viewerId = '';
+        load = 'error';
+      }
       else stale = true;
     }
     return false;
@@ -120,18 +143,22 @@
   async function loadList(retry = true) {
     const mine = ++reqSeq;
     const q = appliedQuery.trim();
-    try {
-      const data = q || labelFilter
-        ? await api(`/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}&limit=200`)
-        : await api(`/api/files?parent=${enc(folder)}&limit=200`);
+    const asked = folder;
+    const base = q || labelFilter ? `/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}` : `/api/files?parent=${enc(asked)}`;
+    const wanted = JSON.stringify([asked, q, labelFilter]);
+    try { // the same view again: as far down as "load more" had come, so no row and no selection gets lost
+      const data = await samePages((offset) => api(`${base}&limit=200${offset ? `&offset=${offset}` : ''}`), wanted === shownView ? entries.length : 0);
       if (mine !== reqSeq) return;
       settledSeq = mine;
+      shownFolder = asked;
+      shownView = wanted;
       if (!data.root) { root = null; entries = []; load = 'noroot'; return; }
       root = data.root;
       entries = data.entries || [];
       total = data.total ?? entries.length;
       nextOffset = data.next_offset ?? null;
       learn(q || labelFilter ? null : folder, entries);
+      learnPath(data.path);
       buildTrail();
       picked = picked.filter((id) => entries.some((e) => e.id === id));
       load = 'ready';
@@ -163,7 +190,9 @@
       learn(q || labelFilter ? null : folder, add);
     } catch (e) {
       if (view !== reqSeq) return;
-      if (!failed(e, 'more')) notice = { kind: 'error', text: problem(e) };
+      if (failed(e, 'more')) return;
+      fail(problem(e));
+      if (e instanceof ApiError && (e.status === 404 || e.status === 409)) loadList(); // the text promises it
     } finally {
       more = false;
     }
@@ -201,11 +230,12 @@
   });
 
   // A change from elsewhere (another device, the assistant, an upload): load again without touching what is typed
-  // or selected. During a change of this screen the events wait, then one reload follows.
+  // or selected. During a change of this screen the events are dropped, because a reload follows it anyway. A running
+  // upload sends one event per file: then one reload every few seconds is enough (reads are limited per minute).
   function scheduleRefresh() {
-    if (working > 0) { dirty = true; return; }
+    if (working > 0 || (pumping && refreshTimer)) return;
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => { loadList(); loadTrash(); }, 200);
+    refreshTimer = setTimeout(() => { refreshTimer = 0; reloadAll(); }, pumping ? 5000 : 200);
   }
   $effect(() => {
     const stop = listen(['files.changed', 'reset'], scheduleRefresh, (s) => { live = s; });
@@ -214,10 +244,34 @@
     return () => { stop(); clearTimeout(refreshTimer); document.removeEventListener('visibilitychange', visible); };
   });
 
+  // A file dropped beside the list would be opened by the browser instead of the app, and a running upload would be lost.
+  $effect(() => {
+    const beside = (event) => {
+      if (event.defaultPrevented || !event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'none';
+    };
+    addEventListener('dragover', beside);
+    addEventListener('drop', beside);
+    return () => { removeEventListener('dragover', beside); removeEventListener('drop', beside); };
+  });
+
+  // The bar at the bottom covers the page: focused controls scroll clear of it, however many rows it has.
+  $effect(() => {
+    const page = document.documentElement;
+    page.style.scrollPaddingBottom = `${dockHeight + 8}px`;
+    return () => { page.style.scrollPaddingBottom = ''; };
+  });
+
   $effect(() => {
     void folder;
     heading?.focus({ preventScroll: true });
   });
+  // When the control that was used is gone (closed sheet, closed bar), the keyboard goes on at the heading.
+  async function keepFocus() {
+    await tick();
+    if (!document.activeElement || document.activeElement === document.body) heading?.focus({ preventScroll: true });
+  }
   $effect(() => {
     if (detailId && load === 'ready' && !detail) detailId = '';
     if (viewerId && load === 'ready' && viewerIndex < 0) viewerId = '';
@@ -231,7 +285,7 @@
 
   async function settle() {
     working = Math.max(0, working - 1);
-    if (working === 0) { dirty = false; await reloadAll(); }
+    if (working === 0) await reloadAll();
   }
 
   // Runs one change per entry (each names its own version). Returns what worked and what did not.
@@ -350,7 +404,7 @@
       return { name: e.name, undo: r.entry && Number.isInteger(r.entry.nr) ? { kind: 'trash', nr: r.entry.nr } : null };
     });
     report(result, (d) => `„${d.name}“ liegt im Papierkorb.`, 'in den Papierkorb gelegt', 'in den Papierkorb legen');
-    if (!result.out) { picked = []; selecting = false; }
+    if (!result.out) endSelecting();
   }
 
   async function makeFolder(event) {
@@ -361,13 +415,15 @@
     folderProblem = '';
     working += 1;
     try {
-      const r = await api('/api/files/folders', { method: 'POST', body: { parent: folder, name } });
+      const r = await api('/api/files/folders', { method: 'POST', body: { parent: folderParent, name } });
       folderDialog.close();
       announce(`Ordner „${r.entry.name}“ angelegt.`, journaled(r.entry));
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
       const s = suggestion(e);
       folderProblem = s ? `${problem(e)} Vorschlag: ${s}` : problem(e);
+      folderBusy = false;
+      await tick(); // the field is still disabled until the page is updated, and a disabled field takes no focus
       folderInput?.focus();
     } finally {
       folderBusy = false;
@@ -378,6 +434,7 @@
   function openFolderDialog() {
     folderName = '';
     folderProblem = '';
+    folderParent = shownFolder;
     folderDialog.showModal();
     folderInput?.focus();
   }
@@ -390,9 +447,10 @@
     if (!p) return;
     if (p.mode === 'restore') { await restoreItem(p.item, { parent }); return; }
     detailId = '';
+    keepFocus();
     if (p.mode === 'move') await moveEntries(p.targets, parent);
     else await copyEntries(p.targets, parent);
-    if (!p.fromDetail) { picked = []; selecting = false; }
+    if (!p.fromDetail) endSelecting();
   }
 
   // --- trash ---
@@ -412,7 +470,7 @@
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
       if (e instanceof ApiError && e.status === 409 && e.body.error === 'origin folder missing') {
-        picker = { mode: 'restore', item, hint: 'Der alte Ordner gibt es nicht mehr. Wähle, wohin die Datei soll.' };
+        picker = { mode: 'restore', item, hint: 'Den alten Ordner gibt es nicht mehr. Wähle, wohin die Datei soll.' };
       } else {
         fail(problem(e));
       }
@@ -487,7 +545,7 @@
     if (!isPicked(e)) picked = [...picked, e.id];
     navigator.vibrate?.(15);
   }
-  function endSelecting() { selecting = false; picked = []; }
+  function endSelecting() { selecting = false; picked = []; keepFocus(); }
 
   // --- opening ---
 
@@ -510,8 +568,9 @@
     for (const file of files) {
       const tooBig = file.size > MAX_UPLOAD_BYTES;
       uploads = [...uploads, {
-        key: (uploadKey += 1), name: file.name, file, target: folder || root.id, state: tooBig ? 'error' : 'wait', progress: 0,
+        key: (uploadKey += 1), name: file.name, file, target: shownFolder || root.id, state: tooBig ? 'error' : 'wait', progress: 0, paused: false,
         message: tooBig ? `Die Datei ist zu groß. Erlaubt sind höchstens ${sizeText(MAX_UPLOAD_BYTES)}.` : '', controller: null, savedAs: '',
+        user: session.user,
       }];
     }
     pump();
@@ -521,7 +580,6 @@
   async function pump() {
     if (pumping) return;
     pumping = true;
-    working += 1;
     const undos = [];
     let ok = 0;
     let lastName = '';
@@ -536,7 +594,7 @@
     } finally {
       pumping = false;
       if (ok) announce(ok === 1 ? `„${lastName}“ ist hochgeladen.` : `${ok} Dateien sind hochgeladen.`, undos);
-      await settle();
+      if (working === 0) await reloadAll(); // otherwise the change still running reloads when it is done
     }
   }
 
@@ -544,7 +602,12 @@
     item.state = 'run';
     item.controller = new AbortController();
     let file = item.file;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (;;) {
+      if (item.user !== session.user) { // the queue outlives this view: a file never goes out under somebody else's account
+        item.state = 'error';
+        item.message = 'Nicht hochgeladen, weil deine Anmeldung hier inzwischen beendet ist.';
+        return null;
+      }
       try {
         const r = await upload(item.target, file, { signal: item.controller.signal, onprogress: (p) => { item.progress = p; } });
         item.state = 'done';
@@ -552,9 +615,20 @@
         return { name: r.entry.name, undo: journaled(r.entry)[0] };
       } catch (e) {
         if (e instanceof DOMException && e.name === 'AbortError') { item.state = 'cancelled'; item.message = 'Abgebrochen.'; return null; }
-        if (e instanceof ApiError && e.status === 401) { signedOut(); item.state = 'error'; return null; }
+        if (e instanceof ApiError && e.status === 401) { // the session is over: none of the waiting files may go out any more
+          for (const u of uploads) if (u.state === 'wait' || u.state === 'run') { u.state = 'error'; u.message = problem(e); }
+          signedOut();
+          return null;
+        }
+        const wait = pauseSeconds(e);
+        if (wait) { // the server takes a limited number per minute: go on after the wait it names
+          item.paused = true;
+          item.progress = 0;
+          try { await pause(wait, item.controller.signal); } catch { item.state = 'cancelled'; item.message = 'Abgebrochen.'; return null; } finally { item.paused = false; }
+          continue;
+        }
         const s = suggestion(e);
-        if (s && attempt === 0) { // never overwrite: the file goes in under the free name the server proposes
+        if (s && !item.savedAs) { // never overwrite: the file goes in under the free name the server proposes
           file = new File([item.file], s, { type: item.file.type });
           item.savedAs = s;
           item.progress = 0;
@@ -565,7 +639,6 @@
         return null;
       }
     }
-    return null;
   }
 
   function cancelUpload(item) {
@@ -587,10 +660,10 @@
   }
   const picks = (event) => { addFiles(event.currentTarget.files); event.currentTarget.value = ''; };
 
-  const retry = () => { load = 'loading'; loadList(); };
+  const retry = () => { load = 'loading'; loadList(); keepFocus(); };
 </script>
 
-<div class="panel enter files" class:has-bar={selecting}>
+<div class="panel enter files" style:padding-bottom={`${Math.max(72, dockHeight + 24)}px`}>
   <h1 bind:this={heading} tabindex="-1">Dateien</h1>
 
   {#if load === 'loading'}
@@ -716,7 +789,7 @@
                 <div class="u-text">
                   <span class="u-name">{u.savedAs || u.name}</span>
                   <span class="small">
-                    {#if u.state === 'wait'}Wartet{:else if u.state === 'run'}{Math.round(u.progress * 100)} %{:else if u.state === 'done'}Fertig{#if u.savedAs}, unter neuem Namen, weil der Name vergeben war{/if}{:else}{u.message}{/if}
+                    {#if u.state === 'wait'}Wartet{:else if u.paused}Wartet kurz, weil der Server nur eine begrenzte Zahl von Dateien pro Minute annimmt. Der Upload geht von selbst weiter.{:else if u.state === 'run'}{Math.round(u.progress * 100)} %{:else if u.state === 'done'}Fertig{#if u.savedAs}, unter neuem Namen, weil der Name vergeben war{/if}{:else}{u.message}{/if}
                   </span>
                   {#if u.state === 'run' || u.state === 'wait'}<progress max="1" value={u.progress} aria-label="Fortschritt des Uploads"></progress>{/if}
                 </div>
@@ -760,9 +833,9 @@
   {/if}
 </div>
 
-<div class="dock">
+<div class="dock" bind:offsetHeight={dockHeight}>
   <UndoNotice notice={detail ? null : notice} onundo={doUndo} ondismiss={() => (notice = null)} busy={noticeBusy} />
-  {#if selecting && tab === 'files'}
+  {#if selecting && tab === 'files' && load === 'ready'}
     <div class="bar" role="toolbar" aria-label="Auswahl bearbeiten">
       <span class="count num" role="status">{picked.length} ausgewählt</span>
       <button type="button" class="btn sm" onclick={() => (picked = entries.map((e) => e.id))}>Alle</button>
@@ -789,7 +862,7 @@
     onview={() => (viewerId = detail.id)}
     onmove={() => (picker = { mode: 'move', targets: [detail], fromDetail: true, exclude: detail.kind === 'dir' ? [detail.id] : [] })}
     oncopy={() => (picker = { mode: 'copy', targets: [detail], fromDetail: true })}
-    ontrash={async () => { const target = detail; detailId = ''; await trashEntries([target]); }}
+    ontrash={async () => { const target = detail; detailId = ''; keepFocus(); await trashEntries([target]); }}
   />
 {/if}
 
@@ -855,8 +928,6 @@
 {/if}
 
 <style>
-  .files { padding-bottom: 72px; }
-  .files.has-bar { padding-bottom: 150px; }
   .hint-line { margin-top: 16px; }
   .tabs { display: inline-flex; gap: 2px; padding: 3px; margin-top: 20px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
   .tabs button { min-height: 44px; padding: 0 18px; border: 0; border-radius: 999px; background: none; color: var(--muted); font-weight: 500; font-size: 15px; }

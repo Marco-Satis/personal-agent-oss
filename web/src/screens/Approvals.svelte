@@ -3,7 +3,7 @@
   import { signedOut } from '../lib/session.svelte.js';
   import { router } from '../lib/router.svelte.js';
   import { listen } from '../lib/live.js';
-  import { minutes } from '../lib/format.js';
+  import { EXPIRY_TICK_MS, expiryText, secondsLeft } from '../lib/format.js';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
 
   // Freigaben: what /api/approvals lists, decided with POST /api/approvals/<id>. Everything in an entry (summary,
@@ -18,6 +18,9 @@
   let asking = $state(null); // { entry, decision } waiting for the send code
   let decided = $state([]); // this visit only: { id, level, summary, outcome }
   let heading;
+  let seq = 0; // of the last list request: an older answer never replaces a newer one
+  let loadedAt = 0; // the server names the time left at this moment
+  let clock = $state(0);
 
   const open = $derived(approvals ?? []);
   const selected = $derived(router.param ? open.find((a) => a.id === router.param) : null);
@@ -29,16 +32,23 @@
     if (o === 'mail') return 'Mail-Arbeiter';
     return o.startsWith('task') ? `Hintergrundaufgabe (${o.replace(/^task\s*/, '')})` : o || 'unbekannt';
   };
+  const left = (entry) => secondsLeft(entry.expires_in, loadedAt, clock);
   const short = (text, n = 140) => (text.length > n ? `${text.slice(0, n)}…` : text);
 
   async function refresh() {
+    const own = ++seq;
     try {
-      approvals = (await api('/api/approvals')).approvals ?? [];
+      const next = (await api('/api/approvals')).approvals ?? [];
+      if (own !== seq) return;
+      loadedAt = Date.now();
+      clock = loadedAt;
+      approvals = next;
       load = 'ready';
       stale = false;
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) signedOut();
-      else if (e instanceof ApiError && e.status === 403) load = 'forbidden';
+      if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
+      if (own !== seq) return;
+      if (e instanceof ApiError && e.status === 403) load = 'forbidden';
       else if (load !== 'ready') load = 'error';
       else stale = true;
     }
@@ -49,12 +59,18 @@
     const stop = listen(['approval.new', 'approval.resolved', 'reset'], refresh, (s) => { live = s; });
     const visible = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange', visible);
-    return () => { stop(); document.removeEventListener('visibilitychange', visible); };
+    // The time left runs down on the screen as well; when one is over, the server has the list without it.
+    const ticker = setInterval(() => {
+      clock = Date.now();
+      if (!document.hidden && approvals?.some((a) => left(a) === 0)) refresh();
+    }, EXPIRY_TICK_MS);
+    return () => { clearInterval(ticker); stop(); document.removeEventListener('visibilitychange', visible); };
   });
 
   // Move focus to the heading when the view changes (list <-> detail), so a screen reader starts at the top.
   $effect(() => {
-    void router.param;
+    // A message belongs to the approval that was just decided: it must not stand above the next one.
+    if (router.param) notice = { kind: '', text: '' };
     heading?.focus({ preventScroll: true });
   });
 
@@ -78,16 +94,23 @@
     try {
       await api(`/api/approvals/${encodeURIComponent(entry.id)}`, { method: 'POST', body: { decision } });
       decided = [{ id: entry.id, level: entry.level, summary: entry.summary, outcome: decision }, ...decided].slice(0, 20);
-      notice = { kind: 'ok', text: decision === 'allow' ? 'Freigegeben.' : 'Abgelehnt.' };
-      if (router.param) location.hash = '#/freigaben';
+      // The person may have opened the next approval meanwhile: then stay there and name the one that is done.
+      if (router.param && router.param !== entry.id) {
+        notice = { kind: 'ok', text: `Freigabe Nr. ${entry.number} ist ${decision === 'allow' ? 'freigegeben' : 'abgelehnt'}.` };
+      } else {
+        notice = { kind: 'ok', text: decision === 'allow' ? 'Freigegeben.' : 'Abgelehnt.' };
+        if (router.param) location.hash = '#/freigaben';
+      }
       await refresh();
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
       if (e instanceof ApiError && e.status === 403 && e.body.error === 'confirm required') {
-        asking = { entry, decision };
+        if (router.param === entry.id) asking = { entry, decision };
+        else notice = { kind: 'error', text: `Freigabe Nr. ${entry.number} braucht noch den Sende-Code. Öffne sie und entscheide dort noch einmal.` };
         return;
       }
-      notice = { kind: 'error', text: problemText(e, entry, decision) };
+      const which = router.param === entry.id ? '' : `Freigabe Nr. ${entry.number}: `;
+      notice = { kind: 'error', text: which + problemText(e, entry, decision) };
       if (e instanceof ApiError && e.status === 404) await refresh();
     } finally {
       busy = '';
@@ -132,7 +155,7 @@
       <article class="card detail">
         <div class="detail-head">
           <span class="lvl" class:l3={selected.level >= 3}>Stufe {selected.level}</span>
-          <span class="muted num">läuft in {minutes(selected.expires_in)} min ab</span>
+          <span class="muted num">{expiryText(left(selected))}</span>
         </div>
         <h2 class="what">Was der Assistent tun will</h2>
         <p class="summary">{selected.summary}</p>
@@ -150,9 +173,9 @@
         {/if}
         <div class="row actions">
           {#if !selected.link_only}
-            <button type="button" class="btn primary" disabled={busy === selected.id} onclick={() => send(selected, 'allow')}>Freigeben</button>
+            <button type="button" class="btn primary" disabled={busy === selected.id || left(selected) === 0} onclick={() => send(selected, 'allow')}>Freigeben</button>
           {/if}
-          <button type="button" class="btn" disabled={busy === selected.id} onclick={() => send(selected, 'deny')}>Ablehnen</button>
+          <button type="button" class="btn" disabled={busy === selected.id || left(selected) === 0} onclick={() => send(selected, 'deny')}>Ablehnen</button>
         </div>
       </article>
     {:else}
@@ -171,7 +194,7 @@
               <li class="need-row">
                 <div class="need-body">
                   <b><span class="lvl" class:l3={entry.level >= 3}>Stufe {entry.level}</span>{short(entry.summary)}</b>
-                  <small class="num">Nr. {entry.number}, {originText(entry.origin)}, läuft in {minutes(entry.expires_in)} min ab</small>
+                  <small class="num">Nr. {entry.number}, {originText(entry.origin)}, {expiryText(left(entry))}</small>
                 </div>
                 <a class="btn sm" href={`#/freigaben/${encodeURIComponent(entry.id)}`} aria-label={`Prüfen: ${short(entry.summary, 60)}`}>Prüfen</a>
               </li>
