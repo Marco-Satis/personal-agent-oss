@@ -74,7 +74,7 @@ ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_D
 MAX_REQUEST = 256 * 1024
 MAX_WORKER_OUTPUT = 4 * 1024 * 1024
 MAX_STDERR = 16 * 1024
-WORKER_CODES = ("config", "timeout", "crashed", "output_too_large", "bad_output", "unavailable")
+WORKER_CODES = ("config", "timeout", "crashed", "output_too_large", "bad_output", "unavailable", "no_answer")
 
 CACHE_FILE = "mail-cache.json"
 LOCK_FILE = "mail.lock"
@@ -297,7 +297,8 @@ class WorkerClient:
 
         Only the person's user may connect (socket 0600, and the worker checks the peer's uid). The worker ends
         itself after its deadline (its alarm, and RuntimeMaxSec in the unit); here closing the socket is enough.
-        No answer at all means the service could not start the worker or refused the caller: unavailable."""
+        A request that could not be handed over is "unavailable": the worker acts on a complete request only.
+        Without any answer to a complete one nobody knows whether it was carried out: "no_answer"."""
         end = time.monotonic() + timeout + self.KILL_GRACE_S
         out = bytearray()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -307,8 +308,10 @@ class WorkerClient:
             except OSError as exc:
                 log.warning("mail worker %s: the service is not reachable (%s)", command, type(exc).__name__)
                 raise WorkerError("unavailable") from None
+            handed_over = False
             try:
                 sock.sendall(data)
+                handed_over = True
                 sock.shutdown(socket.SHUT_WR)
             except OSError:
                 pass  # the worker hung up early: whatever it wrote is read below
@@ -332,7 +335,7 @@ class WorkerClient:
                 out.extend(chunk)
         if not out:
             log.warning("mail worker %s: no answer from the service", command)
-            raise WorkerError("unavailable")
+            raise WorkerError("no_answer" if handed_over else "unavailable")
         return bytes(out)
 
     def _run(self, command: str, data: bytes, timeout: float) -> bytes:
@@ -504,6 +507,8 @@ class FolderView:
     checked_at: float | None
     error: str | None
     window: tuple[MessageMeta, ...]
+    skipped: int = 0   # messages of the last check that could not be read
+    cut: bool = False  # the last check reached PA_MAIL_MAX_PER_FOLDER: older mail was not looked at
 
 
 @dataclass(frozen=True)
@@ -512,6 +517,7 @@ class AccountView:
     error: str | None
     checked_at: float | None
     folders: tuple[FolderView, ...]
+    last_mail: float | None = None  # date of the newest mail seen so far, also after it left the window
 
 
 @dataclass(frozen=True)
@@ -637,10 +643,12 @@ def validate_cache(data: object) -> dict:
                 "uidvalidity": _count(info.get("uidvalidity")), "uidnext": _count(info.get("uidnext")),
                 "messages": _count(info.get("messages")), "unseen": _count(info.get("unseen")),
                 "checked_at": _number(info.get("checked_at")), "error": _code(info.get("error")),
+                "skipped": _count(info.get("skipped")) or 0, "cut": info.get("cut") is True,
                 "messages_window": window,
             }
         result["accounts"][name] = {"error": _code(account.get("error")),
-                                    "checked_at": _number(account.get("checked_at")), "folders": folders_out}
+                                    "checked_at": _number(account.get("checked_at")),
+                                    "last_mail": _number(account.get("last_mail")), "folders": folders_out}
     limits = data.get("limits")
     if isinstance(limits, dict):
         spawns = limits.get("spawns")
@@ -675,8 +683,10 @@ def _view(data: dict) -> CacheView:
                             is_auto=r["auto"], size=r["size"], message_id=r.get("message_id"))
                 for r in info["messages_window"])
             folders.append(FolderView(folder, info["uidvalidity"], info["uidnext"], info["messages"],
-                                      info["unseen"], info["checked_at"], info["error"], window))
-        accounts.append(AccountView(name, account["error"], account["checked_at"], tuple(folders)))
+                                      info["unseen"], info["checked_at"], info["error"], window,
+                                      info["skipped"], info["cut"]))
+        accounts.append(AccountView(name, account["error"], account["checked_at"], tuple(folders),
+                                    account["last_mail"]))
     return CacheView(data["checked_at"], tuple(accounts))
 
 
@@ -740,7 +750,9 @@ class MailCache:
         SPAWNS_PER_HOUR starts in the last hour (TELEGRAM_SPAWNS_PER_HOUR from Telegram,
         MCP_SPAWNS_PER_HOUR from a Claude session, POLL_SPAWNS_PER_HOUR from the mail check), or every
         named account was scanned less than SCAN_GAP_S ago, or (search_gap: a server-side search) the last
-        search started less than SERVER_SEARCH_GAP_S ago. A refused reservation records nothing."""
+        search started less than SERVER_SEARCH_GAP_S ago. A refused reservation records nothing.
+        OSError when the reservation cannot be saved: a start that is not counted would repeat a refused
+        login at every check."""
         origin = origin if origin in SUB_LIMITS else "console"
         now = self.clock()
         with self._locked():
@@ -765,7 +777,8 @@ class MailCache:
                     scans[name] = now
             spawns.append([now, origin])
             limits["spawns"] = spawns
-            self._save(data)
+            if not self._save(data):
+                raise OSError(errno.EIO, "mail cache not saved")
         return True, allowed
 
     def paused(self, stamp: str | None) -> list[str]:
@@ -788,8 +801,8 @@ class MailCache:
                     paused[name] = stamp
                 elif result.get("error") is None:
                     paused.pop(name, None)
-            if paused != before:
-                self._save(data)
+            if paused != before and not self._save(data):
+                log.warning("mail: the pause after a refused login could not be saved")
 
     def record_refusals(self, results: list[dict], stamp: str | None) -> None:
         """Pause an account after a refused login. Unlike record_logins this never lifts a pause: a search
@@ -804,14 +817,15 @@ class MailCache:
                 name = result.get("name") if isinstance(result, dict) else None
                 if isinstance(name, str) and NAME_RE.fullmatch(name) and result.get("error") in PAUSE_CODES:
                     paused[name] = stamp
-            if paused != before:
-                self._save(data)
+            if paused != before and not self._save(data):
+                log.warning("mail: the pause after a refused login could not be saved")
 
-    def merge_scan(self, response: dict, *, full: bool = False) -> CacheView:
+    def merge_scan(self, response: dict, *, full: bool = False, limit: int | None = None) -> CacheView:
         """Merge a worker `scan` response (validated and cleaned again) into the cache.
 
         full: the scan asked for every configured account, so an account it no longer reports
-        (renamed or removed from the config) leaves the cache (Tiefen-Audit T-17)."""
+        (renamed or removed from the config) leaves the cache (Tiefen-Audit T-17).
+        limit: the max_per_folder the scan asked for; a folder that reached it is marked as cut."""
         now = self.clock()
         arrived: list[str] = []  # categories of messages new since the last scan of a known folder
         with self._locked():
@@ -825,7 +839,8 @@ class MailCache:
                 name = result.get("name")
                 if not isinstance(name, str) or not NAME_RE.fullmatch(name):
                     continue
-                account = data["accounts"].setdefault(name, {"error": None, "checked_at": None, "folders": {}})
+                account = data["accounts"].setdefault(
+                    name, {"error": None, "checked_at": None, "last_mail": None, "folders": {}})
                 account["error"] = _code(result.get("error"))
                 account["checked_at"] = now
                 data["limits"]["scans"][name] = now
@@ -847,7 +862,8 @@ class MailCache:
                         else:
                             account["folders"][folder] = {
                                 "uidvalidity": None, "uidnext": None, "messages": None, "unseen": None,
-                                "checked_at": now, "error": error or "protocol", "messages_window": []}
+                                "checked_at": now, "error": error or "protocol", "skipped": 0, "cut": False,
+                                "messages_window": []}
                         continue
                     if old is not None and old.get("uidvalidity") != uidvalidity:
                         log.info("mail %s: folder ids changed (UIDVALIDITY); its records were dropped", name)
@@ -867,10 +883,17 @@ class MailCache:
                                 arrived.append(classify(record["subject"], is_list=record["list"],
                                                         is_auto=record["auto"]))
                         window.append({"ref": ref, **record})
+                    asked = len(raw_records) if isinstance(raw_records, list) else 0
+                    unread = _count(info.get("skipped"), 10_000) or 0
+                    # the old window too: its mails may leave with this scan, and a cache written by an
+                    # earlier version has no last_mail yet
+                    account["last_mail"] = _newest(account["last_mail"], now, window,
+                                                   old["messages_window"] if old is not None else [])
                     account["folders"][folder] = {
                         "uidvalidity": uidvalidity, "uidnext": _count(info.get("uidnext")),
                         "messages": _count(info.get("messages")), "unseen": _count(info.get("unseen")),
-                        "checked_at": now, "error": None, "messages_window": window}
+                        "checked_at": now, "error": None, "messages_window": window,
+                        "skipped": unread + asked - len(window), "cut": limit is not None and asked + unread >= limit}
                 for folder in list(account["folders"]):
                     if folder not in seen_folders and isinstance(folders, dict) and folders:
                         del account["folders"][folder]  # no longer configured
@@ -891,6 +914,13 @@ class MailCache:
             except (OSError, ValueError):
                 break  # the time note is a hint; a mail scan never fails over it
         return view
+
+
+def _newest(last: float | None, now: float, *windows: list[dict]) -> float | None:
+    """The newest mail date so far. The sender sets the date: one in the future does not count, it would
+    hide a mailbox that went quiet."""
+    dates = [r["date"] for window in windows for r in window if r["date"] is not None and r["date"] <= now]
+    return max([*dates, *([last] if last is not None else [])], default=None)
 
 
 def _bound(data: dict) -> None:
@@ -962,6 +992,14 @@ def _when(ts: float | None, now: float) -> str:
     return moment.strftime("%H:%M") if moment.date() == today.date() else moment.strftime("%m-%d")
 
 
+def _gaps(folder: FolderView) -> list[str]:
+    """What the last check of a folder did not see: without this an important mail could be missing unnoticed."""
+    gaps = [f"{folder.skipped} could not be read"] if folder.skipped else []
+    if folder.cut:
+        gaps.append("older mail not looked at (limit PA_MAIL_MAX_PER_FOLDER)")
+    return gaps
+
+
 def _pad(text: str, width: int) -> str:
     text = clean_line(text, width)
     return text + " " * max(0, width - len(text))
@@ -975,6 +1013,7 @@ STALE_SENDING_S = 600      # a "sending" this old is a crashed send: shown as "u
 SEND_PREVIEW_CHARS = 1200  # what the approval page shows of the body (its summary limit is 2000)
 SENT_LOG = "mail-sent.log"
 SEND_STATES = ("draft", "sending", "sent", "unknown")
+OPEN_STATES = ("sending", "unknown")  # the mail may have gone out
 # worker answers after which nothing can have gone out (everything else, e.g. "uncertain", is "unknown")
 SEND_NOT_SENT_CODES = frozenset(("send_disabled", "no_starttls", "no_auth", "tls", "auth", "login_disabled",
                                  "rejected", "config", "bad_request", "connect", "timeout", "protocol",
@@ -1020,7 +1059,7 @@ class SendableDrafts:
         return result
 
     def _save(self, drafts: dict[str, dict]) -> bool:
-        open_sends = {ref: e for ref, e in drafts.items() if e["state"] in ("sending", "unknown")}
+        open_sends = {ref: e for ref, e in drafts.items() if e["state"] in OPEN_STATES}
         others = sorted(((ref, e) for ref, e in drafts.items() if ref not in open_sends),
                         key=lambda item: item[1]["created"])
         room = MAX_SENDABLE - len(open_sends)
@@ -1057,12 +1096,27 @@ class SendableDrafts:
             return False
 
         def update(drafts: dict[str, dict]) -> bool:
-            if drafts.get(ref, {}).get("state") in ("sending", "unknown"):
+            if drafts.get(ref, {}).get("state") in OPEN_STATES:
                 return False  # never replace a draft whose send may have gone out
+            if _open_sends(drafts) >= MAX_SENDABLE:
+                return False  # no room next to them: _save would drop the new draft again
             drafts[ref] = entry
             return True
 
         return self._change(ref, update)
+
+    def refusal(self, ref: str) -> str:
+        """Why `put` just refused a draft for <ref>, for the person."""
+        drafts = self._load()
+        if drafts is None:
+            return (f"{self.state_dir / SENDABLE_FILE} cannot be read. Move it away (it holds the state of "
+                    "earlier sends) and save the draft again")
+        if drafts.get(ref, {}).get("state") in OPEN_STATES:
+            return "an earlier send of this mail is still open (mail send <id> --mark sent|draft)"
+        if _open_sends(drafts) >= MAX_SENDABLE:
+            return (f"{MAX_SENDABLE} earlier sends are still open; settle them first "
+                    "(mail send <id> --mark sent|draft)")
+        return f"{self.state_dir / SENDABLE_FILE} could not be written"
 
     def drop(self, ref: str) -> bool:
         """Forget an unsent draft (a newer one for this mail could not be stored)."""
@@ -1107,6 +1161,10 @@ class SendableDrafts:
             return True
 
         return self._change(ref, update)
+
+
+def _open_sends(drafts: dict[str, dict]) -> int:
+    return sum(1 for entry in drafts.values() if entry["state"] in OPEN_STATES)
 
 
 def _sendable_entry(entry: object) -> bool:
@@ -1372,7 +1430,8 @@ class MailService:
             codes = [_code(e.get("code")) for e in response.get("errors") or [] if isinstance(e, dict)]
             return view, f"({as_of}; refresh failed: {next((c for c in codes if c), 'protocol')})"
         try:
-            view = self.cache.merge_scan(response, full="accounts" not in payload)
+            view = self.cache.merge_scan(response, full="accounts" not in payload,
+                                         limit=payload["max_per_folder"])
             self.cache.record_logins(response, stamp)
         except (OSError, TimeoutError) as exc:
             return view, f"({as_of}; refresh failed: cache {type(exc).__name__})"
@@ -1420,7 +1479,7 @@ class MailService:
                 line = f"{name} · {fname}: {unread} unread · {new} {label}"
                 if not telegram:
                     line += f" · {len(folder.window)} in window"
-                lines.append(line)
+                lines.append(line + "".join(f" · {gap}" for gap in _gaps(folder)))
                 messages.extend(folder.window)
         language = self.config.language
         for note in health_notes(view, now, language):
@@ -1460,6 +1519,29 @@ class MailService:
                                  f"{_pad(display_subject(message.subject, 40), 40)}  {' · '.join(labels)}".rstrip())
         lines.append("mail show <id> · mail refresh" if self.available("mail_show", channel) else "mail refresh")
         return "\n".join(lines), False
+
+    def account_notes(self, view: CacheView) -> list[tuple[str, str]]:
+        """[(account name, what the view does not show of it)]: refused logins, accounts and folders that
+        could not be checked, unread or cut-off mail. A fresh "as of" time covers the other accounts only."""
+        paused = self._paused_now() or set()
+        notes: list[tuple[str, str]] = []
+        for account in view.accounts:
+            if account.name in paused:
+                notes.append((account.name, f"not checked ({PAUSED_TEXT}); its mails here may be out of date"))
+                continue
+            if account.error:
+                reason = "login refused" if account.error in PAUSE_CODES else account.error
+                notes.append((account.name, f"the last check failed ({reason}); its mails here may be out of date"))
+                continue
+            for folder in account.folders:
+                gaps = [f"the last check failed ({folder.error}); its mails here may be out of date"] \
+                    if folder.error else _gaps(folder)
+                notes.extend((account.name, f"{clean_line(folder.name, 40)}: {gap}") for gap in gaps)
+        cached = {account.name for account in view.accounts}
+        for name, _ in self.described() or []:
+            if name not in cached:
+                notes.append((name, f"not checked ({PAUSED_TEXT})" if name in paused else "not checked yet"))
+        return notes
 
     @staticmethod
     def _inert(text: str, limit: int, telegram: bool) -> str:
@@ -2207,11 +2289,20 @@ class MailService:
             notes.append(f"{len(entry['flagged'])} flags cannot be removed automatically (the inbox changed): "
                          "remove them by hand")
             entry["flagged"] = []
+        # a side that went through leaves only mails the person has since moved on or unflagged: they stay
+        # as they are, and the run is done (else mail undo would offer it again and again)
+        passed_over = 0
+        for key, side in (("moved", "back"), ("flagged", "unflag")):
+            if side in payload and response.get(f"{side}_code") == "ok" and entry[key]:
+                passed_over += len(entry[key])
+                entry[key] = []
         if not entry["moved"] and not entry["flagged"]:
             entry["undone"] = True
         self._note_login(account, code)
         skipped = _count(response.get("skipped"), 10_000) or 0
         text = f"{shown}: back in INBOX {len(returned)} · flag removed {len(unflagged)} · skipped {skipped}"
+        if passed_over:
+            text += f" · {passed_over} changed since then and left as they are"
         if notes:
             text += " · " + " · ".join(notes)
         if code and not entry["undone"]:
@@ -2416,9 +2507,9 @@ class MailService:
             note = f" It is too long for mail send (the approval page shows {SEND_PREVIEW_CHARS} characters)."
         elif not store.put(ref, {"account": meta.account, "to": meta.from_addr, "subject": subject,
                                  "body": text, "origin": "mcp" if origin == "mcp" else "person",
+                                 "in_reply_to": meta.message_id,
                                  "mail": {"folder": meta.folder, "uidvalidity": meta.uidvalidity, "uid": meta.uid}}):
-            note = (" This draft cannot be sent with mail send: an earlier send of this mail is still open "
-                    "(mail send <id> --mark sent|draft).")
+            note = f" This draft cannot be sent with mail send: {store.refusal(ref)}."
         else:
             note = ""
         # the subject is masked here: this answer can go to a Claude session (review M4); the draft keeps it
@@ -2483,6 +2574,8 @@ class MailService:
             return "not sent: the draft changed or was sent while the approval was pending; ask again", True
         payload = {"account": record["account"], "to": record["to"], "subject": record["subject"],
                    "body": record["body"], "reply_to_mail": record["mail"], "forbidden_roots": self.forbidden_roots()}
+        if _message_id(record.get("in_reply_to")):  # threads with the answered mail, as the saved draft does
+            payload["in_reply_to"] = record["in_reply_to"]
         if isinstance(granted, str):
             payload["pin"] = granted  # only on the worker's stdin, never logged or stored
         try:

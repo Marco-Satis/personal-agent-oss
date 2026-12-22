@@ -541,11 +541,21 @@ def test_no_socket_is_unavailable(short_dir):
     assert err.value.code == "unavailable"
 
 
-def test_a_service_that_hangs_up_without_an_answer_is_unavailable(short_dir):
+def test_a_service_that_hangs_up_after_a_complete_request_gave_no_answer(short_dir):
+    """The worker may have died after it did the work: never "unavailable", which means nothing was started."""
     sock = short_dir / "worker.sock"
-    fake_service(sock, lambda conn: conn.recv(65536))  # reads, then closes: no worker started
+    fake_service(sock, lambda conn: conn.recv(65536))  # reads the whole request, then closes
     with pytest.raises(WorkerError) as err:
         WorkerClient(SYSTEM_CONFIG, 10, run_dir=short_dir, socket_path=sock).call("send", {})
+    assert err.value.code == "no_answer"
+
+
+def test_a_request_that_could_not_be_handed_over_is_unavailable(short_dir):
+    sock = short_dir / "worker.sock"
+    fake_service(sock, lambda conn: None)  # closes at once; a large request does not fit into the buffer
+    with pytest.raises(WorkerError) as err:
+        WorkerClient(SYSTEM_CONFIG, 10, run_dir=short_dir, socket_path=sock)._exchange(
+            "send", b"x" * (8 * 1024 * 1024), 5)
     assert err.value.code == "unavailable"
 
 

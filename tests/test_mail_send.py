@@ -266,6 +266,8 @@ NOW = time.mktime((2026, 12, 9, 9, 0, 0, 0, 0, -1))
 class StubWorker:
     def __init__(self, send=None):
         self.send_result = send if send is not None else {"ok": True, "errors": [], "account": "work", "sent": True}
+        self.draft_result = {"ok": True, "errors": [], "account": "work", "folder": "Drafts"}
+        self.message_id = None
         self.calls = []
 
     def call(self, command, payload, timeout_s=None):
@@ -274,11 +276,12 @@ class StubWorker:
             folder = {"uidvalidity": 7, "uidnext": 99, "messages": 1, "unseen": 1, "records": [
                 {"uid": 1, "date": NOW - 3600, "flags": {"seen": False, "answered": False}, "size": 100,
                  "from_name": "Alice", "from_addr": "alice@example.org", "subject": "Anfrage Termin",
-                 "list": False, "auto": False}]}
+                 "list": False, "auto": False,
+                 **({"message_id": self.message_id} if self.message_id else {})}]}
             return {"ok": True, "errors": [], "accounts": [{"name": "work", "error": None,
                                                             "folders": {"INBOX": folder}}]}
         if command == "draft":
-            return {"ok": True, "errors": [], "account": "work", "folder": "Drafts"}
+            return self.draft_result
         if command == "send":
             if isinstance(self.send_result, BaseException):
                 raise self.send_result
@@ -480,7 +483,7 @@ def test_a_new_draft_during_the_approval_is_not_sent_under_the_old_approval(svc_
 @pytest.mark.parametrize("failure", [
     {"ok": False, "errors": [{"account": "work", "code": "uncertain"}]},
     {"ok": False, "errors": [{"account": "work", "code": "something_new"}]},
-    WorkerError("crashed"), WorkerError("bad_output"), KeyboardInterrupt(),
+    WorkerError("crashed"), WorkerError("bad_output"), WorkerError("no_answer"), KeyboardInterrupt(),
 ])
 def test_anything_after_the_worker_started_is_unknown_not_draft(svc_config, failure):
     worker = StubWorker(send=failure)
@@ -569,3 +572,84 @@ def test_an_unreadable_file_is_never_overwritten(tmp_path):
     store = SendableDrafts(tmp_path)
     assert store.put("abc123", entry()) is False
     assert path.read_text() == "{not json"
+
+
+def test_a_sent_reply_threads_with_the_answered_mail_like_the_saved_draft(svc_config):
+    worker = StubWorker()
+    worker.message_id = "<orig-1@example.org>"
+    svc, ref = drafted(svc_config, worker)
+    text, error = svc.send_draft(ref, Approver())
+    assert not error, text
+    [draft] = [payload for command, payload in worker.calls if command == "draft"]
+    [payload] = worker.sends()
+    assert payload["in_reply_to"] == draft["in_reply_to"] == "<orig-1@example.org>"
+
+
+@pytest.mark.parametrize("stored", [None, "", "no brackets", "<a@b>\r\nBcc: x@example.org", 7])
+def test_a_reply_without_a_usable_message_id_is_sent_without_the_field(svc_config, stored):
+    worker = StubWorker()
+    svc, ref = drafted(svc_config, worker)
+    path = svc_config.state_dir / "mail-sendable.json"
+    data = json.loads(path.read_text())
+    data["drafts"][ref]["in_reply_to"] = stored
+    path.write_text(json.dumps(data))
+    text, error = svc.send_draft(ref, Approver())
+    assert not error, text
+    assert "in_reply_to" not in worker.sends()[0]
+
+
+def test_a_refused_login_while_sending_pauses_the_account(svc_config):
+    from personal_agent.mail import config_stamp
+
+    refused = {"ok": False, "errors": [{"account": "work", "code": "auth"}]}
+    stamp = config_stamp(svc_config.mail_config)
+    worker = StubWorker(send=refused)
+    svc, ref = drafted(svc_config, worker)
+    text, error = svc.send_draft(ref, Approver())
+    assert error and svc.cache.paused(stamp) == ["work"]
+    text, error = svc.send_draft(ref, Approver())
+    assert error and "paused" in text and len(worker.sends()) == 1  # no second login with the refused password
+
+
+def test_a_refused_login_while_saving_a_draft_pauses_the_account(svc_config):
+    from personal_agent.mail import config_stamp
+
+    worker = StubWorker()
+    svc, ref = drafted(svc_config, worker)
+    worker.draft_result = {"ok": False, "errors": [{"account": "work", "code": "auth"}]}
+    before = len(worker.calls)
+    _, error = svc.draft_reply(ref, "Noch ein Text")
+    assert error and svc.cache.paused(config_stamp(svc_config.mail_config)) == ["work"]
+    text, error = svc.draft_reply(ref, "Noch ein Text")
+    assert error and "paused" in text and len(worker.calls) == before + 1
+
+
+def open_sends(store, count):
+    for number in range(count):
+        ref = f"{number:06x}"
+        assert store.put(ref, entry())
+        assert store.claim(ref, store.get(ref)) and store.finish(ref, "unknown")
+
+
+def test_no_new_draft_is_promised_while_thirty_sends_are_open(tmp_path):
+    store = SendableDrafts(tmp_path)
+    open_sends(store, 30)
+    assert store.put("abc123", entry()) is False and store.get("abc123") is None
+    assert "30 earlier sends are still open" in store.refusal("abc123")
+    assert store.settle("000000", "sent") and store.put("abc123", entry())
+    assert store.get("abc123")["state"] == "draft"
+
+
+def test_the_draft_answer_names_why_it_cannot_be_sent(svc_config, monkeypatch):
+    worker = StubWorker()
+    svc, ref = drafted(svc_config, worker)
+    path = svc_config.state_dir / "mail-sendable.json"
+    good = path.read_text()
+    path.write_text("{not json")
+    text, error = svc.draft_reply(ref, "Neuer Text")
+    assert not error and "cannot be read" in text and "--mark" not in text
+    assert path.read_text() == "{not json"  # still never overwritten
+    path.write_text(good)
+    monkeypatch.setattr(SendableDrafts, "_save", lambda self, drafts: False)
+    text, error = svc.draft_reply(ref, "Neuer Text")
+    assert not error and "could not be written" in text and "--mark" not in text
