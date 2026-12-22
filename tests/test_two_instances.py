@@ -373,6 +373,31 @@ def test_two_instances_on_one_state_folder_are_detected(make, tmp_path):
     again.release()
 
 
+def test_a_short_look_at_the_lock_does_not_keep_serve_from_starting(tmp_path, monkeypatch):
+    """is_locked() holds the lock for a moment; a start in that moment must not end with "already used"."""
+    import fcntl
+
+    from personal_agent import instance_lock
+
+    looker = instance_lock.InstanceLock(tmp_path / "state")
+    looker.acquire()
+    waits = []
+
+    def look_ends(seconds):
+        waits.append(seconds)
+        looker.release()
+
+    monkeypatch.setattr(instance_lock.time, "sleep", look_ends)
+    starting = instance_lock.InstanceLock(tmp_path / "state")
+    starting.acquire()
+    try:
+        assert len(waits) == 1
+        with open(tmp_path / "state" / "run" / "instance.lock", "rb") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # and it really holds the lock now
+    finally:
+        starting.release()
+
+
 def test_serve_refuses_a_state_folder_held_by_another_process(tmp_path):
     import subprocess
     import sys

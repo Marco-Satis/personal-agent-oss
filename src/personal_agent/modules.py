@@ -38,7 +38,8 @@ MODULES: tuple[Module, ...] = (
            needs=("stt",)),
     Module("focus", "both", "focus lists (3 per person and shared), inbox, later, shopping list, joy island",
            "PA_FOCUS_"),
-    Module("mail", "both", "read mail, sort it, payment check, reply drafts (never sends)", "PA_MAIL_",
+    Module("mail", "both", "read mail, payment check, reply drafts; sorts and sends only when switched on, "
+           "each send with its own approval", "PA_MAIL_",
            needs=("imap",)),
     Module("files", "both", "file management inside one registered root folder (off until set up)",
            "PA_FILES_", default=False),

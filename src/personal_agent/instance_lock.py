@@ -3,6 +3,7 @@
 `serve` takes an exclusive, non-blocking flock on <state dir>/run/instance.lock and keeps the file open until it
 ends. A second `serve` on the same folder would share accounts, sessions and settings with the first, so it stops
 with a clear message instead. The lock falls away by itself when the process dies. The file holds no data.
+`is_locked` holds the lock for a moment while it looks, so `acquire` asks a few times before it gives up.
 """
 
 from __future__ import annotations
@@ -10,12 +11,15 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+import time
 from pathlib import Path
 
 from .config import ConfigError
 
 LOCK_DIR = "run"
 LOCK_FILE = "instance.lock"
+ATTEMPTS = 3
+RETRY_S = 0.05
 _FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
@@ -47,7 +51,14 @@ class InstanceLock:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ConfigError(f"the state folder {self.state_dir.name!r}: the lock file is not a regular file")
             os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for attempt in range(ATTEMPTS):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:  # another instance, or only a look by is_locked()
+                    if attempt == ATTEMPTS - 1:
+                        raise
+                    time.sleep(RETRY_S)
         except BlockingIOError:
             os.close(fd)
             raise ConfigError(f"the state folder {self.state_dir.name!r} is already used by another instance; "
