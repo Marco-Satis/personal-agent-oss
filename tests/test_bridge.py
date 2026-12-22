@@ -387,3 +387,119 @@ def test_default_model_is_a_pinned_id_not_an_alias(monkeypatch, tmp_path):
     assert Config.from_env().claude_model == DEFAULT_CLAUDE_MODEL == BridgeConfig.model
     monkeypatch.setenv("PA_CLAUDE_MODEL", "sonnet")
     assert Config.from_env().claude_model == "sonnet"  # an alias is still possible on purpose
+
+
+# --- start, write and end of the process never strand the conversation ----------------------------
+
+
+def script_bin(tmp_path, body, name="scripted"):
+    """An executable python script in place of the CLI, for behaviour the fake does not have."""
+    path = tmp_path / name
+    path.write_text(f"#!{sys.executable}\nimport json, os, signal, sys, time\n{body}")
+    path.chmod(0o755)
+    return path
+
+
+RESUME_FAILS = """
+if "--resume" in sys.argv:
+    MODE
+    sys.stderr.write("No conversation found with session ID\\n")
+    sys.exit(1)
+os.execv(sys.executable, [sys.executable, FAKE, *sys.argv[1:]])
+"""
+EMPTY_ERROR = ('sys.stdin.readline(); print(json.dumps({"type": "result", "subtype": "error_during_execution", '
+               '"is_error": True, "session_id": "other", "total_cost_usd": 0}), flush=True)')
+
+
+@pytest.mark.parametrize("mode", ["sys.stdin.readline()", EMPTY_ERROR])
+def test_a_conversation_that_cannot_be_resumed_is_given_up(tmp_path, mode):
+    script = script_bin(tmp_path, RESUME_FAILS.replace("MODE", mode).replace("FAKE", repr(str(FAKE))))
+    session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=20)
+    try:
+        first = session.send("hello")
+        session.close()
+        with pytest.raises(BridgeError, match="could not resume"):
+            session.send("again")
+        assert session.session_id is None and not session.turn_sent and not session.running
+        fresh = session.send("again")
+    finally:
+        session.close()
+    assert fresh.text == "echo: again" and fresh.session_id != first.session_id
+
+
+def test_interrupting_a_resumed_turn_keeps_the_conversation(tmp_path):
+    script = script_bin(tmp_path, RESUME_FAILS.replace("MODE", "time.sleep(20)").replace("FAKE", repr(str(FAKE))))
+    session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=20)
+    try:
+        first = session.send("hello")
+        session.close()
+        timer = threading.Timer(0.5, session.interrupt)
+        timer.start()
+        with pytest.raises(BridgeError, match="exited"):
+            session.send("again")
+        timer.join()
+    finally:
+        session.close()
+    assert session.session_id == first.session_id
+
+
+def test_a_start_error_is_a_bridge_error(tmp_path, fake_bin):
+    fake_bin.chmod(0o644)  # there, but not executable
+    with pytest.raises(BridgeError, match="could not be started"):
+        ClaudeSession(make_config(tmp_path, fake_bin)).send("hi")
+    (tmp_path / "file").write_text("x")
+    config = BridgeConfig(workdir=tmp_path / "file" / "work", config_dir=tmp_path / "cfg", claude_bin=str(fake_bin))
+    with pytest.raises(BridgeError, match="working folders"):
+        ClaudeSession(config).send("hi")
+
+
+def test_a_process_that_does_not_read_ends_the_turn(tmp_path):
+    script = script_bin(tmp_path, "time.sleep(60)\n")
+    session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(BridgeError, match="did not read"):
+            session.send("\N{GRINNING FACE}" * 20_000)  # 240 KB as JSON, more than a pipe holds
+        assert not session.turn_sent and not session.running
+    finally:
+        session.close()
+    assert time.monotonic() - started < 15
+
+
+def test_closed_output_of_a_living_process_ends_the_turn_at_once(tmp_path):
+    script = script_bin(tmp_path, "sys.stdin.readline(); os.close(1); time.sleep(60)\n")
+    session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=60)
+    started = time.monotonic()
+    try:
+        with pytest.raises(BridgeError):
+            session.send("hi")
+        assert not session.running  # the next turn starts a new process instead of waiting for this one
+    finally:
+        session.close()
+    assert time.monotonic() - started < 20
+
+
+def test_broken_output_does_not_end_the_reader(tmp_path):
+    answer = json.dumps({"type": "result", "subtype": "success", "result": "fine", "session_id": "s"})
+    script = script_bin(tmp_path, f"""sys.stdin.readline()
+sys.stdout.buffer.write(b"\\xff\\xfe broken\\n" + b"[" * 200_000 + b"\\n" + {answer!r}.encode() + b"\\n")
+sys.stdout.buffer.flush()
+sys.stdin.readline()
+""")
+    session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=20)
+    try:
+        assert session.send("hi").text == "fine"
+    finally:
+        session.close()
+
+
+def test_a_message_refused_before_sending_does_not_count_as_sent(tmp_path, fake_bin):
+    session = ClaudeSession(make_config(tmp_path, fake_bin))
+    try:
+        session.send("hello")
+        assert session.turn_sent
+        with pytest.raises(BridgeError, match="longer than"):
+            session.send("x" * 20_001)
+        assert not session.turn_sent
+    finally:
+        session.close()

@@ -296,6 +296,16 @@ def test_a_result_without_a_cost_figure_is_booked_flat_but_a_free_one_is_not(tmp
     assert "spend today $0.50" in g.describe()
 
 
+def test_ctrl_c_in_a_turn_is_booked_and_stops_the_process(tmp_path):
+    g = guard(tmp_path)
+    session = Failing(KeyboardInterrupt())
+    closed = []
+    session.close = lambda timeout_s=10: closed.append(timeout_s)
+    with pytest.raises(KeyboardInterrupt):
+        guarded_send(session, "question", g)
+    assert "spend today $0.50" in g.describe() and closed == [0]
+
+
 def test_the_subscription_guard_ignores_aborted_turns(tmp_path):
     guard_ = QuotaGuard(0.9, tmp_path / "quota.json")
     with pytest.raises(BridgeError):

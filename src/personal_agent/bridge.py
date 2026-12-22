@@ -234,7 +234,7 @@ def _is_conversation_output(line: str) -> bool:
     """
     try:
         event = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return isinstance(event, dict) and event.get("type") in CONVERSATION_EVENTS
 
@@ -275,6 +275,9 @@ class ClaudeSession:
         self._proc_lock = threading.Lock()
         self._aborted = False
         self._in_turn = False
+        self._writer: threading.Thread | None = None  # writes the current message to the process
+        self._resuming = False  # started with --resume and no init event seen yet
+        self._stopping = False  # we signalled the current process ourselves
         self._stray = False  # conversation output arrived while no turn of ours was running
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._stderr: deque[str] = deque(maxlen=50)
@@ -287,8 +290,11 @@ class ClaudeSession:
     def start(self) -> None:
         if self.running:
             return
-        self.config.workdir.mkdir(parents=True, exist_ok=True)
-        self.config.config_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.config.workdir.mkdir(parents=True, exist_ok=True)
+            self.config.config_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise BridgeError(f"cannot create the working folders: {exc.strerror or type(exc).__name__}") from exc
         args = build_args(self.config, resume=self.session_id)
         lines: queue.Queue[str | None] = queue.Queue()
         with self._proc_lock:
@@ -304,12 +310,17 @@ class ClaudeSession:
                     stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
+                    errors="replace",  # a broken byte in the output must not end the reader
                     bufsize=1,
                     start_new_session=True,
                 )
             except FileNotFoundError as exc:
                 raise BridgeError(f"Claude Code not found: {self.config.claude_bin}") from exc
+            except OSError as exc:  # not executable, too many processes, ...
+                raise BridgeError(f"Claude Code could not be started: {exc.strerror or type(exc).__name__}") from exc
             self._proc = proc
+            self._resuming = self.session_id is not None
+            self._stopping = False
             self._lines = lines
             self._stray = False
             self._in_turn = False
@@ -319,11 +330,13 @@ class ClaudeSession:
 
     def _pump_stdout(self, proc: subprocess.Popen, lines: queue.Queue) -> None:
         assert proc.stdout is not None
-        for line in proc.stdout:
-            if not self._in_turn and self._proc is proc and _is_conversation_output(line):
-                self._stray = True
-            lines.put(line)
-        lines.put(None)
+        try:
+            for line in proc.stdout:
+                if not self._in_turn and self._proc is proc and _is_conversation_output(line):
+                    self._stray = True
+                lines.put(line)
+        finally:
+            lines.put(None)  # also when reading fails: the turn must not wait for its idle limit
 
     def _pump_stderr(self, proc: subprocess.Popen) -> None:
         assert proc.stderr is not None
@@ -346,8 +359,8 @@ class ClaudeSession:
         conversation output since the last turn ended: a turn we did not send ran in
         between, and its events must never be taken as the answer to this message.
         """
+        self.turn_sent = False  # first: a message refused below was never sent
         line = user_message(text)
-        self.turn_sent = False
         if self._stray:
             raise UnexpectedOutput(OUT_OF_TURN)
         if not self.running:
@@ -365,17 +378,12 @@ class ClaudeSession:
 
     def _turn(self, proc: subprocess.Popen, lines: queue.Queue, line: str,
               on_event: Callable[[dict], None] | None) -> TurnResult:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(line)
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as exc:
-            raise BridgeError(f"Claude Code stopped: {self.stderr_tail()[-300:]}") from exc
+        limit = self.turn_deadline_s
+        deadline = time.monotonic() + limit if limit else None
+        self._write(proc, line, min(self.turn_timeout_s, limit or self.turn_timeout_s))
         self.turn_sent = True
 
         texts: list[str] = []
-        limit = self.turn_deadline_s
-        deadline = time.monotonic() + limit if limit else None
         while True:
             wait = self.turn_timeout_s
             if deadline is not None:
@@ -393,17 +401,22 @@ class ClaudeSession:
                     raise TurnDeadlineExceeded(f"Claude Code did not finish the turn within {limit} s") from exc
                 raise BridgeError("Claude Code did not answer in time") from exc
             if raw is None:
-                self._wait(proc, 5)
+                if not self._wait(proc, 1):
+                    # Output closed but still alive: it can never answer again, so the next turn needs a new one.
+                    self.close(timeout_s=0)
+                if self._resuming and not self._stopping and (proc.returncode or 0) >= 0:
+                    raise self._resume_failed(self.stderr_tail())
                 raise BridgeError(f"Claude Code exited ({proc.returncode}): {self.stderr_tail()[-300:]}")
             try:
                 event = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 log.debug("ignored non-JSON line from claude")
                 continue
             if not isinstance(event, dict):
                 continue
             kind = event.get("type")
             if kind == "system" and event.get("subtype") == "init":
+                self._resuming = False
                 self.session_id = event.get("session_id") or self.session_id
                 self._note_init(event)
             elif kind == "assistant":
@@ -413,8 +426,11 @@ class ClaudeSession:
             if on_event is not None:
                 on_event(event)
             if kind == "result":
-                self.session_id = event.get("session_id") or self.session_id
                 result_text = event.get("result")
+                if self._resuming and event.get("is_error") and not result_text and not texts:
+                    self.close(timeout_s=0)
+                    raise self._resume_failed(self.stderr_tail())
+                self.session_id = event.get("session_id") or self.session_id
                 return TurnResult(
                     text=result_text if isinstance(result_text, str) else "".join(texts),
                     session_id=self.session_id,
@@ -425,12 +441,50 @@ class ClaudeSession:
                     rate_limit=self.last_rate_limit,
                 )
 
+    def _write(self, proc: subprocess.Popen, line: str, timeout_s: float) -> None:
+        """Write one input line within timeout_s. Raises BridgeError.
+
+        A pipe holds only about 64 KB: a process that does not read would block the write
+        without end, so it runs in its own thread.
+        """
+        stdin, failed = proc.stdin, []
+        assert stdin is not None
+
+        def write() -> None:
+            try:
+                stdin.write(line)
+                stdin.flush()
+            except (OSError, ValueError) as exc:
+                failed.append(exc)
+
+        writer = self._writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(timeout_s)
+        if writer.is_alive():
+            self.close(timeout_s=0)
+            raise BridgeError("Claude Code did not read the message in time")
+        if failed:
+            raise BridgeError(f"Claude Code stopped: {self.stderr_tail()[-300:]}") from failed[0]
+
+    def _resume_failed(self, detail: str) -> BridgeError:
+        """A process started with --resume ended before it began the turn: give up that conversation.
+
+        Keeping its id would make every later turn fail the same way. Nothing ran, so nothing was used.
+        """
+        log.warning("claude could not resume the conversation; the next message starts a new one")
+        self.session_id = None
+        self.turn_sent = False
+        return BridgeError("Claude Code could not resume the conversation, the next message starts a new one: "
+                           + detail[-300:])
+
     # --- stopping the process ---------------------------------------------------
 
     def _signal(self, proc: subprocess.Popen, sig: int) -> bool:
         """Signal the process group of proc if the process is still alive. Caller holds _proc_lock."""
         if proc.poll() is not None:  # reaped: its pid may already belong to someone else
             return False
+        if proc is self._proc:
+            self._stopping = True
         try:
             os.killpg(proc.pid, sig)
         except OSError:
@@ -487,8 +541,10 @@ class ClaudeSession:
                 return
             self._closing = proc
         try:
+            writer = self._writer
             try:
-                if proc.stdin:
+                # A blocked writer holds the stream's lock: closing would wait for it. It ends with the process.
+                if proc.stdin and not (writer is not None and writer.is_alive()):
                     proc.stdin.close()
             except OSError:
                 pass
