@@ -10,7 +10,7 @@ A line holds the time, the scope (`main`, a helper task, `mail` or `web`), the c
 name, the level, allow/deny and the reason, which is one of our own fixed texts. The channel is
 where the asking session runs (`chat`, `telegram`), not where the person answered: a chat approval
 decided on the one-time page still says `chat`. Two kinds of lines name the deciding side instead:
-`web` (denied in the app) and a mail send, which names the route of its one-time page (`ntfy`,
+`web` (decided in the app) and a mail send, which names the route of its one-time page (`ntfy`,
 `discord`). A line never holds the tool input (paths, mail text, notes) or anything a sender wrote.
 The log is append-only for the agent, 0600, capped at MAX_BYTES (the oldest lines go first);
 `personal-agent audit` shows the newest lines.
