@@ -1,12 +1,17 @@
 """L1-6: settings over the app - fixed list, revisions, fresh factor for marked groups, audit (G2, B9 W3)."""
 
+import time
+
 import pytest
 
 from test_web_approvals import app, unconfirm  # noqa: F401 - fixture
 from test_web_auth import call, fast_scrypt  # noqa: F401 - fixture
 
+from personal_agent import watch
 from personal_agent.audit import read_audit
-from personal_agent.settings import EDITABLE, load_config, read_settings
+from personal_agent.settings import (
+    EDITABLE, SETTINGS_FILE, load_config, read_settings, settings_dir,
+)
 from personal_agent.web import auth
 
 
@@ -32,6 +37,29 @@ def test_read_change_and_audit_a_plain_setting(app):
     value = [k for g in call(base + "/api/settings", headers=session)[2]["groups"] for k in g["keys"]
              if k["key"] == "PA_LANGUAGE"][0]
     assert value == {"key": "PA_LANGUAGE", "value": "de", "locked": False}
+
+
+def test_the_answer_names_the_keys_that_apply_without_a_restart(app):
+    _, base, _, _, session = app
+    changes = {"PA_PROACTIVE_DAILY_LIMIT": "3", "PA_FILES_PURGE": "dry", "PA_LANGUAGE": "de", "PA_MODULES": "brief,focus"}
+    code, _, saved = call(base + "/api/settings", "PUT", {"revision": 0, "changes": changes}, session)
+    assert code == 200 and saved == {"revision": 1, "applies": "after restart", "restart_keys": ["PA_MODULES"],
+                                     "applies_now": ["PA_FILES_PURGE", "PA_PROACTIVE_DAILY_LIMIT"]}
+    saved = call(base + "/api/settings", "PUT", {"revision": 1, "changes": {"PA_LANGUAGE": "en"}}, session)[2]
+    assert saved["applies_now"] == [] and saved["restart_keys"] == []
+
+
+def test_the_watcher_reports_a_damaged_settings_file(app):
+    _, base, config, _, session = app
+    assert call(base + "/api/settings", "PUT", {"revision": 0, "changes": {"PA_LANGUAGE": "de"}}, session)[0] == 200
+    environ = {"PA_STATE_DIR": str(config.state_dir)}
+    assert not watch._settings_findings(load_config(environ), watch.TEXTS["en"])
+    (settings_dir(config.state_dir) / SETTINGS_FILE).write_text("{not json")
+    [finding] = watch._settings_findings(load_config(environ), watch.TEXTS["en"])
+    assert SETTINGS_FILE in repr(finding)
+    shown = call(base + "/api/system", headers=session)[2]["health"]["settings"]
+    assert shown["state"] == "ok"  # the running service started before the damage and uses its values
+    assert watch.status(load_config(environ), now=time.time())["settings"]["state"] == "dropped"
 
 
 def test_an_old_revision_conflicts(app):

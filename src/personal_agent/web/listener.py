@@ -317,7 +317,7 @@ class WebHandler(Handler):
             return
         if route.access in ("session", "confirm"):
             # the live stream reconnects by itself, so an open tab alone must not keep the idle limit away
-            session = self._session(touch=route.name != "events")
+            session = self._session(touch=route.name != "events" and not self._background(method))
             if session is None:
                 self._json(401, {"error": "unauthorized"})
                 return
@@ -370,6 +370,11 @@ class WebHandler(Handler):
             return False
         site = self.headers.get("Sec-Fetch-Site")
         return site is None or site.strip().lower() == "same-origin"
+
+    def _background(self, method: str) -> bool:
+        """A poll the app sent on its own (header `X-Background: 1`): it reads as usual, but it is no activity of the
+        person, so the idle limit goes on. Only for GET: a change is always something the person did."""
+        return method == "GET" and (self.headers.get("X-Background") or "").strip() == "1"
 
     def _session(self, touch: bool = True) -> tuple[str, str] | None:
         token = parse_cookies(self.headers.get("Cookie")).get(SESSION_COOKIE)
@@ -480,7 +485,7 @@ class WebHandler(Handler):
                          key=f"code-lock:{user}", code="code_unlock", person=user)
 
     def _web_session_state(self, params: dict, query: str, body: bytes) -> None:
-        session = self._session()
+        session = self._session(touch=not self._background("GET"))  # the route exists for GET only
         if session is None:
             self._json(200, {"authenticated": False})
             return
@@ -990,8 +995,10 @@ class WebHandler(Handler):
         if sensitive:
             self._notice(f"web: {self.user} changed {', '.join(sorted(sensitive))} from {self._address()}",
                      code="settings", person=self.user)
-        # the running loops still read the start configuration: every change applies with the next start
+        # most of the running service reads the start configuration, so a change applies with the next start, except
+        # for the keys in `applies_now`: their readers take the saved settings on every use
         self._json(200, {"revision": new_revision, "applies": "after restart",
+                         "applies_now": sorted(set(changes) & layers.APPLIES_NOW_KEYS),
                          "restart_keys": sorted(set(changes) & layers.RESTART_KEYS)})
 
     # --- file management (D1b): ids and names only, no content, no paths ---

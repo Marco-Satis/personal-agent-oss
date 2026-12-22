@@ -4,6 +4,8 @@ import http.client
 import threading
 import time
 
+import pytest
+
 from test_web_approvals import app  # noqa: F401 - fixture
 from test_web_auth import call, fast_scrypt, jar, set_up  # noqa: F401 - fixtures
 
@@ -172,3 +174,47 @@ def test_an_open_live_stream_is_no_activity_for_the_idle_limit(app):
     assert sessions.file.read()["sessions"][key]["seen"] > old
     sessions.file.update(lambda data: data["sessions"][key].update(seen=time.time() - auth.SESSION_IDLE_S - 1))
     assert call(base + "/api/events", headers=session)[0] == 401
+
+
+@pytest.mark.parametrize("path", ["/api/today", "/api/session"])
+def test_background_polls_do_not_keep_a_session_alive(app, monkeypatch, path):
+    server, base, _, _, session = app
+    sessions = server.RequestHandlerClass.web.sessions
+    start, now = time.time(), [0.0]
+    monkeypatch.setattr(sessions, "clock", lambda: start + now[0])
+    poll = {**session, "X-Background": "1"}
+
+    def signed_in(headers):
+        code, _, body = call(base + path, headers=headers)
+        return code == 200 and body.get("authenticated", True)
+
+    hour = 3600
+    for _ in range(3):  # requests of the person extend it, well past the idle limit
+        now[0] += auth.SESSION_IDLE_S - hour
+        assert signed_in(session)
+    now[0] += auth.SESSION_IDLE_S - hour
+    assert signed_in(poll)  # the poll itself is answered as usual
+    now[0] += 2 * hour
+    assert not signed_in(poll) and not signed_in(session)
+
+
+@pytest.mark.parametrize("value", ["0", "", "true"])
+def test_only_the_exact_background_header_counts(app, monkeypatch, value):
+    server, base, _, _, session = app
+    sessions = server.RequestHandlerClass.web.sessions
+    start, now = time.time(), [auth.SESSION_IDLE_S - 60.0]
+    monkeypatch.setattr(sessions, "clock", lambda: start + now[0])
+    assert call(base + "/api/today", headers={**session, "X-Background": value})[0] == 200
+    now[0] += 3600
+    assert call(base + "/api/today", headers=session)[0] == 200
+
+
+def test_a_change_with_the_background_header_still_counts_as_activity(app, monkeypatch):
+    server, base, _, _, session = app
+    sessions = server.RequestHandlerClass.web.sessions
+    start, now = time.time(), [auth.SESSION_IDLE_S - 60.0]
+    monkeypatch.setattr(sessions, "clock", lambda: start + now[0])
+    change = {"revision": 0, "changes": {"PA_LANGUAGE": "de"}}
+    assert call(base + "/api/settings", "PUT", change, {**session, "X-Background": "1"})[0] == 200
+    now[0] += 3600
+    assert call(base + "/api/today", headers=session)[0] == 200

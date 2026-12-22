@@ -64,6 +64,17 @@ def test_level_3_needs_a_fresh_factor(app):
     assert entry.state == "denied"
 
 
+def test_level_3_stays_locked_in_the_app_after_too_many_wrong_entries(app, monkeypatch):
+    _, base, _, inbox, session = app
+    entry = inbox.register("Bash", 3, "deploy", 300)
+    monkeypatch.setattr(inbox.lockout, "disabled", lambda: True)  # locked while the request was already waiting
+    code, _, body = call(base + f"/api/approvals/{entry.id}", "POST", {"decision": "allow"}, session)
+    assert code == 403 and body == {"error": "level-3 approvals are locked"}  # the app compares this text
+    assert entry.state == "denied"
+    plain = inbox.register("Write", 2, "x", 300)
+    assert call(base + f"/api/approvals/{plain.id}", "POST", {"decision": "allow"}, session)[0] == 200  # level 2 goes on
+
+
 def test_a_single_owner_approves_level_3_right_after_signing_in(app):
     _, base, _, inbox, session = app
     entry = inbox.register("Bash", 3, "deploy", 300)

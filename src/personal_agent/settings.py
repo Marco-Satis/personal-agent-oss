@@ -8,7 +8,9 @@ Saving takes a lock, checks the revision (an older revision means someone saved 
 RevisionConflict, the app reloads) and validates the whole merged state with the same
 `Config.from_env` and `check_serve` as the start of `serve`. Only a state that passes is
 written; the previous file is kept as `settings.json.last-good` and read when the main file is
-damaged. A saved change applies with the next start of `serve`. Nothing here ever holds a secret: credentials get their own file (L1-6).
+damaged; `load_config` then names the main file in `settings_dropped`, where the watcher sees it. A saved
+change applies with the next start of `serve`, except for APPLIES_NOW_KEYS. Nothing here ever holds a
+secret: credentials get their own file (L1-6).
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from pathlib import Path
 
 from . import proactive
 from .config import Config, ConfigError, state_dir_from
-from .statefiles import read_private_json, write_private_json
+from .statefiles import _set_aside, read_private_json, write_private_json
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +42,7 @@ _BAD_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ("day", ("PA_BRIEF_TIME", "PA_BRIEF_POLISH", "PA_BRIEF_TELEGRAM", "PA_RHYTHM_MIDDAY", "PA_RHYTHM_EVENING",
              "PA_RHYTHM_WEEKLY"), False),
-    # quiet hours silence escalation calls: a stolen session must not switch alarms off unnoticed (review N8)
+    # quiet hours silence escalation calls: a stolen session must not switch alarms off unnoticed
     ("alarms", ("PA_QUIET_HOURS",), True),
     ("language", ("PA_LANGUAGE",), False),
     ("mail", ("PA_MAIL_DAYS", "PA_MAIL_TELEGRAM"), False),
@@ -61,6 +63,11 @@ GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
 )
 EDITABLE: dict[str, tuple[str, bool]] = {key: (group, confirm) for group, keys, confirm in GROUPS for key in keys}
 RESTART_KEYS = frozenset({"PA_MODULES"})  # the Telegram token joins these with the credentials (L1-6)
+# Keys whose readers ask `merged_environ` again on every request or run instead of using the configuration of
+# the start: the file area (web/listener.py, filetool.py), the trash run (filepurge.py) and the proactive run
+# (proactive_tick.py, proactive.load_config). A key belongs here only when every one of its readers does that.
+APPLIES_NOW_KEYS = frozenset({"PA_FILES_ROOT", "PA_FILES_ASSISTANT_CONTENT", "PA_FILES_PURGE",
+                              "PA_PROACTIVE", "PA_PROACTIVE_DAILY_LIMIT", "PA_PROACTIVE_QUIET"})
 
 
 class SettingsError(ValueError):
@@ -96,17 +103,22 @@ def read_settings(state_dir: Path) -> tuple[int, dict[str, str]]:
     The last good copy is one save older than the lost file. Its revision is raised by two, so neither a page
     that was loaded before the damage nor the next save can meet a number that was already given out.
     """
+    return _read_layers(state_dir)[:2]
+
+
+def _read_layers(state_dir: Path) -> tuple[int, dict[str, str], bool]:
+    """`read_settings` plus whether settings.json itself is lost (damaged, from a newer version, or gone)."""
     directory = settings_dir(state_dir)
     current = _read(directory, SETTINGS_FILE)
     if current is not None:
-        return current
+        return *current, False
     previous = _read(directory, LAST_GOOD_FILE)
     if previous is None and not os.path.lexists(directory / SETTINGS_FILE):
-        return 0, {}  # nothing was ever saved
+        return 0, {}, False  # nothing was ever saved
     revision, values = previous or (0, {})
     log.warning("%s is missing or unreadable: using %s", SETTINGS_FILE,
                 "the last good copy, the latest change is lost" if previous else "no saved settings")
-    return revision + 2, values
+    return revision + 2, values, True
 
 
 def operator_keys(environ: Mapping[str, str] | None = None) -> frozenset[str]:
@@ -117,7 +129,7 @@ def operator_keys(environ: Mapping[str, str] | None = None) -> frozenset[str]:
 
 def _layered(values: Mapping[str, str], environ: Mapping[str, str]) -> dict[str, str]:
     """Saved values below the environment. An editable key set but empty in the environment counts as
-    not set (as in operator_keys), so it does not hide the saved value (Tiefen-Audit T-21)."""
+    not set (as in operator_keys), so it does not hide the saved value."""
     return {**values, **{k: v for k, v in environ.items() if k not in EDITABLE or (v or "").strip()}}
 
 
@@ -134,11 +146,17 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
     The state directory comes from the environment alone, so the settings file is always found.
     Saved settings that no longer pass (the environment changed since) are ignored with a warning:
     a bad file never keeps the agent from starting. `settings_dropped` names the keys that were left
-    out, so the watcher can report it. The environment alone is only judged when the layers together
-    fail: it may be incomplete without them.
+    out, so the watcher can report it; a settings.json that cannot be used is named there by its file name,
+    also when the last good copy stands in for it. The environment alone is only judged when the layers
+    together fail: it may be incomplete without them.
     """
     environ = os.environ if environ is None else environ
-    _, values = read_settings(state_dir_from(environ))
+    _, values, lost = _read_layers(state_dir_from(environ))
+    config = _with_saved(values, environ)
+    return dataclasses.replace(config, settings_dropped=(SETTINGS_FILE, *config.settings_dropped)) if lost else config
+
+
+def _with_saved(values: Mapping[str, str], environ: Mapping[str, str]) -> Config:
     if not values:
         return Config.from_env(environ)
     try:
@@ -213,11 +231,13 @@ def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: 
             config = Config.from_env(_layered(merged, environ))
             config.check_serve()
         except ConfigError as exc:
-            # name the keys, never echo a value (some checks quote the input, e.g. module names; review N10)
+            # name the keys, never echo a value (some checks quote the input, e.g. module names)
             names = [k for k in EDITABLE if k in str(exc)] or sorted(changes)
             raise SettingsError(f"{', '.join(names)}: the change does not pass the checks") from exc
-        if current is None:  # an unreadable file is kept for a look instead of being overwritten
-            read_private_json(directory, SETTINGS_FILE, MAX_FILE_BYTES, VERSION, set_aside=True)
+        if current is None:  # an unusable file is kept for a look instead of being overwritten
+            if read_private_json(directory, SETTINGS_FILE, MAX_FILE_BYTES, VERSION, set_aside=True) is not None:
+                path = directory / SETTINGS_FILE  # good JSON, but `revision` or `values` is not what _read accepts
+                _set_aside(path, os.lstat(path), "corrupt")
         if current_revision > 0 and not write_private_json(
                 directory, LAST_GOOD_FILE, {"version": VERSION, "revision": current_revision, "values": values}):
             raise SettingsError("the settings could not be saved")
