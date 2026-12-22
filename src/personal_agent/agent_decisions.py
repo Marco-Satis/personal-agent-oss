@@ -152,6 +152,23 @@ class AgentDecisions:
                                 (person_id, limit)).fetchall()
         return [_entry(row) for row in rows]
 
+    def unmirrored(self, person_id: str, limit: int = 20) -> list[AgentDecision]:
+        """Entries of this person without a copy in the memory service, oldest first.
+
+        Private ones are never copied, and an action that is still planned waits until it is closed.
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM agent_decisions WHERE person_id = ? AND mirrored_at IS NULL "
+                                "AND private = 0 AND status != 'planned' ORDER BY id LIMIT ?",
+                                (person_id, limit)).fetchall()
+        return [_entry(row) for row in rows]
+
+    def mark_mirrored(self, person_id: str, number: int) -> None:
+        with closing(self._connect()) as conn:
+            self._write(conn, lambda: conn.execute(
+                "UPDATE agent_decisions SET mirrored_at = ? WHERE id = ? AND person_id = ?",
+                (self.clock(), number, person_id)))
+
     # --- internals -------------------------------------------------------------------
 
     @staticmethod
