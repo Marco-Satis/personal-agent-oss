@@ -11,8 +11,9 @@ Two chats may be open at once. Both can add, list, show and cancel; only the one
 holding the owner lock claims, finishes and recovers tasks. Every mutation re-reads
 the file under the board lock and is a compare-and-set on the task's status, so a
 late update never overwrites a newer one. Saving is atomic (temp file, fsync,
-os.replace). The file is data: it is validated field by field on every read, and a
-file that cannot be read is set aside as tasks.json.corrupt-<time>, never trusted.
+os.replace). The file is data: it is validated field by field whenever it changed, and a
+file with unusable content is set aside as tasks.json.corrupt-<time>, never trusted. A
+passing read error (no free file descriptor, I/O error) is a TaskError: the board stays.
 
 Nothing here logs a title, a task text or a result: log lines carry ids only.
 """
@@ -75,6 +76,8 @@ EXPIRED = "expired before it ran"
 
 _LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+# The system could not read right now; this says nothing about the content of the board.
+_PASSING_ERRORS = frozenset((errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM, errno.EINTR))
 _SPACES = re.compile(r"\s+")
 # Lines a helper result must not start with: they would fake the trusted header of the result file.
 # Headings in a helper's answer, as CommonMark (and so Markdown editors) renders them:
@@ -220,6 +223,13 @@ class _Corrupt(Exception):
     pass
 
 
+def _read_error(exc: OSError) -> Exception:
+    """TaskError for a passing read error, _Corrupt for one that comes from the file itself."""
+    if exc.errno in _PASSING_ERRORS:
+        return TaskError(f"the task board cannot be read right now ({errno.errorcode[exc.errno]})")
+    return _Corrupt(type(exc).__name__)
+
+
 # --- the board ------------------------------------------------------------------
 
 
@@ -243,6 +253,7 @@ class TaskBoard:
         self._owner_fd: int | None = None
         self._aside_lock = threading.Lock()
         self._set_aside_names: list[str] = []
+        self._cache: tuple[tuple[int, int, int], _Data] | None = None  # ((mtime_ns, size, inode), parsed board)
 
     @property
     def path(self) -> Path:
@@ -263,17 +274,23 @@ class TaskBoard:
         self._prepared = True
 
     def _read_disk(self) -> _Data:
-        """The board on disk. Missing means empty; anything unreadable raises _Corrupt."""
+        """The board on disk, parsed again only when the file changed (the dispatcher asks all
+        the time). Missing means empty; unusable content raises _Corrupt, a passing read error
+        TaskError. The returned list belongs to the caller."""
         try:
             fd = os.open(self.path, _READ_FLAGS)
         except FileNotFoundError:
             return _Data([])
         except OSError as exc:
-            raise _Corrupt(type(exc).__name__) from exc
+            raise _read_error(exc) from exc
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BOARD_BYTES:
                 raise _Corrupt("not a regular file or too big")
+            key = (info.st_mtime_ns, info.st_size, info.st_ino)
+            cached = self._cache
+            if cached is not None and cached[0] == key:
+                return replace(cached[1], tasks=list(cached[1].tasks))
             chunks, total = [], 0
             while total <= MAX_BOARD_BYTES:
                 chunk = os.read(fd, 65536)
@@ -282,7 +299,7 @@ class TaskBoard:
                 chunks.append(chunk)
                 total += len(chunk)
         except OSError as exc:
-            raise _Corrupt(type(exc).__name__) from exc
+            raise _read_error(exc) from exc
         finally:
             os.close(fd)
         if total > MAX_BOARD_BYTES:
@@ -312,21 +329,30 @@ class TaskBoard:
             value = starts.get("count")
             if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100_000:
                 day, count = starts["day"], value
+        self._cache = (key, _Data(list(tasks), day, count))
         return _Data(tasks, day, count)
 
-    def _save(self, data: _Data) -> None:
+    @staticmethod
+    def _encode(data: _Data) -> bytes:
         payload = {
             "version": BOARD_VERSION,
             "tasks": [asdict(t) for t in sorted(data.tasks, key=lambda t: t.created_at)],
             "starts": {"day": data.starts_day, "count": data.starts_count} if data.starts_day else None,
         }
-        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def _save(self, data: _Data) -> None:
+        content = self._encode(data)
+        while len(content) > MAX_BOARD_BYTES:  # a bigger file would count as corrupt on the next read
+            if not self._drop_oldest_final(data):
+                raise TaskError("the task board is full; nothing was saved")
+            content = self._encode(data)
         tmp: str | None = None
         try:
             fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".tasks-", suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "wb") as f:
                 os.fchmod(f.fileno(), 0o600)
-                f.write(text)
+                f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
@@ -414,11 +440,18 @@ class TaskBoard:
     # --- reading ---
 
     def load(self) -> tuple[list[Task], bool]:
-        """(tasks, corrupt) without the lock; atomic replace makes this safe."""
+        """(tasks, unreadable) without the lock; atomic replace makes this safe."""
         try:
             return self._read_disk().tasks, False
-        except _Corrupt:
+        except (_Corrupt, TaskError):
             return [], True
+
+    def _tasks(self) -> list[Task]:
+        """The tasks to show; a passing read error raises instead of reading as "no tasks"."""
+        try:
+            return self._read_disk().tasks
+        except _Corrupt:
+            return []
 
     def repair(self) -> str | None:
         """Set an unreadable board aside now; returns the new file name, or None if it was fine."""
@@ -439,7 +472,7 @@ class TaskBoard:
 
     def list(self) -> list[Task]:
         """Running, waiting, queued (oldest first), then finished tasks, newest first."""
-        tasks, _ = self.load()
+        tasks = self._tasks()
         order = {"running": 0, "waiting": 1, "queued": 2}
         open_tasks = sorted((t for t in tasks if t.status in OPEN), key=lambda t: (order[t.status], t.created_at))
         final = sorted((t for t in tasks if t.status in FINAL),
@@ -447,7 +480,7 @@ class TaskBoard:
         return open_tasks + final
 
     def counts(self) -> dict[str, int]:
-        tasks, _ = self.load()
+        tasks = self._tasks()
         result = {status: 0 for status in STATUSES}
         for task in tasks:
             result[task.status] += 1
@@ -468,17 +501,22 @@ class TaskBoard:
 
     def get(self, prefix: str) -> Task:
         """The task with this unique id prefix (at least 4 characters)."""
-        return self._find(self.load()[0], prefix)
+        return self._find(self._tasks(), prefix)
 
     # --- changes anyone may make ---
 
+    @staticmethod
+    def _drop_oldest_final(data: _Data) -> bool:
+        """Forget the oldest finished task (its result file in the vault stays); False when none is left."""
+        final = [t for t in data.tasks if t.status in FINAL]
+        if not final:
+            return False
+        data.tasks.remove(min(final, key=lambda t: (t.finished_at or t.updated_at, t.created_at)))
+        return True
+
     def _prune(self, data: _Data) -> None:
-        while len(data.tasks) > self.max_kept:
-            final = [t for t in data.tasks if t.status in FINAL]
-            if not final:
-                return
-            oldest = min(final, key=lambda t: (t.finished_at or t.updated_at, t.created_at))
-            data.tasks.remove(oldest)  # the result file in the vault stays
+        while len(data.tasks) > self.max_kept and self._drop_oldest_final(data):
+            pass
 
     def add(self, text: str, domain: str | None, origin: str,
             id_taken: Callable[[str], bool] | None = None) -> Task:

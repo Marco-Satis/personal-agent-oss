@@ -12,9 +12,10 @@ import pytest
 
 from personal_agent import assistant as assistant_mod
 from personal_agent.approval import MAIN_LABELS
+from personal_agent.bridge import BridgeError
 from personal_agent.cli import main
 from personal_agent.config import Config
-from personal_agent.devchat import (DEVICES_FILE, MAX_JOBS_PER_DEVICE, DeviceChat, DeviceError, DeviceStore,
+from personal_agent.devchat import (DEVICES_FILE, JOB_TTL_S, MAX_JOBS_PER_DEVICE, DeviceChat, DeviceError, DeviceStore,
                                     DenyingDeviceChannel)
 from personal_agent.server import Agent, make_server
 from personal_agent.telephony import FakeProvider
@@ -93,6 +94,20 @@ def test_revoke_stops_the_token_and_names_are_checked(tmp_path):
             store.add(bad)
 
 
+@pytest.mark.parametrize("content", ["{broken", '{"version": 99, "devices": {}}', '{"version": 1, "devices": []}'])
+def test_an_unreadable_device_file_is_never_overwritten(tmp_path, content):
+    store = DeviceStore(tmp_path)
+    token = store.add("iphone")
+    path = tmp_path / DEVICES_FILE
+    path.write_text(content)
+    with pytest.raises(DeviceError, match="cannot be read"):
+        store.add("ipad")
+    with pytest.raises(DeviceError, match="cannot be read"):
+        store.revoke("iphone")
+    assert path.read_text() == content
+    assert store.verify(token) is None and store.list() == []  # and nobody gets in meanwhile
+
+
 # --- the chat service ------------------------------------------------------------------------------------
 
 
@@ -108,6 +123,57 @@ def test_message_round_trip_and_reply_picked_up_once(chat):
     assert chat.runtime["r"].turns == ["Was steht heute an?"]
     assert chat.result("iphone", payload["id"], 0) == (200, {"reply": "answer to Was steht heute an?"})
     assert chat.result("iphone", payload["id"], 0)[0] == 404
+
+
+def clocked(tmp_path, factory):
+    clock = [1000.0]
+    config = make_config(tmp_path)
+    return DeviceChat(config, DeviceStore(config.state_dir), factory, monotonic=lambda: clock[0]), clock
+
+
+def test_a_reply_waits_ten_minutes_from_when_it_was_ready(tmp_path, monkeypatch):
+    monkeypatch.setattr(assistant_mod, "reply_lines", lambda reply, config_dir, **kw: [str(reply)])
+    service, clock = clocked(tmp_path, FakeRuntime)
+    _, slow = service.submit("iphone", "langsam")
+    clock[0] += JOB_TTL_S + 1  # the turn itself took longer than a reply is kept
+    run(service)
+    assert service.result("iphone", slow["id"], 0) == (200, {"reply": "answer to langsam"})
+    _, late = service.submit("iphone", "vergessen")
+    run(service)
+    clock[0] += JOB_TTL_S + 1
+    assert service.result("iphone", late["id"], 0)[0] == 404  # also without a new message in between
+
+
+def test_forgotten_replies_leave_the_memory_without_a_new_message(tmp_path, monkeypatch):
+    monkeypatch.setattr(assistant_mod, "reply_lines", lambda reply, config_dir, **kw: [str(reply)])
+    service, clock = clocked(tmp_path, FakeRuntime)
+    service.submit("iphone", "privat")
+    run(service)
+    clock[0] += JOB_TTL_S + 1
+    service.work_once(timeout=0.01)
+    assert service._jobs == {}
+
+
+def test_the_reason_of_a_failed_turn_is_logged(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(assistant_mod, "reply_lines", lambda reply, config_dir, **kw: [str(reply)])
+
+    class Broken(FakeRuntime):
+        def turn(self, text):
+            raise BridgeError("claude CLI \x1b[2J not found")
+
+    service, _ = clocked(tmp_path, Broken)
+    _, job = service.submit("iphone", "geheime Frage")
+    run(service)
+    assert service.result("iphone", job["id"], 0) == (200, {"reply": service.t["error"].format(reason="BridgeError")})
+    assert "claude CLI" in caplog.text and "\x1b" not in caplog.text and "geheime" not in caplog.text
+
+    def no_assistant(say):
+        raise OSError("no space left")
+
+    service, _ = clocked(tmp_path, no_assistant)
+    service.submit("iphone", "geheime Frage")
+    run(service)
+    assert "not available: OSError: no space left" in caplog.text and "geheime" not in caplog.text
 
 
 def test_other_devices_cannot_read_a_reply(chat):

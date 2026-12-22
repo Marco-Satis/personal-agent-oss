@@ -90,6 +90,12 @@ def test_vault_init_reports_skipped_symlink(env, capsys):
     ("plugin", "vault must not be inside the plugins directory"),
     ("config", "vault must not be inside the Claude Code config directory"),
     ("status", "workdir must not be inside the session status directory"),
+    ("web", "vault must not be inside the web app's state directory"),
+    ("backups", "vault must not be inside the backups directory"),
+    ("ssh", "vault must not be inside a .ssh folder"),
+    ("claude", "vault must not be inside a .Claude folder"),
+    ("git", "vault must not be inside a .git folder"),
+    ("secrets", "vault must not be inside a secrets folder"),
 ])
 def test_vault_init_refuses_unsafe_locations(env, monkeypatch, capsys, where, message):
     vault = {
@@ -99,11 +105,24 @@ def test_vault_init_refuses_unsafe_locations(env, monkeypatch, capsys, where, me
         "plugin": env.state / "plugins" / "x",
         "config": env.state / "claude-config" / "v",
         "status": env.state / "sessions" / "v",
+        "web": env.state / "web",
+        "backups": env.state / "backups" / "v",
+        "ssh": env.tmp / ".ssh",
+        "claude": env.tmp / ".Claude" / "v",
+        "git": env.tmp / "repo" / ".git" / "v",
+        "secrets": env.tmp / "secrets" / "notes",
     }[where]
     monkeypatch.setenv("PA_VAULT_DIR", str(vault))
     assert main(["vault", "init"]) == 2
     assert message in capsys.readouterr().err
     assert not (vault / "heute.md").exists()
+
+
+def test_a_vault_may_itself_be_a_git_checkout(env, monkeypatch):
+    vault = env.tmp / "notes"
+    (vault / ".git").mkdir(parents=True)
+    monkeypatch.setenv("PA_VAULT_DIR", str(vault))
+    assert main(["vault", "init"]) == 0
 
 
 def test_vault_must_not_contain_state_files(env, monkeypatch, capsys):

@@ -62,6 +62,7 @@ HELPER_MAX_TURNS = 30
 QUOTA_FRESH_S = 15 * 60       # older quota data: one helper at a time, as a probe
 DEFAULT_MAX_AGE_S = 24 * 3600
 CLOSE_KILL_JOIN_S = 2.0
+ABORT_GRACE_S = 5.0  # an aborted helper gets this long to end on SIGTERM before SIGKILL
 CLOSED = "interrupted (the chat was closed)"
 ORPHANED = "interrupted (the task board could not be updated)"
 NOTICE_INTERVAL_S = 60
@@ -139,6 +140,7 @@ class _Worker:
         self.session: "ClaudeSession | None" = None
         self.thread: threading.Thread | None = None
         self.abort_reason: str | None = None
+        self.abort_seen: float | None = None  # when the dispatcher first saw the abort; its thread only
         self._lock = threading.Lock()
 
     def abort(self, reason: str) -> None:
@@ -296,6 +298,11 @@ class Coordinator:
         now = self.clock()
         missing: list[Task] = []
         for worker in self._running():
+            if worker.aborted is not None:
+                if worker.abort_seen is None:
+                    worker.abort_seen = now
+                elif now - worker.abort_seen > ABORT_GRACE_S:
+                    worker.kill()  # it ignored SIGTERM: it must not keep its place and use quota
             record = by_id.get(worker.task.id)
             if corrupt:
                 pass  # unreadable: decide nothing from it; the next mutation sets it aside
@@ -783,7 +790,7 @@ class TaskNotifier:
         self._lock = threading.Lock()
         self._pending = {"done": 0, "failed": 0, "cancelled": 0}
         self._details: list[tuple[str, str, str | None]] = []
-        self._last_post: float | None = None
+        self._last_post: float | None = None  # the last attempt, also a failed one
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -842,13 +849,13 @@ class TaskNotifier:
         def build(target: "Target") -> str:
             return "\n".join([counts(target), *(line(target) for line in lines)])
 
+        self._last_post = now  # a failed post waits too: retrying at once would only prolong a rate limit
         if not self._deliver(build):
             return False  # counts are kept for the next post
         with self._lock:
             for key, value in sent.items():
                 self._pending[key] -= value
             del self._details[:len(details)]
-        self._last_post = now
         return True
 
     def _loop(self) -> None:

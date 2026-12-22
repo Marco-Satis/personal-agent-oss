@@ -16,6 +16,7 @@ anything into a session (see docs/SESSION-CONTROL.md).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import selectors
@@ -27,6 +28,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
+
+from .textsafe import strip_invisible
 
 STATES = ("waiting", "working", "idle", "error")
 MAX_TEXT = 160
@@ -55,12 +58,12 @@ _SPACES = re.compile(r"\s+")
 def clean_text(value: object, limit: int = MAX_TEXT) -> str:
     """Reduce arbitrary text to something safe to speak and to log.
 
-    Drops control characters and markup, collapses whitespace and cuts the
+    Drops invisible and control characters and markup, collapses whitespace and cuts the
     length. This is not a security boundary on its own: the boundary is that
     the phone channel never acts on this text.
     """
     text = str(value) if value is not None else ""
-    text = _UNSAFE.sub(" ", text)
+    text = strip_invisible(_UNSAFE.sub(" ", text))  # some fillers count as letters but show nothing
     text = _SPACES.sub(" ", text).strip()
     if len(text) > limit:
         text = text[: limit - 1].rstrip() + "…"
@@ -86,27 +89,38 @@ def format_status_line(s: SessionStatus, now: float | None = None) -> str:
     return f"{s.state:8} {s.age_minutes(now):4} min  {s.project:20} {s.summary}"
 
 
+def _seconds(value: object) -> float | None:
+    """A usable epoch time, or None: no bool, NaN, infinity or number too big for a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _parse(path: Path) -> SessionStatus | None:
     try:
         if path.stat().st_size > MAX_FILE_BYTES:
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
     state = data.get("state")
-    updated_at = data.get("updated_at")
-    since = data.get("since")
-    if state not in STATES or not isinstance(updated_at, (int, float)):
+    updated_at = _seconds(data.get("updated_at"))
+    since = _seconds(data.get("since"))
+    if state not in STATES or updated_at is None:
         return None
     return SessionStatus(
         session_id=clean_text(data.get("session_id") or path.stem, 64),
-        project=clean_text(data.get("project") or "unknown", 48),
+        project=clean_text(data.get("project"), 48) or "unknown",
         state=state,
         summary=clean_text(data.get("summary") or ""),
-        updated_at=float(updated_at),
-        since=float(since) if isinstance(since, (int, float)) and since <= updated_at else float(updated_at),
+        updated_at=updated_at,
+        since=since if since is not None and since <= updated_at else updated_at,
     )
 
 
@@ -207,8 +221,8 @@ def _started_at(value: object) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-        if number != number or number <= 0:  # NaN or nonsense
+        number = _seconds(value)
+        if number is None or number <= 0:
             return None
         return number / 1000.0 if number > 1e12 else number
     if isinstance(value, str) and len(value) <= 40:
@@ -364,7 +378,7 @@ def read_agent_sessions(
     if raw is not None:
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             data, problem = None, "claude agents printed no valid JSON"
         if problem is None and not isinstance(data, list):
             problem = "claude agents printed no list"

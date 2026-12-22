@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import stat
@@ -159,12 +160,72 @@ def test_corrupt_board_is_set_aside(state, content):
 
 
 def test_oversize_board_is_set_aside(state, monkeypatch):
-    monkeypatch.setattr(tasks_mod, "MAX_BOARD_BYTES", 100)
-    (state / "tasks.json").write_text(json.dumps({"version": 1, "tasks": [], "pad": "x" * 200}))
+    monkeypatch.setattr(tasks_mod, "MAX_BOARD_BYTES", 1000)
+    (state / "tasks.json").write_text(json.dumps({"version": 1, "tasks": [], "pad": "x" * 2000}))
     board = board_at(state)
     assert board.load()[1] is True
     board.add("fresh", None, "chat")  # a mutation sets it aside too
     assert any(p.name.startswith("tasks.json.corrupt-") for p in state.iterdir())
+
+
+def test_a_board_never_grows_past_what_it_can_read(state, monkeypatch):
+    monkeypatch.setattr(tasks_mod, "MAX_BOARD_BYTES", 3000)
+    board = owner_board(state)
+    for i in range(12):  # long texts reach the size limit before max_kept
+        board.add(f"{i} " + "\u00e4" * 200, None, "chat")
+        board.finish(board.claim_next().id, "done")
+    last = board.add("open one", None, "chat")
+    tasks, unreadable = board.load()
+    assert not unreadable and (state / "tasks.json").stat().st_size <= 3000
+    assert tasks[-1].id == last.id and tasks[-2].text.startswith("11 ")  # the oldest finished ones went
+    before = (state / "tasks.json").read_bytes()
+    with pytest.raises(TaskError, match="full"):
+        for i in range(12):  # only open tasks left: they are never dropped
+            board.add(f"open {i} " + "\u00e4" * 200, None, "chat")
+            before = (state / "tasks.json").read_bytes()
+    assert (state / "tasks.json").read_bytes() == before
+    assert last.id in [t.id for t in board.load()[0]] and board.take_set_aside() == []
+
+
+@pytest.mark.parametrize("code", [errno.EMFILE, errno.ENFILE, errno.EIO, errno.ENOMEM])
+@pytest.mark.parametrize("call", ["open", "read"])
+def test_a_passing_read_error_keeps_the_board(state, monkeypatch, code, call):
+    board = board_at(state)
+    task = board.add("keep me", None, "chat")
+    board = board_at(state)  # nothing cached
+    real_open = os.open
+
+    def fail_open(path, *args, **kwargs):
+        if str(path).endswith("tasks.json"):
+            raise OSError(code, "no")
+        return real_open(path, *args, **kwargs)
+
+    def fail_read(*args):
+        raise OSError(code, "no")
+
+    with monkeypatch.context() as m:
+        m.setattr(tasks_mod.os, call, fail_open if call == "open" else fail_read)
+        for change in (lambda: board.add("second", None, "chat"), board.repair, board.list, board.counts,
+                       lambda: board.get(task.id)):
+            with pytest.raises(TaskError, match="cannot be read right now"):
+                change()
+        assert board.load() == ([], True)
+    assert board.get(task.id).text == "keep me" and board.take_set_aside() == []
+    assert not [p for p in state.iterdir() if "corrupt" in p.name]
+
+
+def test_an_unchanged_board_is_parsed_once(state, monkeypatch):
+    board = board_at(state)
+    first = board.add("first", None, "chat")
+    parsed = []
+    original = tasks_mod._valid_record
+    monkeypatch.setattr(tasks_mod, "_valid_record", lambda raw: parsed.append(1) or original(raw))
+    for _ in range(5):
+        tasks, _ = board.load()
+        tasks.clear()  # a caller's changes never reach the next reader
+    assert [t.id for t in board.load()[0]] == [first.id] and len(parsed) == 1
+    second = board_at(state).add("from another chat", None, "chat")
+    assert [t.id for t in board.load()[0]] == [first.id, second.id]
 
 
 def test_symlinked_board_is_refused(state, tmp_path):

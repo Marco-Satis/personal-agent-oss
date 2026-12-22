@@ -303,6 +303,43 @@ def test_watchdog_times_out(env):
     assert env.board.get(task.id).error == "timed out after 0.3 s"
 
 
+def test_a_helper_that_ignores_the_abort_is_killed_after_a_grace_period(env):
+    class Stubborn(StubSession):
+        def abort(self):
+            pass  # like a process that ignores SIGTERM
+
+        def kill(self):
+            self.killed = True
+            self.aborted.set()
+
+    now = [0.0]
+    made = []
+
+    def make_session(task, scope):
+        made.append(Stubborn(task, {"stuck": "block"}))
+        return made[-1]
+
+    task = env.board.add("stuck", None, "chat")
+    c = Coordinator(env.board, env.broker, env.guard, env.latch, env.vault, make_session, env.events.append,
+                    clock=lambda: now[0])
+    try:
+        assert c.start(run_thread=False)
+        c.tick()
+        assert wait_for(lambda: made and made[0].sent)
+        env.board.request_cancel(task.id)
+        c.tick()
+        c.tick()
+        now[0] = 5.0
+        c.tick()
+        assert not made[0].killed  # still within the grace period
+        now[0] = 5.1
+        c.tick()
+        assert made[0].killed
+        assert wait_for(lambda: env.board.get(task.id).status == "cancelled")
+    finally:
+        c.close(join_s=5)
+
+
 def test_bridge_error_is_cleaned_and_max_turns_is_named(env):
     env.behaviour.update(bridge="bridge", turns="maxturns")
     a = env.board.add("bridge", None, "chat")
@@ -446,6 +483,19 @@ def test_failed_post_keeps_the_counts(env):
     assert not notifier.flush()
     hook.ok = True
     assert notifier.flush(force=True) and hook.posts[-1].startswith("Tasks: 1 done")
+
+
+def test_a_failed_post_waits_for_the_interval_too(env):
+    hook = Webhook(ok=False)
+    clock = [100.0]
+    notifier = TaskNotifier(hook, None, min_interval_s=60, clock=lambda: clock[0], run_thread=False)
+    notifier.record(TaskEvent("aaaaaa", "done", None, None))
+    assert not notifier.flush()
+    clock[0] += 5
+    assert not notifier.flush() and len(hook.posts) == 1
+    clock[0] += 60
+    hook.ok = True
+    assert notifier.flush() and hook.posts[-1].startswith("Tasks: 1 done") and len(hook.posts) == 2
 
 
 # --- end to end with the fake CLI and a real broker ----------------------------------------------

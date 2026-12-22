@@ -34,7 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from .statefiles import read_private_json, write_private_json
+from .statefiles import read_private_json, stat_key, write_private_json
+from .status import clean_text
 from .textsafe import looks_like_pin
 
 if TYPE_CHECKING:
@@ -100,10 +101,16 @@ class DeviceStore:
         self.clock = clock
         self._lock = threading.Lock()
 
-    def _load(self) -> dict:
-        data = read_private_json(self.state_dir, DEVICES_FILE, 64 * 1024, DEVICES_VERSION) or {}
-        devices = data.get("devices")
-        return {k: v for k, v in devices.items() if isinstance(v, dict)} if isinstance(devices, dict) else {}
+    def _load(self, for_change: bool = False) -> dict:
+        """The devices; an unusable file reads as no devices, but is never overwritten (for_change raises)."""
+        data = read_private_json(self.state_dir, DEVICES_FILE, 64 * 1024, DEVICES_VERSION)
+        devices = data.get("devices") if data else None
+        if isinstance(devices, dict):
+            return {k: v for k, v in devices.items() if isinstance(v, dict)}
+        if for_change and stat_key(self.state_dir, DEVICES_FILE) is not None:
+            raise DeviceError(f"{DEVICES_FILE} is there but cannot be read (damaged or from a newer version); "
+                              "nothing changed")
+        return {}
 
     def _save(self, devices: dict) -> None:
         """Raises when the file was not written: a revoked token must not keep working unnoticed (T-12)."""
@@ -116,7 +123,7 @@ class DeviceStore:
         if not NAME_RE.fullmatch(name or ""):
             raise DeviceError("device names: lowercase letters, digits and dashes, at most 32 characters")
         with self._lock:
-            devices = self._load()
+            devices = self._load(for_change=True)
             if name in devices and not devices[name].get("revoked"):
                 raise DeviceError(f"device {name} exists; revoke it first")
             if sum(1 for d in devices.values() if not d.get("revoked")) >= MAX_DEVICES:
@@ -128,7 +135,7 @@ class DeviceStore:
 
     def revoke(self, name: str) -> bool:
         with self._lock:
-            devices = self._load()
+            devices = self._load(for_change=True)
             if name not in devices or devices[name].get("revoked"):
                 return False
             devices[name]["revoked"] = True
@@ -162,6 +169,7 @@ class Job:
     created: float
     state: str = "queued"           # queued, running, done
     reply: str = ""
+    finished: float = 0.0
     notes: list[str] = field(default_factory=list)  # approval hints said during the turn
 
 
@@ -173,8 +181,6 @@ class DenyingDeviceChannel:
         self.language = language
 
     def ask(self, request, deadline: float) -> bool:
-        from .status import clean_text
-
         try:
             self.say(TEXTS.get(self.language, TEXTS["en"])["approval"].format(tool=clean_text(request.tool_name, 60)))
         except Exception as exc:  # noqa: BLE001 - the denial stands even if the hint fails
@@ -246,6 +252,7 @@ class DeviceChat:
         deadline = self.monotonic() + max(0.0, min(wait_s, WAIT_S))
         with self._cond:
             while True:
+                self._expire(self.monotonic())
                 job = self._jobs.get(job_id)
                 if job is None or job.device != device:
                     return 404, {"error": "not found"}  # another device's job looks like a missing one
@@ -258,8 +265,9 @@ class DeviceChat:
                 self._cond.wait(min(left, 1.0))
 
     def _expire(self, now: float) -> None:
+        """Drop replies JOB_TTL_S after they were ready and jobs that never end. Caller holds _cond."""
         for job_id in [j.id for j in self._jobs.values()
-                       if now - j.created > (JOB_TTL_S if j.state == "done" else STALE_JOB_S)]:
+                       if (now - j.finished > JOB_TTL_S if j.state == "done" else now - j.created > STALE_JOB_S)]:
             del self._jobs[job_id]
 
     # --- the worker ---
@@ -273,7 +281,7 @@ class DeviceChat:
     def _finish(self, job: Job, reply: str) -> None:
         with self._cond:
             job.reply = "\n".join([*job.notes, reply]) if job.notes else reply
-            job.state = "done"
+            job.state, job.finished = "done", self.monotonic()
             self._cond.notify_all()
 
     def _turn_allowed(self, runtime: "AssistantRuntime", text: str) -> bool:
@@ -294,6 +302,8 @@ class DeviceChat:
         try:
             job = self._queue.get(timeout=timeout)
         except queue.Empty:
+            with self._cond:
+                self._expire(self.monotonic())
             self._maybe_idle_close()
             return False
         if job is None:
@@ -306,6 +316,7 @@ class DeviceChat:
                 if self._runtime is None:
                     self._runtime = self.runtime_factory(self.say)
             except Exception as exc:  # noqa: BLE001 - told to the device, the service keeps running
+                log.warning("device assistant not available: %s: %s", type(exc).__name__, clean_text(exc))
                 self._finish(job, self.t["unavailable"].format(reason=type(exc).__name__))
                 return True
             runtime = self._runtime
@@ -318,7 +329,8 @@ class DeviceChat:
             try:
                 result = runtime.turn(job.text)
                 reply = "\n".join(reply_lines(result, runtime.parts.config_dir, prefix="", local_paths=False))
-            except BridgeError as exc:
+            except BridgeError as exc:  # e.g. the claude CLI is missing or too old: the reason goes to the log
+                log.warning("device turn failed: %s", clean_text(exc))
                 self._finish(job, self.t["error"].format(reason=type(exc).__name__))
                 return True
             except Exception as exc:  # noqa: BLE001 - every job ends, or 20 stuck ones block /chat (T-29)
@@ -391,7 +403,6 @@ def build_device_runtime(config: "Config", say: Callable[[str], None]) -> "Assis
     """The device assistant: the chat's pieces, label "device", an approval channel that always
     denies, no tasks, no delegation, no session lists, mail under the remote rules."""
     from .assistant import AssistantError, finish_assistant, prepare_assistant
-    from .status import clean_text
 
     def make_channel(broker: "ApprovalBroker") -> DenyingDeviceChannel:
         return DenyingDeviceChannel(say, config.language)

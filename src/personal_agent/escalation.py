@@ -20,6 +20,7 @@ from .status import clean_text
 log = logging.getLogger(__name__)
 
 SEVERITIES = ("info", "warning", "critical")
+ACK_WINDOW_S = 24 * 3600  # an acknowledged key does not call for this long
 RETRY_FAILED_S = 600  # a key whose call the provider refused may try again after 10 min (T-24)
 
 
@@ -43,8 +44,8 @@ class Event:
         return cls(
             key=key,
             severity=severity,
-            summary=clean_text(data.get("summary") or key),
-            source=clean_text(data.get("source") or "unknown", 40),
+            summary=clean_text(data.get("summary")) or key,
+            source=clean_text(data.get("source"), 40) or "unknown",
         )
 
 
@@ -103,10 +104,12 @@ class EscalationPolicy:
                              if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)},
         }
 
-    def _save(self) -> bool:
-        """Atomic, 0600, fsync (statefiles). False when it could not be written."""
+    def _save(self, now: float) -> bool:
+        """Atomic, 0600, fsync (statefiles). False when it could not be written. Expired acknowledgements go."""
         from .statefiles import write_private_json
 
+        acknowledged = self._state["acknowledged"]
+        self._state["acknowledged"] = {k: at for k, at in acknowledged.items() if now - at < ACK_WINDOW_S}
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -122,7 +125,7 @@ class EscalationPolicy:
             if event.severity != "critical":
                 return Decision(False, f"severity {event.severity} never calls")
             ack_at = self._state["acknowledged"].get(event.key)
-            if ack_at is not None and now - ack_at < 24 * 3600:
+            if ack_at is not None and now - ack_at < ACK_WINDOW_S:
                 return Decision(False, "acknowledged within the last 24 h")
             if any(c["key"] == event.key
                    and now - c["at"] < (RETRY_FAILED_S if c.get("failed") else max(self.min_interval_s, 3600))
@@ -137,7 +140,7 @@ class EscalationPolicy:
                 return Decision(False, "quiet hours")
 
             calls.append({"key": event.key, "at": now})
-            if not self._save():
+            if not self._save(now):
                 # Without a saved count the daily limit could not hold after a restart: no call
                 # (cost), but the caller still sends the alert notice (audit F02, 01.12.2026).
                 calls.pop()
@@ -151,12 +154,13 @@ class EscalationPolicy:
             for entry in reversed(self._state["calls"]):
                 if entry["key"] == key and not entry.get("failed"):
                     entry["failed"] = True
-                    if not self._save():
+                    if not self._save(time.time()):
                         log.warning("failed call kept in memory only: the state could not be saved")
                     return
 
     def acknowledge(self, key: str, now: float | None = None) -> None:
+        now = now or time.time()
         with self._lock:
-            self._state["acknowledged"][key] = now or time.time()
-            if not self._save():
+            self._state["acknowledged"][key] = now
+            if not self._save(now):
                 log.warning("acknowledgement kept in memory only: the state could not be saved")

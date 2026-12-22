@@ -208,6 +208,10 @@ class SafetyLatch:
         shared = read_shared_stop(self.state_dir)
         if shared is not None:
             self._set(f"stopped in another session: {shared}", write=False)
+            return
+        with self._lock:
+            if self._file_key == key:
+                self._file_key = None  # present but not readable right now: look again at the next check
 
     def clear(self) -> None:
         """Lift the stop in this process and remove the shared file (terminal confirmation only)."""
@@ -393,6 +397,11 @@ def skill_problem(event: dict, allowed: frozenset[str]) -> str | None:
     return None
 
 
+def _if_fits(extended: str, body: str) -> str:
+    """The extended body, or the plain one when the addition would push it over the bridge's limit."""
+    return extended if len(extended.strip()) <= MAX_PROMPT_CHARS else body
+
+
 def guarded_send(
     session: "ClaudeSession",
     body: str,
@@ -471,6 +480,10 @@ def guarded_send(
         raise SafetyStop(str(exc)) from exc
     except Exception as exc:  # deadline, crashed process, or a stop from the stream watch above
         _book_aborted(guard, session, type(exc).__name__)
+        raise
+    except KeyboardInterrupt:  # Ctrl-C in the terminal chat: stop the process now, it still uses tokens
+        _book_aborted(guard, session, "interrupted")
+        session.close(timeout_s=0)
         raise
     note = getattr(guard, "note_turn", None)  # both guards: a refused Claude login becomes a mark for the watcher (O-02)
     if note is not None:
@@ -764,12 +777,12 @@ class Router:
                 self.on_context(CONTEXT_MARKER)
         if self.time_awareness is not None and not slash:
             # Time, gap since the last message and what happened since, in front of the turn.
-            body = f"{self.time_awareness.note()}\n{body}"
+            body = _if_fits(f"{self.time_awareness.note()}\n{body}", body)
         if slash:
             # Skills otherwise date notes "00:00": the model has no clock of its own. The time
             # goes after the command, so the CLI still sees the leading "/" and the skill gets
             # it as part of its arguments.
-            body = f"{body} (local time: {time.strftime('%Y-%m-%d %H:%M %A')})"
+            body = _if_fits(f"{body} (local time: {time.strftime('%Y-%m-%d %H:%M %A')})", body)
         slash_commands = self.slash_commands if session is self.main else frozenset()
         try:
             result = guarded_send(session, body, self.guard, on_event, slash_commands)

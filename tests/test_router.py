@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import personal_agent.router as router_module
 from personal_agent.bridge import TurnResult
 from personal_agent.config import Config, ConfigError
 from personal_agent.quota import PROBE_AFTER_S, QuotaGuard, parse_reset, summarize
@@ -1117,3 +1118,29 @@ def test_time_note_goes_in_front_of_model_turns_but_not_plugin_commands(tmp_path
     clock[0] += 3600
     router.handle("!and now?")
     assert "1 h since the last message" in main.sent[-1] and "since then: 1 new mail (1 request)" in main.sent[-1]
+
+
+def test_time_additions_never_push_a_message_over_the_limit(tmp_path):
+    from personal_agent.bridge import MAX_PROMPT_CHARS
+    from personal_agent.timeaware import TimeAwareness
+
+    main = StubSession("main")
+    router = make_router(main, None)
+    router.time_awareness = TimeAwareness(tmp_path, "console", lambda: 1_700_000_000.0)
+    long_text = "x" * (MAX_PROMPT_CHARS - 5)
+    router.handle("!" + long_text)
+    assert main.sent[-1] == long_text
+    router.slash_commands = frozenset({"/core:daily-plan"})
+    long_command = "/core:daily-plan " + "x" * (MAX_PROMPT_CHARS - 20)
+    router.handle(long_command)
+    assert main.sent[-1] == long_command
+
+
+def test_a_shared_stop_is_read_again_after_a_read_error(tmp_path, monkeypatch):
+    SafetyLatch(tmp_path).trip("a hook ran")
+    latch = SafetyLatch(tmp_path)
+    real = router_module.read_private_json
+    monkeypatch.setattr(router_module, "read_private_json", lambda *a, **k: None)
+    assert latch.reason is None  # the read failed this time
+    monkeypatch.setattr(router_module, "read_private_json", real)
+    assert latch.reason == "stopped in another session: a hook ran"  # same file, same key
