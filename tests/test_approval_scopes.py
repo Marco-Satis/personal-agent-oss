@@ -73,6 +73,14 @@ def ask(broker, scope, name, tool_input):
     return broker.decide(name, tool_input, tool_use_id, scope=scope)
 
 
+def until_waiting(broker, count):
+    """Block until `count` prompts queue behind the open one."""
+    limit = time.monotonic() + 10
+    while broker._waiting != count:
+        assert time.monotonic() < limit, f"{broker._waiting} prompts wait, expected {count}"
+        time.sleep(0.01)
+
+
 def append(note=f"- 2026-10-18 (task {TASK}): restic supports append-only repositories", path=DOMAIN_FILE,
            old="## Notes\n"):
     return {"file_path": path, "old_string": old, "new_string": old + note + "\n"}
@@ -171,10 +179,10 @@ def test_one_prompt_at_a_time_main_first(broker):
     threads.append(threading.Thread(target=run, args=("second", second, "Edit",
                                                       append(f"- 2026-10-18 (task bbbbbb): b"))))
     threads[1].start()
-    time.sleep(0.3)  # the helper queues before the main request
+    until_waiting(broker, 1)  # the helper queues before the main request
     threads.append(threading.Thread(target=run, args=("main", None, "Write", {"file_path": "m.md", "content": "x"})))
     threads[2].start()
-    time.sleep(0.3)
+    until_waiting(broker, 2)
     gate.set()
     for t in threads:
         t.join(10)
@@ -182,7 +190,7 @@ def test_one_prompt_at_a_time_main_first(broker):
     assert [c.request.scope for c in calls] == ["task-aaaaaa", "main", "task-bbbbbb"]
     for earlier, later in zip(calls, calls[1:]):
         assert earlier.end <= later.start  # strictly one at a time
-    assert all(v.allow for v in results.values())
+    assert set(results) == {"first", "second", "main"} and all(v.allow for v in results.values())
 
 
 def test_waiting_caps_per_scope_and_total(broker, monkeypatch):
@@ -216,11 +224,7 @@ def test_waiting_caps_per_scope_and_total(broker, monkeypatch):
             threads.append(threading.Thread(target=run, args=(scope, "Edit", append(note), results)))
     for t in threads:
         t.start()
-    for _ in range(100):
-        if broker._waiting == 6:
-            break
-        time.sleep(0.02)
-    assert broker._waiting == 6
+    until_waiting(broker, 6)
     over_main = ask(broker, None, "Write", {"file_path": "x.md", "content": "x"})
     assert over_main.message == "too many pending approvals"  # per scope (3) and total (6)
     note = f"- 2026-10-18 (task {scopes[1].task_id}): late"
@@ -229,6 +233,7 @@ def test_waiting_caps_per_scope_and_total(broker, monkeypatch):
     gate.set()
     for t in [holder, *threads]:
         t.join(15)
+    assert len(results) == 7 and all(v.allow for v in results)  # the cap refused only the two extra ones
 
 
 def test_refusal_cap_is_per_scope(broker):
@@ -295,10 +300,11 @@ def test_end_turn_ends_a_pending_console_prompt(broker, monkeypatch):
     result = {}
     t = threading.Thread(target=lambda: result.update(v=ask(broker, scope, "Edit", append())))
     t.start()
-    for _ in range(100):
+    for _ in range(500):
         if any(line.startswith("[approval ·") for line in lines):
             break
-        time.sleep(0.02)
+        time.sleep(0.01)
+    assert any(line.startswith("[approval ·") for line in lines)  # shown, so end_turn ends an open prompt
     started = time.monotonic()
     scope.end_turn()  # e.g. the task was cancelled
     t.join(5)
