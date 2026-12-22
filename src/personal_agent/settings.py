@@ -6,23 +6,23 @@ stored here (EDITABLE); commands, paths, network, phone, access and models stay 
 
 Saving takes a lock, checks the revision (an older revision means someone saved in between:
 RevisionConflict, the app reloads) and validates the whole merged state with the same
-`Config.from_env` and `validate_for_serve` as the start of `serve`. Only a state that passes is
+`Config.from_env` and `check_serve` as the start of `serve`. Only a state that passes is
 written; the previous file is kept as `settings.json.last-good` and read when the main file is
-damaged. Nothing here ever holds a secret: credentials get their own file (L1-6).
+damaged. A saved change applies with the next start of `serve`. Nothing here ever holds a secret: credentials get their own file (L1-6).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import logging
 import os
 import re
-import threading
 from collections.abc import Mapping
 from pathlib import Path
 
 from . import proactive
-from .config import Config, ConfigError
+from .config import Config, ConfigError, state_dir_from
 from .statefiles import read_private_json, write_private_json
 
 log = logging.getLogger(__name__)
@@ -91,9 +91,22 @@ def _read(directory: Path, name: str) -> tuple[int, dict[str, str]] | None:
 
 
 def read_settings(state_dir: Path) -> tuple[int, dict[str, str]]:
-    """(revision, values) of settings.json, else of the last good copy, else (0, {})."""
+    """(revision, values) of settings.json, else of the last good copy, else (0, {}).
+
+    The last good copy is one save older than the lost file. Its revision is raised by two, so neither a page
+    that was loaded before the damage nor the next save can meet a number that was already given out.
+    """
     directory = settings_dir(state_dir)
-    return _read(directory, SETTINGS_FILE) or _read(directory, LAST_GOOD_FILE) or (0, {})
+    current = _read(directory, SETTINGS_FILE)
+    if current is not None:
+        return current
+    previous = _read(directory, LAST_GOOD_FILE)
+    if previous is None and not os.path.lexists(directory / SETTINGS_FILE):
+        return 0, {}  # nothing was ever saved
+    revision, values = previous or (0, {})
+    log.warning("%s is missing or unreadable: using %s", SETTINGS_FILE,
+                "the last good copy, the latest change is lost" if previous else "no saved settings")
+    return revision + 2, values
 
 
 def operator_keys(environ: Mapping[str, str] | None = None) -> frozenset[str]:
@@ -120,17 +133,47 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
 
     The state directory comes from the environment alone, so the settings file is always found.
     Saved settings that no longer pass (the environment changed since) are ignored with a warning:
-    a bad file never keeps the agent from starting.
+    a bad file never keeps the agent from starting. `settings_dropped` names the keys that were left
+    out, so the watcher can report it. The environment alone is only judged when the layers together
+    fail: it may be incomplete without them.
     """
-    base = Config.from_env(environ)
-    _, values = read_settings(base.state_dir)
+    environ = os.environ if environ is None else environ
+    _, values = read_settings(state_dir_from(environ))
     if not values:
-        return base
+        return Config.from_env(environ)
     try:
-        return Config.from_env(merged_environ(base.state_dir, environ))
+        config = Config.from_env(_layered(values, environ))
     except ConfigError as exc:
-        log.warning("saved settings ignored, they no longer pass: %s", exc)
-        return base
+        config = Config.from_env(environ)
+        # key names only: some checks quote the input, and a watcher round would repeat it every few minutes
+        reasons = [k for k in EDITABLE if k in values and k in str(exc)]
+        log.warning("saved settings ignored, they no longer pass: %s", ", ".join(reasons or sorted(values)))
+        return dataclasses.replace(config, settings_dropped=(*reasons, *sorted(set(values) - set(reasons))))
+    return _without_orphaned_brief(config, values, environ)
+
+
+def _without_orphaned_brief(config: Config, values: Mapping[str, str], environ: Mapping[str, str]) -> Config:
+    """`config` without a saved brief time whose notice channel the operator has removed since.
+
+    `serve` refuses a brief without a channel, and the app that could switch it off runs inside `serve`: without
+    this the service would restart in a loop. Only this one key is left out, and only when that is the whole
+    problem; every other refusal stays one.
+    """
+    if "PA_BRIEF_TIME" not in values or "PA_BRIEF_TIME" in operator_keys(environ):
+        return config
+    try:
+        config.check_serve()
+        return config
+    except ConfigError:
+        pass
+    try:
+        Config.from_env(environ).check_serve()
+        reduced = Config.from_env(_layered({k: v for k, v in values.items() if k != "PA_BRIEF_TIME"}, environ))
+        reduced.check_serve()
+    except ConfigError:
+        return config
+    log.warning("saved settings ignored, they no longer pass: PA_BRIEF_TIME (no channel for the brief)")
+    return dataclasses.replace(reduced, settings_dropped=("PA_BRIEF_TIME",))
 
 
 def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: int,
@@ -168,12 +211,14 @@ def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: 
                 merged[key] = value
         try:
             config = Config.from_env(_layered(merged, environ))
-            config.validate_for_serve()
+            config.check_serve()
         except ConfigError as exc:
             # name the keys, never echo a value (some checks quote the input, e.g. module names; review N10)
             names = [k for k in EDITABLE if k in str(exc)] or sorted(changes)
             raise SettingsError(f"{', '.join(names)}: the change does not pass the checks") from exc
-        if current is not None and not write_private_json(
+        if current is None:  # an unreadable file is kept for a look instead of being overwritten
+            read_private_json(directory, SETTINGS_FILE, MAX_FILE_BYTES, VERSION, set_aside=True)
+        if current_revision > 0 and not write_private_json(
                 directory, LAST_GOOD_FILE, {"version": VERSION, "revision": current_revision, "values": values}):
             raise SettingsError("the settings could not be saved")
         new_revision = current_revision + 1
@@ -183,39 +228,3 @@ def save_settings(state_dir: Path, changes: Mapping[str, str | None], revision: 
         return new_revision
     finally:
         os.close(fd)
-
-
-def needs_restart(keys: set[str] | frozenset[str]) -> bool:
-    return bool(set(keys) & RESTART_KEYS)
-
-
-class ConfigHolder:
-    """The current configuration for long-running loops; `reload()` after a saved change.
-
-    Loops that should follow a change at once (brief, rhythm, spend guard) read `get()` on every
-    tick. A reload that fails keeps the running configuration; the state directory never changes.
-    """
-
-    def __init__(self, config: Config, environ: Mapping[str, str] | None = None) -> None:
-        self._config = config
-        self._environ = environ
-        self._lock = threading.Lock()
-
-    def get(self) -> Config:
-        with self._lock:
-            return self._config
-
-    def reload(self) -> bool:
-        current = self.get()
-        try:
-            fresh = Config.from_env(merged_environ(current.state_dir, self._environ))
-            fresh.validate_for_serve()
-        except ConfigError as exc:
-            log.warning("settings reload refused, keeping the running configuration: %s", exc)
-            return False
-        if fresh.state_dir != current.state_dir:
-            log.warning("settings reload refused: the state directory may not change")
-            return False
-        with self._lock:
-            self._config = fresh
-        return True

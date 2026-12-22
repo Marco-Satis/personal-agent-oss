@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import ipaddress
+import logging
 import math
 import os
 import re
@@ -21,6 +22,8 @@ from .modules import parse_modules
 from .rhythm import parse_slot_time, parse_weekly
 from .mailsum import CLOUD_MODEL, DEFAULT_URL as DEFAULT_OLLAMA_URL, MODEL_NAME, loopback_url
 from .stt import parse_command as parse_stt_command
+
+log = logging.getLogger(__name__)
 
 
 class ConfigError(ValueError):
@@ -302,6 +305,20 @@ def _default_state_dir() -> Path:
     return Path(base) / "personal-agent"
 
 
+def _state_dir() -> Path:
+    return Path(_env("PA_STATE_DIR") or _default_state_dir()).expanduser()
+
+
+def state_dir_from(environ: Mapping[str, str] | None = None) -> Path:
+    """The state directory `environ` names, without checking anything else: the settings layer needs it to
+    find the saved settings before the whole configuration can be judged."""
+    token = _ENVIRON.set(environ)
+    try:
+        return _state_dir()
+    finally:
+        _ENVIRON.reset(token)
+
+
 # Pinned model id (Marco 14.11.2026, B7): an alias like "sonnet" silently moves to the next release.
 # Checked against the Claude models overview on 14.11.2026. PA_CLAUDE_MODEL still accepts an alias.
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
@@ -419,6 +436,9 @@ class Config:
     security_push: str = "auto"  # PA_SECURITY_PUSH: auto | on | off (browser web push for security notices, 2d)
     mail_summary_model: str | None = None  # PA_MAIL_SUMMARY_MODEL: local model that summarizes for "full"
     ollama_url: str = DEFAULT_OLLAMA_URL   # PA_OLLAMA_URL: loopback only, mail text never leaves the machine
+    # names of saved settings that settings.load_config left out because they no longer pass; never values.
+    # No variable of its own: the watcher and the system view report it.
+    settings_dropped: tuple[str, ...] = ()
 
     def route(self, kind: str) -> tuple[str, ...] | None:
         """The explicit PA_NOTIFY_<KIND> channels, or None for the default rule (notify.resolve_route)."""
@@ -461,7 +481,7 @@ class Config:
 
     @classmethod
     def _from_env(cls) -> "Config":
-        state_dir = Path(_env("PA_STATE_DIR") or _default_state_dir()).expanduser()
+        state_dir = _state_dir()
         status_dir = Path(_env("PA_STATUS_DIR") or state_dir / "sessions").expanduser()
         provider = (_env("PA_PROVIDER", "fake") or "fake").lower()
         if provider not in ("fake", "twilio"):
@@ -772,6 +792,14 @@ class Config:
         )
 
     def validate_for_serve(self) -> None:
+        """`check_serve` plus one log line about a combination that is allowed but does nothing."""
+        self.check_serve()
+        if self.waiting_escalate_min > 0 and self.waiting_escalate_min >= self.status_max_age_min:
+            log.warning("PA_WAITING_ESCALATE_MIN (%d) is not below PA_STATUS_MAX_AGE_MIN (%d): a waiting session is "
+                        "dropped as outdated before it can raise an alert", self.waiting_escalate_min,
+                        self.status_max_age_min)
+
+    def check_serve(self) -> None:
         """Checks that only matter when the HTTP server runs."""
         # Phone escalation is optional (Marco 15.11.2026, MB195 B): without PA_CALL_TO and PA_CALL_PIN
         # serve still starts, alerts still go to the notice channels, nobody is called.
