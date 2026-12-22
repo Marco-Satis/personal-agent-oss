@@ -185,6 +185,36 @@ def test_a_push_that_reached_no_channel_is_tried_again(config):
     assert len(notifier.sent) == 3
 
 
+def test_a_state_that_cannot_be_saved_does_not_repeat_the_push(config, monkeypatch):
+    import personal_agent.mailpoll as mailpoll_module
+
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    real = mailpoll_module.write_private_json
+    monkeypatch.setattr(mailpoll_module, "write_private_json", lambda *args, **kwargs: False)  # the disk is full
+    worker.answer = scan([rec(6, "Rechnung 12")], uidnext=7)
+    for _ in range(4):
+        step(clock, p)
+    assert len(notifier.sent) == 1
+    assert json.loads((config.state_dir / POLL_STATE).read_text())["inbox"]["work"]["uidnext"] == 6
+    monkeypatch.setattr(mailpoll_module, "write_private_json", real)  # room again: the next quiet check saves it
+    step(clock, p)
+    assert len(notifier.sent) == 1
+    assert json.loads((config.state_dir / POLL_STATE).read_text())["inbox"]["work"]["uidnext"] == 7
+
+
+def test_a_mail_that_arrives_during_the_check_is_pushed_once(config):
+    clock, worker, notifier = Clock(), Worker(scan([], uidnext=6)), Notifier()
+    p = poller(config, worker, notifier, clock)
+    step(clock, p)
+    worker.answer = scan([rec(6, "Rechnung 12"), rec(7, "Mahnung 13")], uidnext=7)  # 7 came after the status
+    step(clock, p)
+    worker.answer = scan([rec(6, "Rechnung 12"), rec(7, "Mahnung 13")], uidnext=8)
+    step(clock, p)
+    assert len(notifier.sent) == 1 and f"2 in {OWNER}" in notifier.sent[0][1]
+
+
 def test_mail_pushes_ask_for_the_strict_verdict(config):
     """Review C2-01 (17.12.2026): the mark moves on True, so the poller must ask send_now for the strict
     verdict that reads False when the route names a channel that is not ready or the rate limit dropped it."""
@@ -395,15 +425,17 @@ def test_a_check_that_pushed_leaves_one_observed_journal_line_and_a_quiet_one_no
     monkeypatch.delenv("PA_PROACTIVE", raising=False)
     clock, worker, notifier = Clock(), Worker(scan([rec(5, "Hallo")], uidnext=6)), Notifier()
     p = poller(config, worker, notifier, clock)
-    step(clock, p)  # first check: notes the inbox, saves the state
-    first = proactive.read_journal(config.state_dir)
-    assert [(e["rule"], e["decision"], e["reason"]) for e in first] == [("existing.mailpoll", "observed", "timer_ran")]
-    worker.answer = scan([rec(5, "Hallo"), rec(6, "Ihre Rechnung Oktober")], uidnext=7)
+    step(clock, p)  # first check: notes the inbox, saves the state, pushes nothing
+    worker.answer = scan([rec(5, "Hallo"), rec(6, "Newsletter", lst=True)], uidnext=7)
+    step(clock, p)  # new, but not important: the mark moves, no push
+    assert notifier.sent == [] and proactive.read_journal(config.state_dir) == []
+    worker.answer = scan([rec(5, "Hallo"), rec(7, "Ihre Rechnung Oktober")], uidnext=8)
     step(clock, p)  # a push
     assert len(notifier.sent) == 1
-    assert len(proactive.read_journal(config.state_dir)) == 2
+    lines = proactive.read_journal(config.state_dir)
+    assert [(e["rule"], e["decision"], e["reason"]) for e in lines] == [("existing.mailpoll", "observed", "timer_ran")]
     step(clock, p)  # nothing new: no push, no line
-    assert len(notifier.sent) == 1 and len(proactive.read_journal(config.state_dir)) == 2
+    assert len(notifier.sent) == 1 and len(proactive.read_journal(config.state_dir)) == 1
     journal = (config.state_dir / "proactive.jsonl").read_text()
     assert "Rechnung" not in journal and "Hallo" not in journal  # only rule, decision and a safe key
 
