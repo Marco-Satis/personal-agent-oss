@@ -1,8 +1,15 @@
 """MB630 (Nachtrag): an instance can move to another server by backup and restore (net cup now, an own server later).
 
 Instance A is filled, packed with `backup.py`, unpacked into a NEW folder and started there as instance "moved" with
-another port, origin and state folder. What travels in the state folder is checked; what lives outside it is
-listed in `OUTSIDE_THE_STATE` (the steps for the person, see the guide).
+another port, origin and state folder. What travels in the state folder is checked. Not in the archive, and so a
+step of the person who moves the instance (see the guide):
+
+- the environment file (PA_STATE_DIR, ports, PA_WEB_ORIGIN, PA_API_TOKEN, PA_NTFY_*, access path),
+- the mail worker: /etc/personal-agent/pa_mail.json, send-code, worker state, socket, units, system user,
+- the Claude Code login (state/claude-config is skipped on purpose),
+- the system user, the service units, the backup and watch timers or cron,
+- the tailscale node or proxy for the new hostname, its certificate,
+- the ntfy topic and its token.
 """
 
 import os
@@ -22,17 +29,6 @@ from personal_agent.audit import read_audit  # noqa: E402
 from personal_agent.backup import backup_dir, create_backup, extract_backup, list_backups, verify_backup  # noqa: E402
 from personal_agent.settings import read_settings  # noqa: E402
 from personal_agent.web.auth import Accounts, totp_code, totp_step  # noqa: E402
-
-# Everything the moved instance needs that is NOT in the archive (the steps of the move, in the guide).
-OUTSIDE_THE_STATE = (
-    "environment file (PA_STATE_DIR, ports, PA_WEB_ORIGIN, PA_API_TOKEN, PA_NTFY_*, access path)",
-    "mail worker: /etc/personal-agent/pa_mail.json, send-code, worker state, socket, units, system user",
-    "Claude Code login (state/claude-config is skipped on purpose)",
-    "system user, service units, backup and watch timers or cron",
-    "tailscale node or proxy for the new hostname, certificate",
-    "ntfy topic and its token",
-)
-
 
 @pytest.fixture
 def moved(tmp_path):
@@ -119,13 +115,7 @@ def test_no_file_in_the_state_names_the_old_instance(moved):
             scanned += 1
             hits += [f"{path.relative_to(b.state)}: {label}" for label, needle in needles.items() if needle in data]
     assert scanned >= 8, "the scan would be empty"
-    if hits:
-        pytest.xfail("Befund U1: Zustand nennt die alte Instanz: " + "; ".join(sorted(set(hits))))
-
-
-def test_what_lives_outside_the_state_is_listed():
-    """The list above is the checklist of the move; it stays in the guide (`Umzug auf einen eigenen Server`)."""
-    assert len(OUTSIDE_THE_STATE) == 6 and all(item for item in OUTSIDE_THE_STATE)
+    assert sorted(set(hits)) == []
 
 
 # --- U8: `backup restore --to` ----------------------------------------------------------------------------------
@@ -174,7 +164,7 @@ def test_restore_into_a_new_folder_and_the_cli_output_names_no_content(moved, tm
     assert done.returncode == 0, done.stderr
     assert "files restored into" in done.stdout and "PA_STATE_DIR" in done.stdout
     assert "anna" not in done.stdout + done.stderr  # never a content line
-    assert (target / "accounts.json").exists() or any(target.iterdir())
+    assert Accounts(target).get("anna") is not None and (target / "web" / "users.json").is_file()
 
 
 def test_restore_refuses_a_target_with_content_and_overwrites_nothing(moved, tmp_path):
