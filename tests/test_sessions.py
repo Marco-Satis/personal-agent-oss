@@ -203,6 +203,28 @@ def test_read_agent_sessions_timeout_kills_the_process(tmp_path):
         os.kill(start["pid"], 0)
 
 
+def test_read_agent_sessions_timeout_ends_the_grandchildren_too(tmp_path):
+    """A helper that keeps the output open must not outlive the call, holding memory and the pipe."""
+    pid_file = tmp_path / "grandchild.pid"
+    wrapper = tmp_path / "claude"
+    wrapper.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {shlex.quote(str(pid_file))}\nwait\n")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+    views, problem = read_agent_sessions(str(wrapper), timeout_s=1.0)
+    assert views == [] and problem == "claude agents did not answer within 1 s"
+    pid = int(pid_file.read_text())
+
+    def gone():
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"  # dead, not yet reaped
+        except OSError:
+            return True
+
+    end = time.monotonic() + 5
+    while not gone() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert gone()
+
+
 def test_read_agent_sessions_minimal_environment(tmp_path):
     wrapper, log = fake_bin(tmp_path)
     seen = {}
@@ -377,6 +399,32 @@ def test_hook_maps_stop_failure_to_error(tmp_path, hook):
     assert not (tmp_path / "sess-1.json").exists()
 
 
+def test_hook_ends_waiting_when_the_allowed_tool_has_run(tmp_path):
+    """No PreToolUse follows a granted permission: its tool had started already."""
+    run_hook(REPO_HOOK, tmp_path, "PreToolUse")
+    run_hook(REPO_HOOK, tmp_path, "Notification", message="Claude needs your permission", notification_type="permission_prompt")
+    assert json.loads((tmp_path / "sess-1.json").read_text())["state"] == "waiting"
+    run_hook(REPO_HOOK, tmp_path, "PostToolUse")
+    record = json.loads((tmp_path / "sess-1.json").read_text())
+    assert (record["state"], record["summary"]) == ("working", "")
+
+
+@pytest.mark.parametrize("kind", ["permission_prompt", "idle_prompt", "elicitation_dialog", "something_new", None, ["x"]])
+def test_hook_counts_a_notification_as_waiting(tmp_path, kind):
+    run_hook(REPO_HOOK, tmp_path, "Stop")
+    run_hook(REPO_HOOK, tmp_path, "Notification", message="look here", notification_type=kind)
+    record = json.loads((tmp_path / "sess-1.json").read_text())
+    assert (record["state"], record["summary"]) == ("waiting", "look here")
+
+
+@pytest.mark.parametrize("kind", ["auth_success", "elicitation_complete", "agent_completed", "quota_auto_resume_fired"])
+def test_hook_leaves_the_state_alone_for_a_notification_that_only_informs(tmp_path, kind):
+    run_hook(REPO_HOOK, tmp_path, "UserPromptSubmit")
+    before = (tmp_path / "sess-1.json").read_text()
+    run_hook(REPO_HOOK, tmp_path, "Notification", message="signed in", notification_type=kind)
+    assert (tmp_path / "sess-1.json").read_text() == before
+
+
 # --- hooks snippet --------------------------------------------------------------------------
 
 
@@ -402,7 +450,8 @@ def test_hooks_snippet_prints_json_and_touches_no_file(home, capsys):
     captured = capsys.readouterr()
     snippet = json.loads(captured.out)
     assert tuple(snippet) == HOOK_EVENTS
-    assert set(snippet) == {"UserPromptSubmit", "PreToolUse", "Notification", "Stop", "StopFailure", "SessionEnd"}
+    assert set(snippet) == {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "StopFailure",
+                            "SessionEnd"}
     commands = {entry[0]["hooks"][0]["command"] for entry in snippet.values()}
     assert len(commands) == 1
     [command] = commands

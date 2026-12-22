@@ -5,9 +5,10 @@ Writes one small JSON file per session into the status directory
 (PA_STATUS_DIR, default ~/.local/state/personal-agent/sessions). The agent only
 reads these files. The hook never blocks Claude Code: it always exits 0.
 
-Register it for the events UserPromptSubmit, PreToolUse, Notification, Stop,
-StopFailure (a turn ended by an API error) and SessionEnd. `personal-agent hooks
-snippet` prints the settings snippet; it never edits a settings file itself.
+Register it for the events UserPromptSubmit, PreToolUse, PostToolUse (ends
+"waiting" once a permission was granted), Notification, Stop, StopFailure (a turn
+ended by an API error) and SessionEnd. `personal-agent hooks snippet` prints the
+settings snippet; it never edits a settings file itself.
 
 Standard library only and no package imports, so it runs with `python3 -I -S`.
 A copy ships inside the package (personal_agent/claude_status_hook.py); both
@@ -24,10 +25,17 @@ from pathlib import Path
 STATE_BY_EVENT = {
     "UserPromptSubmit": "working",
     "PreToolUse": "working",
+    "PostToolUse": "working",
     "Notification": "waiting",
     "Stop": "idle",
     "StopFailure": "error",
 }
+# Notifications that only inform: nobody has to act, so the state stays as it is. Every other type, also an unknown
+# one or none at all (older Claude Code), counts as waiting.
+INFO_NOTIFICATIONS = frozenset({
+    "auth_success", "auth_storage_failure", "elicitation_complete", "elicitation_response", "agent_completed",
+    "quota_auto_resume_fired", "plugin_notification",
+})
 ERROR_SUMMARY = "the turn ended with an API error"
 
 
@@ -52,6 +60,8 @@ def main() -> None:
         return
     state = STATE_BY_EVENT.get(event)
     if state is None:
+        return
+    if event == "Notification" and str(data.get("notification_type")) in INFO_NOTIFICATIONS:
         return
 
     now = time.time()

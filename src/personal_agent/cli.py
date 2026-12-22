@@ -472,7 +472,7 @@ def _start_tasks(config: Config, args: argparse.Namespace, console: object, brok
     return (coordinator if owner else None), notifier, service
 
 
-HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "Notification", "Stop", "StopFailure", "SessionEnd")
+HOOK_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd")
 
 
 def _hook_default_status_dir() -> Path:
