@@ -584,6 +584,15 @@ def test_an_alive_file_from_an_older_build_without_ticks_is_no_trouble(tmp_path)
     assert keys(config) == []
 
 
+def test_an_alive_time_beyond_every_date_counts_as_no_mark(tmp_path):
+    config = make_config(tmp_path)
+    healthy(tmp_path, config)
+    alive = config.state_dir / "run" / watch.ALIVE_FILE
+    alive.write_text(json.dumps({**json.loads(alive.read_text()), "time": 10**400}))
+    assert read_alive(config.state_dir) is None
+    assert keys(config)
+
+
 @pytest.mark.parametrize("ticks", [
     "text", ["a"], 7, None,  # the whole entry is not a table
     {"Bad Name": {"time": 1, "every": 30}},  # a name outside the fixed pattern never reaches the message

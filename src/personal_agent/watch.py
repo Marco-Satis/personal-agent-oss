@@ -233,7 +233,8 @@ def beat(state_dir: Path, *, now: float | None = None) -> bool:
 
 def read_alive(state_dir: Path) -> dict | None:
     data = read_private_json(Path(state_dir) / "run", ALIVE_FILE, 4096, VERSION)
-    return data if data is not None and isinstance(data.get("time"), int) else None
+    # _stamp: a broken number (an integer beyond every date) reads as no mark; the arithmetic on it would raise.
+    return data if data is not None and isinstance(data.get("time"), int) and _stamp(data["time"]) else None
 
 
 def _loopback(host: str) -> str:

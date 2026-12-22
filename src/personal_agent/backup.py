@@ -631,13 +631,18 @@ def record_created(target_dir: Path, archive: str, ok: bool, unreadable: int, pr
     return write_private_json(Path(target_dir), CREATED_FILE, data)
 
 
+def _timed(data: object) -> bool:
+    """A record with a usable time; a broken number beyond every float would raise in the watcher's arithmetic."""
+    return isinstance(data, dict) and isinstance(data.get("time"), int) and 0 < data["time"] < 2**53
+
+
 def read_created(target_dir: Path) -> dict | None:
     """The last recorded backup run, or None."""
     try:
         data = json.loads((Path(target_dir) / CREATED_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and isinstance(data.get("time"), int) else None
+    return data if _timed(data) else None
 
 
 def read_probe(target_dir: Path) -> dict | None:
@@ -646,7 +651,7 @@ def read_probe(target_dir: Path) -> dict | None:
         data = json.loads((Path(target_dir) / PROBE_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and isinstance(data.get("time"), int) else None
+    return data if _timed(data) else None
 
 
 __all__ = ["BackupError", "BackupResult", "ProbeResult", "VerifyResult", "archive_time", "backup_dir",

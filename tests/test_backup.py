@@ -298,7 +298,7 @@ def test_cli_restore_with_vault_to(tmp_path, monkeypatch, capsys):
 import json  # noqa: E402
 import sqlite3  # noqa: E402
 
-from personal_agent.backup import probe_backup, read_probe, record_probe  # noqa: E402
+from personal_agent.backup import probe_backup, read_created, read_probe, record_probe  # noqa: E402
 
 
 def _state_with_db(state):
@@ -369,6 +369,12 @@ def test_probe_record_is_private_and_readable(tmp_path):
     assert stat.S_IMODE(os.stat(tmp_path / "probe.json").st_mode) == 0o600
     (tmp_path / "probe.json").write_text("{broken")
     assert read_probe(tmp_path) is None
+
+
+@pytest.mark.parametrize("name, reader", [("probe.json", read_probe), ("created.json", read_created)])
+def test_a_record_with_a_time_beyond_every_date_is_ignored(tmp_path, name, reader):
+    (tmp_path / name).write_text('{"version": 1, "time": %d, "ok": true}' % 10**400)
+    assert reader(tmp_path) is None
 
 
 def test_probe_record_is_flushed_and_leaves_no_fixed_temp_file(tmp_path, monkeypatch):
