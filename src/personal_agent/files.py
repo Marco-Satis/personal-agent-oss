@@ -257,10 +257,10 @@ def setup_root_dir(home: Path) -> Path:
     """
     path = default_root_path(home)
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
         os.mkdir(path, 0o750)
-        return path
+    except FileExistsError:  # there already, or another first request was faster
+        pass
+    info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode):
         raise RootError("the root place is a symlink or not a directory")
     return path

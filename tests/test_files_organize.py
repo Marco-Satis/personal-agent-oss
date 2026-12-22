@@ -609,20 +609,108 @@ def test_undo_of_a_move_needs_the_old_folder_to_be_the_same(svc, rec, org, tree)
     assert os.path.isfile(os.path.join(base, "Leer", "q1.txt")) and os.listdir(os.path.join(base, "Berichte")) == []
 
 
-def test_undo_of_a_move_whose_old_folder_is_not_in_the_catalog_changes_nothing(svc, rec, org, tree):
+def _forget_folder(svc, name_id):
+    with svc.catalog._db() as conn:                         # the old folder vanishes from the catalog, not from the disk
+        conn.execute("DELETE FROM files WHERE id=?", (name_id,))
+
+
+def test_undo_of_a_move_reads_the_tree_again_when_the_old_folder_is_not_in_the_catalog(svc, rec, org, tree):
+    item, folder = find(svc, rec, "Berichte/q1.txt"), find(svc, rec, "Leer")
+    out = org.move(rec, item["id"], folder["id"], item["etag"], "marco")
+    _forget_folder(svc, find(svc, rec, "Berichte")["id"])
+    org.undo(rec, out["seq"], "marco")
+    assert os.path.isfile(os.path.join(rec.root.path, "Berichte", "q1.txt"))
+    assert find(svc, rec, "Berichte/q1.txt")["id"] == item["id"]
+    consistent(svc, rec)
+
+
+def test_undo_of_a_move_changes_nothing_when_the_old_folder_stays_unknown(svc, rec, org, tree, monkeypatch):
     item, folder = find(svc, rec, "Berichte/q1.txt"), find(svc, rec, "Leer")
     out = org.move(rec, item["id"], folder["id"], item["etag"], "marco")
     base = rec.root.path
-    with svc.catalog._db() as conn:                         # the old folder vanishes from the catalog (review B7)
-        conn.execute("DELETE FROM files WHERE id=?", (find(svc, rec, "Berichte")["id"],))
+    _forget_folder(svc, find(svc, rec, "Berichte")["id"])
     renames = []
     real = files.rename_entry
-    files_rename = lambda *a, **k: (renames.append(a), real(*a, **k))[1]  # noqa: E731
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(files, "rename_entry", files_rename)
-        with pytest.raises(files.StaleError):
-            org.undo(rec, out["seq"], "marco")
+    monkeypatch.setattr(files, "rename_entry", lambda *a, **k: (renames.append(a), real(*a, **k))[1])
+
+    def no_scan(*a, **k):
+        raise files.OpError("busy")
+
+    monkeypatch.setattr(svc, "_scan", no_scan)
+    with pytest.raises(files.StaleError):
+        org.undo(rec, out["seq"], "marco")
     assert renames == [] and os.path.isfile(os.path.join(base, "Leer", "q1.txt"))   # nothing was moved on disk
+
+
+def _sweep_during_rename(svc, rec, monkeypatch, *paths):
+    """Another process scans in the moment the entry is at neither place: the rows of `paths` go."""
+    ids = [find(svc, rec, p)["id"] for p in paths]
+    real = files.rename_entry
+
+    def rename(*args, **kwargs):
+        done = real(*args, **kwargs)
+        with svc.catalog._db() as conn:
+            for fid in ids:
+                conn.execute("DELETE FROM files WHERE id=?", (fid,))
+        return done
+
+    monkeypatch.setattr(files, "rename_entry", rename)
+
+
+@pytest.mark.parametrize("swept", [("Berichte", "Berichte/q1.txt", "Berichte/Alt", "Berichte/Alt/old.txt"),
+                                   ("Berichte/q1.txt", "Berichte/Alt", "Berichte/Alt/old.txt")])
+def test_a_scan_in_the_middle_of_a_move_costs_no_ids_and_no_labels(svc, rec, org, tree, monkeypatch, swept):
+    folder, deep = find(svc, rec, "Berichte"), find(svc, rec, "Berichte/Alt/old.txt")
+    svc.set_labels(rec, folder["id"], ["ordner"])
+    svc.set_labels(rec, deep["id"], ["wichtig"])
+    leer, etag = find(svc, rec, "Leer"), find(svc, rec, "Berichte")["etag"]
+    with monkeypatch.context() as mp:
+        _sweep_during_rename(svc, rec, mp, *swept)
+        out = org.move(rec, folder["id"], leer["id"], etag, "marco")
+    assert out["id"] == folder["id"] and out["journaled"]
+    for path, old, label in (("Leer/Berichte", folder, "ordner"), ("Leer/Berichte/Alt/old.txt", deep, "wichtig")):
+        now = find(svc, rec, path)
+        assert (now["id"], now["labels"]) == (old["id"], [label])
+    consistent(svc, rec)
+    with monkeypatch.context() as mp:
+        _sweep_during_rename(svc, rec, mp, "Leer/Berichte", "Leer/Berichte/Alt", "Leer/Berichte/Alt/old.txt")
+        org.undo(rec, out["seq"], "marco")
+    assert find(svc, rec, "Berichte/Alt/old.txt")["labels"] == ["wichtig"]
+    consistent(svc, rec)
+
+
+def test_rows_found_again_under_new_ids_give_way_to_the_old_ones(svc, rec, org, tree, monkeypatch):
+    item, leer = find(svc, rec, "a.txt"), find(svc, rec, "Leer")
+    svc.set_labels(rec, item["id"], ["wichtig"])
+    real = files.rename_entry
+
+    def rename(*args, **kwargs):
+        done = real(*args, **kwargs)
+        with svc.catalog._db() as conn:
+            conn.execute("DELETE FROM files WHERE id=?", (item["id"],))
+        svc._scan(rec)                                      # the other process finds the file at its new place
+        return done
+
+    monkeypatch.setattr(files, "rename_entry", rename)
+    out = org.move(rec, item["id"], leer["id"], find(svc, rec, "a.txt")["etag"], "marco")
+    assert out["id"] == item["id"] and find(svc, rec, "Leer/a.txt")["labels"] == ["wichtig"]
+    consistent(svc, rec)
+
+
+def test_a_catalog_that_cannot_follow_a_move_keeps_id_and_labels(svc, rec, org, tree, monkeypatch):
+    item, leer = find(svc, rec, "a.txt"), find(svc, rec, "Leer")
+    svc.set_labels(rec, item["id"], ["wichtig"])
+
+    def busy(*args, **kwargs):
+        raise files.OpError("the catalog is busy")
+
+    monkeypatch.setattr(svc.catalog, "relocate", busy)
+    out = org.move(rec, item["id"], leer["id"], find(svc, rec, "a.txt")["etag"], "marco")
+    now = find(svc, rec, "Leer/a.txt")
+    assert (now["id"], now["labels"]) == (item["id"], ["wichtig"])
+    org.undo(rec, out["seq"], "marco")
+    now = find(svc, rec, "a.txt")
+    assert (now["id"], now["labels"]) == (item["id"], ["wichtig"])
 
 
 def test_copy_and_folder_changes_are_undone_into_the_trash_not_deleted(svc, rec, org, tree):

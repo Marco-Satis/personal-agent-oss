@@ -73,7 +73,26 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE UNIQUE INDEX IF NOT EXISTS files_place ON files (root, parent, name);
 CREATE UNIQUE INDEX IF NOT EXISTS files_inode ON files (root, dev, ino);
 CREATE INDEX IF NOT EXISTS files_fold ON files (root, fold);
+CREATE TABLE IF NOT EXISTS trashed (
+    root TEXT NOT NULL,
+    nr INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    parent TEXT NOT NULL,
+    name TEXT NOT NULL,
+    fold TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    PRIMARY KEY (root, nr, pos)
+);
 """
+COLUMNS = "id, parent, name, fold, kind, dev, ino, size, mtime, mime, hash, labels"   # what `files` and `trashed` share
 
 
 def new_id() -> str:
@@ -94,7 +113,7 @@ class RootRecord:
 class ScanResult:
     entries: int          # entries looked at
     complete: bool        # the whole tree (or folder) was read and the sweep ran
-    limited: str          # "", "entries", "time" or "dir" (a folder had more than MAX_DIR_ENTRIES)
+    limited: str          # "", "entries", "time", "dir" (more than MAX_DIR_ENTRIES in a folder) or "unreadable"
 
 
 def clean_labels(raw: object) -> list[str]:
@@ -205,6 +224,7 @@ class Catalog:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute("DELETE FROM files")
+                conn.execute("DELETE FROM trashed")
                 for key, value in (("root_path", root.path), ("root_dev", str(root.dev)), ("root_ino", str(root.ino)),
                                    ("root_id", record.root_id), ("idkey", record.key.hex()), ("gen", "0"),
                                    ("scan_complete", "0"), ("scan_at", "0")):
@@ -287,7 +307,8 @@ class Catalog:
         of it would need a two-phase scan; until then a search rescan can make other writers wait (audit F-15).
 
         A complete full scan removes rows that were not seen. A folder refresh removes the missing
-        children of that folder. A partial scan removes nothing. RootError when the root changed.
+        children of that folder. A partial scan removes nothing; a folder that is there but could not be
+        read makes the scan partial. RootError when the root changed.
         """
         deadline = self.clock() + self.budget_s
         count, complete, limited = 0, True, ""
@@ -308,6 +329,9 @@ class Catalog:
                         break
                     try:
                         entries, truncated = files.read_dir(rec.root, parts, rec.key)
+                    except files.Unreadable:  # still there: its rows (ids, labels) must survive this scan
+                        complete, limited = False, limited or "unreadable"
+                        continue
                     except NotFound:
                         continue  # vanished or locked: its rows go in the final sweep
                     if truncated:
@@ -374,29 +398,93 @@ class Catalog:
 
     # --- changes made by the app itself (D3): rows are updated in place so the ids stay ---
 
-    def relocate(self, rec: RootRecord, fid: str, parent: str, name: str) -> None:
-        """The entry now lives at (parent, name): same id, same inode. Stale rows at that place go."""
+    def subtree_rows(self, rec: RootRecord, fid: str) -> list[dict]:
+        """The rows of an entry and of everything below it, the entry first and parents before children."""
+        with self._db() as conn:
+            rows = conn.execute(
+                "WITH RECURSIVE sub(id, d) AS (SELECT id, 0 FROM files WHERE id=? AND root=? "
+                "UNION ALL SELECT f.id, sub.d + 1 FROM files f JOIN sub ON f.parent = sub.id WHERE sub.d < 40) "
+                "SELECT files.* FROM files JOIN sub ON files.id = sub.id ORDER BY sub.d", (fid, rec.root_id)).fetchall()
+        return [dict(r) for r in rows]
+
+    def _put_back(self, conn: sqlite3.Connection, root_id: str, rows: Sequence, parent: str, name: str) -> None:
+        """Insert those of `rows` (from subtree_rows) that are gone, with their old ids and labels.
+
+        The first one belongs at (parent, name). An entry that was found meanwhile under a new id gives
+        way to its old one; a place that another entry took stays with that entry.
+        """
+        gen = int(self._meta(conn, "gen", "0") or 0)
+        there: set[str] = set()
+        for pos, row in enumerate(rows):
+            if conn.execute("SELECT 1 FROM files WHERE id=? AND root=?", (row["id"], root_id)).fetchone() is None:
+                place = (parent, name, files.fold(name)) if pos == 0 else (row["parent"], row["name"], row["fold"])
+                if pos and place[0] not in there:
+                    continue
+                self._drop(conn, root_id, "dev=? AND ino=?", (row["dev"], row["ino"]))
+                made = conn.execute(
+                    f"INSERT OR IGNORE INTO files (root, seen, {COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (root_id, gen, row["id"], *place, row["kind"], row["dev"], row["ino"], row["size"], row["mtime"],
+                     row["mime"], row["hash"], row["labels"]))
+                if not made.rowcount:
+                    continue
+            there.add(row["id"])
+
+    def relocate(self, rec: RootRecord, fid: str, parent: str, name: str, rows: Sequence = ()) -> None:
+        """The entry now lives at (parent, name): same id, same inode. Stale rows at that place go.
+
+        `rows` is what subtree_rows gave before the change on the disk: a scan of another process that ran
+        in between saw the entry at neither place and swept its rows, so the missing ones come back.
+        """
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._drop(conn, rec.root_id, "parent=? AND name=? AND id!=?", (parent, name, fid))
                 conn.execute("UPDATE files SET parent=?, name=?, fold=? WHERE id=? AND root=?",
                              (parent, name, files.fold(name), fid, rec.root_id))
+                self._put_back(conn, rec.root_id, rows, parent, name)
                 conn.execute("COMMIT")
             except BaseException:
                 self._rollback(conn)
                 raise
 
-    def forget(self, rec: RootRecord, fid: str) -> None:
-        """The entry (and everything below it) left the visible tree, for example into the trash: drop its rows."""
+    def stash(self, rec: RootRecord, fid: str, nr: int, rows: Sequence) -> None:
+        """The entry (and everything below it) went into the trash as number `nr`: its rows leave the visible
+        tree and wait in `trashed`, so ids and labels are still there when it is restored."""
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute("DELETE FROM trashed WHERE root=? AND nr=?", (rec.root_id, nr))
+                conn.executemany(
+                    f"INSERT INTO trashed (root, nr, pos, {COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(rec.root_id, nr, pos, *(row[c] for c in COLUMNS.split(", "))) for pos, row in enumerate(rows)])
                 self._drop(conn, rec.root_id, "id=?", (fid,))
                 conn.execute("COMMIT")
             except BaseException:
                 self._rollback(conn)
                 raise
+
+    def unstash(self, rec: RootRecord, nr: int, info: os.stat_result, parent: str, name: str) -> None:
+        """Trash entry `nr` is back at (parent, name): put its rows back, if they belong to this very inode."""
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute("SELECT * FROM trashed WHERE root=? AND nr=? ORDER BY pos",
+                                    (rec.root_id, nr)).fetchall()
+                if rows and (rows[0]["dev"], rows[0]["ino"]) == (info.st_dev, info.st_ino):
+                    self._drop(conn, rec.root_id, "parent=? AND name=? AND id!=?", (parent, name, rows[0]["id"]))
+                    self._put_back(conn, rec.root_id, rows, parent, name)
+                conn.execute("DELETE FROM trashed WHERE root=? AND nr=?", (rec.root_id, nr))
+                conn.execute("COMMIT")
+            except BaseException:
+                self._rollback(conn)
+                raise
+
+    def prune_trashed(self, rec: RootRecord, keep: Sequence[int]) -> None:
+        """Forget the rows of trash entries that no longer exist (deleted for good); `keep` are the numbers left."""
+        with self._db() as conn:
+            known = [r["nr"] for r in conn.execute("SELECT DISTINCT nr FROM trashed WHERE root=?", (rec.root_id,))]
+            for nr in set(known) - set(keep):
+                conn.execute("DELETE FROM trashed WHERE root=? AND nr=?", (rec.root_id, nr))
 
     def add_entry(self, rec: RootRecord, parent: str, name: str, info: os.stat_result) -> str:
         """Register a file or folder the app just created; returns its catalog id."""
@@ -460,6 +548,7 @@ class FileService:
         self.catalog = Catalog(state_dir, clock=clock, wall=wall, max_entries=max_entries, budget_s=budget_s)
         self.wall, self.rescan_after_s = wall, rescan_after_s
         self._lock = threading.Lock()
+        self._fault = ""            # why the root is refused, as last logged
 
     # --- the root ---
 
@@ -493,16 +582,21 @@ class FileService:
         """The registered root for the configured path, or None.
 
         When the catalog has none (deleted, or the operator set the path in the environment), the
-        path is validated now and registered; a path that fails validation gives None.
+        path is validated now and registered; a path that fails validation gives None, and the reason
+        (a fixed text without a path) goes to the log once.
         """
         if not value:
             return None
         try:
             rec = self.catalog.get_root()
-            if rec is not None and rec.root.path == os.path.realpath(os.path.abspath(value)):
-                return rec
-            return self.catalog.set_root(self.validate_root(value))
-        except RootError:
+            if rec is None or rec.root.path != os.path.realpath(os.path.abspath(value)):
+                rec = self.catalog.set_root(self.validate_root(value))
+            self._fault = ""
+            return rec
+        except RootError as exc:
+            if str(exc) != self._fault:
+                self._fault = str(exc)
+                log.warning("the file area is not available: %s", exc)
             return None
 
     @staticmethod

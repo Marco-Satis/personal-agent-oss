@@ -73,6 +73,11 @@ def index_items(rec):
         return filetrash.Store(rec.root, journal).items()
 
 
+def kept_rows(svc):
+    with svc.catalog._db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM trashed").fetchone()[0]
+
+
 def sha_tree(path):
     """(relative name, sha256 or link target) of everything below `path`, for before/after comparisons."""
     out = []
@@ -139,6 +144,41 @@ def test_restore_puts_a_file_back_under_its_old_name_and_content(svc, rec, org, 
     consistent(svc, rec)
     ops = [e["op"] for e in org.journal(rec)]
     assert ops[:2] == ["restore", "trash"]
+
+
+@pytest.mark.parametrize("scan_between", [False, True])
+def test_ids_and_labels_survive_the_trash(svc, rec, org, tree, scan_between):
+    paths = ("a.txt", "Berichte", "Berichte/Alt/old.txt")
+    before = {}
+    for i, path in enumerate(paths):
+        before[path] = find(svc, rec, path)["id"]
+        svc.set_labels(rec, before[path], [f"marke{i}"])
+    numbers = []
+    for path in ("a.txt", "Berichte"):
+        item = find(svc, rec, path)
+        numbers.append(org.trash(rec, item["id"], item["etag"], "marco")["nr"])
+    assert svc.search(rec, label="marke2")["entries"] == []          # out of sight while it is in the trash
+    if scan_between:
+        svc.scan(rec)
+    for number in numbers:
+        org.restore(rec, number, "marco")
+    for i, path in enumerate(paths):
+        now = find(svc, rec, path)
+        assert (now["id"], now["labels"]) == (before[path], [f"marke{i}"])
+        assert [e["id"] for e in svc.search(rec, label=f"marke{i}")["entries"]] == [before[path]]
+    consistent(svc, rec)
+    assert kept_rows(svc) == 0
+
+
+def test_labels_of_a_trashed_entry_are_gone_once_it_is_deleted_for_good(svc, rec, org, tree):
+    for path in ("a.txt", "Berichte"):
+        item = find(svc, rec, path)
+        org.trash(rec, item["id"], item["etag"], "marco")
+    assert kept_rows(svc) == 5
+    org.purge(rec, 1, "marco")
+    assert kept_rows(svc) == 4
+    org.empty_trash(rec, "marco")
+    assert kept_rows(svc) == 0
 
 
 def test_restore_follows_a_renamed_or_moved_origin_folder(svc, rec, org, tree):

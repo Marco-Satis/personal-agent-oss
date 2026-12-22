@@ -350,6 +350,26 @@ def test_a_complete_scan_removes_vanished_entries_and_their_subtree(svc, rec):
         assert [r["name"] for r in conn.execute("SELECT name FROM files")] == ["Ben.txt"]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_folder_that_cannot_be_read_for_a_moment_keeps_its_ids_and_labels(svc, rec):
+    put(rec, "a/b/deep.txt")
+    svc.scan(rec)
+    folder = by_name(svc.list_dir(rec, ""), "a")
+    sub = by_name(svc.list_dir(rec, folder["id"]), "b")
+    deep = by_name(svc.list_dir(rec, sub["id"]), "deep.txt")
+    svc.set_labels(rec, deep["id"], ["wichtig"])
+    path = os.path.join(rec.root.path, "a", "b")
+    os.chmod(path, 0)
+    try:
+        result = svc.scan(rec)
+        assert (result.complete, result.limited) == (False, "unreadable")
+    finally:
+        os.chmod(path, 0o700)
+    assert svc.scan(rec).complete is True
+    again = by_name(svc.list_dir(rec, sub["id"]), "deep.txt")
+    assert (again["id"], again["labels"]) == (deep["id"], ["wichtig"])
+
+
 def test_a_huge_folder_is_cut_and_says_so(svc, rec, monkeypatch):
     monkeypatch.setattr(files, "MAX_DIR_ENTRIES", 5)
     for i in range(8):
@@ -504,6 +524,17 @@ def test_active_ignores_unvalidated_paths(svc, home):
 
 
 # --- the core stays free of the catalog's imports ----------------------------------------------
+
+
+def test_a_refused_root_is_named_in_the_log_once_and_without_a_path(svc, rec, tmp_path, caplog):
+    bad = str(tmp_path / "elsewhere" / "private-name")
+    with caplog.at_level("WARNING"):
+        assert svc.active(bad) is None and svc.active(bad) is None
+        lines = [r.getMessage() for r in caplog.records if "file area" in r.getMessage()]
+        assert len(lines) == 1 and "private-name" not in lines[0] and str(tmp_path) not in lines[0]
+        assert svc.active(rec.root.path) is not None      # fine again: the next refusal is news
+        assert svc.active(bad) is None
+    assert len([r for r in caplog.records if "file area" in r.getMessage()]) == 2
 
 
 def test_files_py_still_imports_no_sqlite_or_network():

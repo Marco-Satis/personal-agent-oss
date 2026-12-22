@@ -20,8 +20,10 @@ Rules:
   changes, once each. It runs only when the object is still exactly what the journal recorded (place,
   inode, size, mtime) and the old name is free; otherwise it is refused and nothing is touched. Taking
   back a copy, a new folder (only while it is empty) or an upload moves the created object into the
-  trash (D5); it is not deleted.
-* Rows of the catalog are updated in place after a change, so ids survive a rename or move.
+  trash (D5); it is not deleted. For a label change only the labels must still be the recorded ones:
+  the content may have changed since, because taking labels back touches nothing on the disk.
+* Rows of the catalog are updated in place after a change, so ids survive a rename or move. The rows of a
+  trashed entry are kept aside, so ids and labels also survive the way into the trash and back.
 * The trash (D5): `trash` moves an entry below `.nightporch/trash/`, `restore` brings it back under
   its old name (never over another entry), `purge`/`empty_trash` delete for good (module `filetrash`,
   the only place that deletes; the trash counts toward the quota).
@@ -194,18 +196,25 @@ class Organizer:
                   by: str = "person") -> dict:
         fid = row["id"]
         old_parent = files.info(rec.root, parts[:-1], rec.key)
+        rows = self.catalog.subtree_rows(rec, fid)
         height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
         st, final = files.rename_entry(rec.root, parts, new_parent_parts, new_name, (row["dev"], row["ino"]),
                                        subtree_depth=height)
-        try:
-            self.catalog.relocate(rec, fid, new_parent, final)
-        except FilesError:
-            log.warning("the catalog could not follow a change; the next scan repairs it")
-            self._sync(rec, row["parent"], new_parent)
+        self._follow(rec, row, rows, new_parent, final)
         seq = self._record(journal, self._base(
             op, person, row, st, final, by, old=list(parts), new=list(new_parent_parts) + [final],
             old_parent=[old_parent.dev, old_parent.ino], frm=parts[-1]))
         return self._view(rec, fid, seq=seq, journaled=seq is not None)
+
+    def _follow(self, rec: RootRecord, row, rows: list[dict], parent: str, name: str) -> None:  # noqa: ANN001
+        """Let the catalog follow a rename that already happened on the disk."""
+        for _ in range(2):                       # a scan of another process can hold the catalog for a few seconds
+            try:
+                return self.catalog.relocate(rec, row["id"], parent, name, rows)
+            except FilesError:
+                continue
+        log.warning("the catalog could not follow a change; the next scan repairs it")
+        self._sync(rec, parent, row["parent"])   # the new folder first: its scan finds the row by inode and keeps it
 
     # --- new folder and copy ---
 
@@ -297,13 +306,14 @@ class Organizer:
 
     def _to_trash(self, rec: RootRecord, journal: JournalFile, row, parts: tuple[str, ...], person: str,  # noqa: ANN001
                   by: str, *, only_empty: bool = False) -> dict:
-        """Move a judged entry into the trash, drop its catalog rows; returns the public trash view."""
+        """Move a judged entry into the trash, put its catalog rows aside; returns the public trash view."""
         now = time.time()
+        rows = self.catalog.subtree_rows(rec, row["id"])
         item = filetrash.Store(rec.root, journal).put(
             parts, (row["dev"], row["ino"]),
             {"id": row["id"], "parent": row["parent"], "by": by, "person": person, "only_empty": only_empty}, now)
         try:
-            self.catalog.forget(rec, row["id"])
+            self.catalog.stash(rec, row["id"], item["n"], rows)
         except FilesError:
             log.warning("the catalog could not follow a change; the next scan repairs it")
             self._sync(rec, row["parent"])
@@ -328,9 +338,17 @@ class Organizer:
             store = filetrash.Store(rec.root, journal)
             store.reconcile()                    # drop ghost entries and adopt unlisted objects after a crash
             items = store.items()
+            self._prune(rec, store)
         shown = [filetrash.public_item(i, now) for i in sorted(items, key=lambda i: (i["ts"], i["n"]), reverse=True)]
         return {"entries": shown, "total": len(shown), "bytes": sum(i["size"] for i in items),
                 "keep_days": filetrash.TRASH_DAYS}
+
+    def _prune(self, rec: RootRecord, store: filetrash.Store) -> None:
+        """Drop the rows kept aside for trash entries that are gone for good."""
+        try:
+            self.catalog.prune_trashed(rec, [i["n"] for i in store.items()])
+        except FilesError:
+            log.warning("the catalog could not drop the rows of deleted trash entries")
 
     def _origin(self, rec: RootRecord, item: dict) -> tuple[str, tuple[str, ...]]:
         """(catalog id, parts) of the folder an entry came from; OriginMissing when it is gone."""
@@ -389,6 +407,10 @@ class Organizer:
                 raise NotFound()
             parent_id, parent_parts = self._origin(rec, item) if parent is ORIGIN else self._folder(rec, parent)
             done, st, shown = store.restore(number, parent_parts, name or None)
+            try:
+                self.catalog.unstash(rec, number, st, parent_id, shown)
+            except FilesError:
+                log.warning("the ids and labels of a restored entry could not be put back")
             new_id = self._register(rec, parent_id, shown, st)
             if done["kind"] == "dir":
                 try:
@@ -420,6 +442,7 @@ class Organizer:
             if count > max_files and not _counted(confirmed_files, count):
                 raise filetrash.TooMany("too many files", count)
             removed, failed = store.remove([number])
+            self._prune(rec, store)
             if failed:
                 raise OpError("the entry could not be removed")
             seq = self._record(journal, {"op": "purge", "actor": "person", "person": person, "count": removed})
@@ -436,6 +459,7 @@ class Organizer:
             if total > max_files and not _counted(confirmed_files, total):
                 raise filetrash.TooMany("too many files", total)
             removed, failed = store.remove([i["n"] for i in items])
+            self._prune(rec, store)
             seq = self._record(journal, {"op": "purge", "actor": "person", "person": person, "count": removed}) \
                 if removed else None
         return {"removed": removed, "failed": failed, "files": total, "seq": seq, "journaled": seq is not None}
@@ -538,18 +562,22 @@ class Organizer:
             raise NotUndoable("the old folder is not the same any more")
         height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
         parent_id = "" if not old_parent_parts else self.catalog.id_by_inode(rec, parent.dev, parent.ino)
-        if parent_id is None:  # review B7: decided before the rename, so no entry moves without a catalog row to follow
+        if parent_id is None:  # the folder is there, only its row is missing: read the tree once and ask again
+            try:
+                self.service._scan(rec)
+            except FilesError:
+                pass
+            parent_id = self.catalog.id_by_inode(rec, parent.dev, parent.ino)
+        if parent_id is None:  # decided before the rename, so no entry moves without a catalog row to follow
             self._sync(rec, row["parent"])
             raise StaleError("the old folder is not in the catalog")
+        rows = self.catalog.subtree_rows(rec, fid)
         try:
             files.rename_entry(rec.root, parts, old_parent_parts, old[-1], (dev, ino),
                                subtree_depth=height, restore=True)
         except InvalidName as exc:
             raise NotUndoable(str(exc)) from None
-        try:
-            self.catalog.relocate(rec, fid, parent_id, old[-1])
-        except FilesError:
-            self._sync(rec, row["parent"], parent_id)
+        self._follow(rec, row, rows, parent_id, old[-1])
         return self._view(rec, fid)
 
 
