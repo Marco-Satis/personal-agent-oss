@@ -1,5 +1,6 @@
 # Weekly restore probe of one instance (README, "Backup"): unpacks the newest archive into a scratch folder, checks it
 # and removes it again. Exit 1 when the probe fails. Placeholders: see personal-agent-serve.service.in.
+# The environment file wins over the Environment= lines: with a PA_STATE_DIR in it this probes that folder instead.
 [Unit]
 Description=Personal Agent restore probe - instance @INSTANCE@
 
@@ -10,4 +11,4 @@ Environment=PYTHONPATH=@REPO@/src
 Environment=PA_INSTANCE=@INSTANCE@
 Environment=PA_STATE_DIR=@STATE_DIR@
 EnvironmentFile=@ENV_FILE@
-ExecStart=/usr/bin/python3 -m personal_agent backup probe
+ExecStart=@REPO@/.venv/bin/python3 -m personal_agent backup probe

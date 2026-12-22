@@ -18,7 +18,8 @@ __pycache__/
 build/
 dist/
 
-# Private Claude/Marco working files (contain personal setup details)
+# Private working files (contain personal setup details)
+.claude/
 CLAUDE.md
 PROGRESS.md
 PLAN.md

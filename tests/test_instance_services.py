@@ -1,14 +1,19 @@
-"""M1/B1 (MB630): names and paths of the hardened mail worker per instance, the units, and swappable connections.
+"""Names and paths of the hardened mail worker per instance, the units, and swappable connections.
 
-Nothing here touches the host: no sudo, no systemd, no real account. The install script is only asked for `names`.
+Nothing here touches the host: no sudo, no systemd, no real account. The install script is asked for `names`; its other
+commands run only up to the root check, or on a copy with folders under tmp_path.
 """
 from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 import re
 import shutil
+import socket
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -173,6 +178,102 @@ def test_the_script_takes_the_instance_from_the_variable_too():
     assert "WORKER_USER=pa-mail-x1" in out.stdout.splitlines()
 
 
+def stub_path(directory, **commands):
+    """A PATH with small stand-ins for commands that need root; nothing of the host is touched."""
+    directory.mkdir()
+    for name, body in commands.items():
+        (directory / name).write_text(f"#!/bin/sh\n{body}\n")
+        (directory / name).chmod(0o755)
+    return {"PATH": f"{directory}:/usr/bin:/bin"}
+
+
+@pytest.mark.parametrize("command", ["install", "config", "set-code", "unlock", "check", "remove"])
+def test_every_command_names_the_instance_before_it_does_anything(tmp_path, command):
+    env = stub_path(tmp_path / "bin", id="echo 1000")  # not root: each command stops at its first check
+    for args, name in ((["--instance", "studio"], "studio"), ([], "the first one")):
+        out = subprocess.run(["sh", str(SCRIPT), *args, command], capture_output=True, text=True, timeout=30, env=env)
+        assert out.returncode != 0 and "run it with sudo" in out.stderr
+        assert out.stdout.startswith(f"instance: {name}") and len(out.stdout.splitlines()) == 1
+
+
+@pytest.fixture
+def config_run(tmp_path):
+    """`config` of the script on folders under tmp_path, with `id` and `install` replaced (no root, no /etc)."""
+    etc, opt = tmp_path / "etc", tmp_path / "opt"
+    opt.mkdir()
+    (opt / "personal_agent").symlink_to(ROOT / "src" / "personal_agent")
+    text = SCRIPT.read_text().replace("\nOPT=/opt/personal-agent\n", f"\nOPT={opt}\n").replace(
+        "\nETC=/etc/personal-agent\n", f"\nETC={etc}\n")
+    assert f"OPT={opt}" in text and f"ETC={etc}" in text
+    script = tmp_path / "install.sh"
+    script.write_text(text)
+    env = stub_path(tmp_path / "bin", id="echo 0", install=(
+        'case "$1" in -d) for last; do :; done; mkdir -p "$last" ;;\n'
+        '*) while [ $# -gt 2 ]; do shift; done; cp "$1" "$2" ;; esac'))
+
+    def run(content):
+        source = tmp_path / "mail.json"
+        source.write_text(content)
+        return subprocess.run(["sh", str(script), "config", str(source)], capture_output=True, text=True, timeout=30,
+                              env=env), etc
+    return run
+
+
+def mail_config(password):
+    return json.dumps({"version": 1, "accounts": [
+        {"name": "work", "host": "imap.example.org", "user": "someone@example.org", "password": password}]})
+
+
+def test_config_keeps_the_version_before(config_run):
+    out, etc = config_run(mail_config("first"))
+    assert out.returncode == 0, out.stderr
+    assert [p.name for p in etc.iterdir()] == ["pa_mail.json"]
+    out, etc = config_run(mail_config("second"))
+    assert out.returncode == 0 and "pa_mail.json.old" in out.stdout
+    assert "second" in (etc / "pa_mail.json").read_text() and "first" in (etc / "pa_mail.json.old").read_text()
+    assert sorted(p.name for p in etc.iterdir()) == ["pa_mail.json", "pa_mail.json.old"]
+
+
+@pytest.mark.parametrize("content, reason", [
+    (mail_config("typo-pw")[:-1], "not valid JSON"),
+    (mail_config("typo-pw").replace('"host"', '"hots"'), "unknown key (hots)"),
+])
+def test_config_refuses_a_broken_file_and_leaves_the_one_in_use(config_run, content, reason):
+    config_run(mail_config("works"))
+    out, etc = config_run(content)
+    assert out.returncode != 0 and reason in out.stderr and "unchanged" in out.stderr
+    assert "typo-pw" not in out.stdout + out.stderr  # a message never shows a value
+    assert (etc / "pa_mail.json").read_text() == mail_config("works")
+    assert [p.name for p in etc.iterdir()] == ["pa_mail.json"]
+
+
+@pytest.mark.parametrize("answer, code", [
+    (b'{"protocol": 1, "ok": true, "errors": []}', 0),
+    (b'{"protocol": 1, "ok": false, "errors": [{"code": "config"}]}', 1),
+    (b"not json", 1), (b"[]", 1), (b"", 1),
+])
+def test_check_fails_when_the_worker_answers_with_an_error(answer, code):
+    probe = re.search(r"-c '\n(import json, socket, sys\n.*?)\n' \"\$SOCKET\" \|\| \{ .*status=1; \}",
+                      SCRIPT.read_text(), re.S).group(1)
+    folder = Path(tempfile.mkdtemp(prefix="pa-", dir="/tmp"))  # AF_UNIX paths are limited to 108 bytes
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(folder / "worker.sock"))
+            server.listen()
+            server.settimeout(30)
+            proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", probe, str(folder / "worker.sock")],
+                                    stdout=subprocess.PIPE)
+            conn, _ = server.accept()
+            with conn:
+                request = b"".join(iter(lambda: conn.recv(65536), b""))
+                conn.sendall(answer)
+            out, _ = proc.communicate(timeout=30)
+        assert json.loads(request)["command"] == "describe"
+        assert proc.returncode == code and (answer or b"no answer from the worker") in out
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def render_units(directory, instance=""):
     """The unit files as `install` writes them (heredocs plus the appended Environment line), sample values."""
     text = SCRIPT.read_text()
@@ -283,6 +384,53 @@ def test_rendered_templates_leave_no_placeholder_and_timers_point_at_their_servi
             assert match and match.group(1) == f"{role.removeprefix('personal-agent-').join(['personal-agent-', '-studio.service'])}"
     serve = (UNIT_DIR / "personal-agent-serve.service.in").read_text()
     assert "PA_STATE_DIR=@STATE_DIR@" in serve and "PA_INSTANCE=@INSTANCE@" in serve
+
+
+def test_the_services_start_the_python_of_the_checkout_and_say_that_the_env_file_wins():
+    for path in templates():
+        if not path.name.endswith(".service.in"):
+            continue
+        text = path.read_text()
+        assert "\nExecStart=@REPO@/.venv/bin/python3 -m personal_agent " in text, path.name
+        assert "The environment file wins over the Environment= lines" in text, path.name
+        # network-online.target is a unit of the system manager: a user unit that names it waits for nothing
+        assert not re.search(r"^(After|Wants)=.*network-online", text, re.M), path.name
+
+
+def test_the_rendered_templates_pass_systemd_analyze(tmp_path):
+    if shutil.which("systemd-analyze") is None:
+        pytest.skip("no systemd-analyze")
+    python = tmp_path / "repo" / ".venv" / "bin" / "python3"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    (tmp_path / "env").write_text("")
+    sample = {**SAMPLE, "REPO": str(tmp_path / "repo"), "STATE_DIR": str(tmp_path / "state"),
+              "ENV_FILE": str(tmp_path / "env")}
+    units = []
+    for path in templates():
+        text = path.read_text()
+        for key, value in sample.items():
+            text = text.replace(f"@{key}@", value)
+        role, kind, _ = path.name.split(".")
+        units.append(tmp_path / f"{role}-studio.{kind}")
+        units[-1].write_text(text)
+    out = subprocess.run(["systemd-analyze", "--user", "verify", *map(str, units)], capture_output=True, text=True,
+                         cwd=tmp_path, timeout=60)
+    assert [line for line in (out.stdout + out.stderr).splitlines() if "personal-agent-" in line] == []
+
+
+def test_the_proxy_template_lets_the_largest_and_slowest_upload_through():
+    from personal_agent import fileupload
+    from personal_agent.web import listener, routes
+
+    text = (ROOT / "deploy" / "Caddyfile.example").read_text()
+    route = next(r for r in routes.ROUTES if r.name == "files_upload")
+    path = re.sub(r"<\w+>", "*", route.path)
+    assert f"@upload path {path}\n" in text and f"@other not path {path}\n" in text
+    limits = dict(re.findall(r"request_body @(\w+) \{\n\s+max_size (\w+)\n", text))
+    assert int(limits["upload"].removesuffix("MiB")) * 1024 * 1024 > fileupload.MAX_UPLOAD_BYTES
+    assert int(limits["other"].removesuffix("MB")) * 1000 * 1000 > listener.MAX_API_BODY
+    assert int(re.search(r"^\s*read_body (\d+)m$", text, re.M).group(1)) * 60 > fileupload.MAX_SECONDS
 
 
 def test_the_mail_worker_units_come_from_the_install_script_only():

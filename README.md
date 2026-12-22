@@ -3,9 +3,9 @@
 > Working title. A self-hosted personal agent for **Claude Code** that **calls you on the phone** when
 > something important happens — and lets you ask what your sessions are doing.
 
-**Status: early (v0.x).** The phone call, session status, approvals, the morning brief, the mail module
-(read and draft only), backups and the watcher work. The browser app is in progress; see the
-[roadmap](docs/CONCEPT.md#roadmap).
+**Status: early (v0.x).** The phone call, session status, approvals, the morning brief, the mail module (reading
+and drafts; sorting and sending a single approved draft are off by default), file management, the
+[web app](#web-app), backups and the watcher work. What comes next is in the [roadmap](docs/CONCEPT.md#roadmap).
 
 ## What v0.1 does
 
@@ -36,7 +36,8 @@ code: the core uses only the Python standard library; the web app adds one optio
 
 ```bash
 git clone <this repo> && cd <repo>
-python3 -m pip install -e .            # Python 3.10+
+python3 -m venv .venv && . .venv/bin/activate   # Python 3.10+; many systems refuse pip outside a virtual environment
+pip install -e .
 
 # Play a whole call in the terminal:
 PA_CALL_PIN=123456 personal-agent simulate --summary "Nightly backup failed."
@@ -51,6 +52,9 @@ cp .env.example .env    # fill it in; never commit it
 set -a; . ./.env; set +a
 personal-agent serve    # listens on 127.0.0.1:8787, provider "fake" places no real call
 ```
+
+`serve` needs `PA_STATE_DIR` set explicitly (for example `PA_STATE_DIR=$HOME/.local/state/personal-agent`): one
+folder per instance, and without it the start is refused. The other commands fall back to that folder.
 
 Phone escalation is optional. With `PA_CALL_TO` and `PA_CALL_PIN` (both, at least 6 digits) an event
 can place a call; without them `serve` still starts, logs once that escalation is off, and alerts only
@@ -68,6 +72,21 @@ See what the agent sees:
 ```bash
 personal-agent status
 ```
+
+Limits and settings that no other section lists:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PA_BIND_HOST` | `127.0.0.1` | address both listeners bind to; with anything else `serve` warns that `/escalate` and `/internal/` must not be reachable from outside |
+| `PA_MAX_CALLS_PER_DAY` | `3` | calls per day at most |
+| `PA_MIN_CALL_INTERVAL_MIN` | `30` | minutes between two calls |
+| `PA_QUIET_HOURS` | – | hours without calls, e.g. `23-7` (local time) |
+| `PA_STATUS_MAX_AGE_MIN` | `1440` | a session status older than this is ignored |
+| `PA_MAIL_CACHE_S` | `300` | `mail` reuses a check that is at most this many seconds old (0–3600) |
+| `PA_MAIL_MAX_PER_FOLDER` | `50` | newest mails kept per folder (10–100) |
+| `PA_MAIL_TIMEOUT_S` | `45` | time limit of one mail worker call (10–180) |
+| `PA_STT_TIMEOUT_S` | `120` | time limit of the speech recognizer (10–600) |
+| `PA_FILES_ROOT` | – | the one folder of the [file area](#delivering-files-from-the-file-area): the absolute path of `Nightporch-Dateien` in your home folder, no other is accepted; it is created if missing. Also needs the module `files`; can be set in the app instead |
 
 ## Talk to the assistant (preview)
 
@@ -96,9 +115,10 @@ personal-agent chat
 personal-agent modules                   # access mode, usage, and which modules run
 ```
 
-**Modules.** The core always runs; the brief, background tasks, domains, focus lists and the Telegram bot are modules.
-`PA_MODULES=brief,telegram` runs only those (default: all; `none` runs the core alone). A module switched
-off here wins over its own settings.
+**Modules.** The core always runs; `brief`, `tasks`, `domains`, `telegram`, `voice`, `focus`, `mail` and `files` are
+modules. Without `PA_MODULES` all of them are on except `files` (most still need their own settings to do anything).
+`PA_MODULES=brief,telegram` runs only those two, so mail, voice and the rest are off then; `all` includes `files`,
+`none` runs the core alone. A module switched off here wins over its own settings.
 
 The assistant may read, search, write and edit files in its [vault](#the-vault). **Writing asks you first:**
 
@@ -314,8 +334,8 @@ English words work too (`/focus`, `/done`, `/drop`, `/later`, `/shopping`, `/joy
 The assistant works on the same lists through its own tool (`mcp__pa__focus`): it can show, add, move,
 finish and drop items, mark an item as waiting (`wait`, `wait_clear`) and carry the day over (`carry`, with the day note) for the person it talks to, with that person's rights. Changes to your own and the
 shared lists run without a prompt; a change to someone else's list, and any change in a turn that carries
-note or skill context, asks you first. Every change is in the [audit log](#audit-log); dropped items can
-be moved back. Helpers never get the tool.
+note or skill context, asks you first. Every change is in the [audit log](#audit-log). The assistant
+cannot bring a dropped item back either: add it again. Helpers never get the tool.
 `privat` items are seen and changed by their owner only. Rights follow the roles of a business
 installation (owner, office, employee, device: a device may only add to the inbox). The lists live in
 `state_dir/focus.db` (SQLite, 0600); [backups](#backups) take a consistent copy of it.
@@ -514,15 +534,16 @@ since the last brief. It prints the brief and writes `outputs/brief-YYYY-MM-DD.m
 
 ```bash
 personal-agent brief             # print and write the file
-personal-agent brief --send      # also send it to the brief channels (paired Telegram bot, else Discord)
+personal-agent brief --send      # also send it to the brief channels (see Notifications)
 personal-agent brief --polish    # let the small model rewrite the text (see below)
 personal-agent brief --quiet     # write only
 ```
 
 With `PA_BRIEF_TIME=07:30`, `personal-agent serve` sends the brief once a day at that local time
-(`PA_TELEGRAM_TOKEN` with a paired bot, or `PA_DISCORD_WEBHOOK`, is enough; remote approvals are not needed). The day is recorded in
+(`PA_TELEGRAM_TOKEN` with a paired bot, `PA_DISCORD_WEBHOOK`, or `PA_NOTIFY_BRIEF=ntfy` with your own
+[ntfy server](#ntfy-your-own-push-server) is enough; remote approvals are not needed). The day is recorded in
 `$PA_STATE_DIR/brief.json`, so a restart, a crash or an earlier manual `brief --send` never causes a
-second post. A failed post is retried at most three times, at least five minutes apart. After downtime
+second post. A post is tried at most three times in total, at least five minutes apart. After downtime
 the brief is only sent while the grace window (`PA_BRIEF_GRACE_MIN`) is still open; missed days are
 never caught up. Local time comes from the process: set `TZ` (e.g. `TZ=Europe/Berlin`) in a container.
 
@@ -542,8 +563,9 @@ domain, no `@` and no number that the deterministic brief does not contain; othe
 brief is used. The polished text is kept in `$PA_STATE_DIR/brief-polished.json` for retries and
 written to `outputs/brief-YYYY-MM-DD.polished.md` as output only: that file is never read back, because
 the assistant can write the vault. The scheduled brief prints nothing, so `PA_BRIEF_POLISH` only takes
-effect when a channel shows the full text (`PA_BRIEF_DISCORD=full` or `PA_BRIEF_TELEGRAM=full`); in
-`counts` mode it would spend a model call every day on text nobody sees, and is skipped.
+effect when a channel of the brief shows the full text: Discord with `PA_BRIEF_DISCORD=full`, Telegram and ntfy with
+`PA_BRIEF_TELEGRAM=full` (the default). In `counts` mode it would spend a model call every day on text nobody sees,
+and is skipped.
 
 If a post fails halfway, the exact chunks of that attempt are kept per channel in
 `$PA_STATE_DIR/brief-chunks.json` (0600, removed after a successful send) and a retry posts only the
@@ -552,11 +574,11 @@ session status changed in between.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PA_BRIEF_TIME` | – | daily brief time `HH:MM` (local), empty = off; needs `PA_TELEGRAM_TOKEN` or `PA_DISCORD_WEBHOOK` |
+| `PA_BRIEF_TIME` | – | daily brief time `HH:MM` (local), empty = off; needs `PA_TELEGRAM_TOKEN`, `PA_DISCORD_WEBHOOK` or `PA_NOTIFY_BRIEF=ntfy` |
 | `PA_BRIEF_GRACE_MIN` | `120` | minutes after `PA_BRIEF_TIME` in which a late or retried send is still allowed (1–720) |
-| `PA_BRIEF_POLISH` | off | `1`/`true`/`yes`: polish the scheduled brief with the small model (only with `PA_BRIEF_DISCORD=full`) |
+| `PA_BRIEF_POLISH` | off | `1`/`true`/`yes`/`on`: polish the scheduled brief with the small model (only when a brief channel shows the full text) |
 | `PA_BRIEF_DISCORD` | `counts` | `counts` sends only counts to Discord, `full` the escaped brief text |
-| `PA_BRIEF_TELEGRAM` | `full` | what the brief shows on Telegram: `full` (plain text, links defanged) or `counts` |
+| `PA_BRIEF_TELEGRAM` | `full` | what the brief shows on Telegram and ntfy: `full` (plain text, links defanged) or `counts` |
 
 **More of the day (opt-in).** One brief a day is the default. `PA_RHYTHM_MIDDAY=12:30` and
 `PA_RHYTHM_EVENING=18:00` add a short update: mail that came in since the last message, by category; what is
@@ -567,7 +589,7 @@ once (within an hour of its time), through the brief channels.
 
 ### Notifications
 
-All notices go through one notification layer. There are six kinds: `brief` (the morning brief),
+All notices go through one notification layer. There are seven kinds: `brief` (the morning brief),
 `alert` (an escalation sent to `serve`, and whether it calls you), `approval` (the remote approval
 notice), `task_done` (background task counts), `info` (fixed operational notices, e.g. "the morning
 brief gave up for today"), `mail` (new important mail and paused mail accounts, see
@@ -576,19 +598,20 @@ brief gave up for today"), `mail` (new important mail and paused mail accounts, 
 `discord`, `ntfy` (an approval notice with the one-time link only; the decision is never made over ntfy), or `none`. A channel named explicitly that is not ready is skipped with one log line; nothing
 silently falls back to another channel.
 
-Without `PA_NOTIFY_<KIND>`, a kind goes to Telegram when a paired Telegram bot is ready, and otherwise:
+The channel of a kind is chosen in this order: `PA_NOTIFY_<KIND>` when it is set, then Telegram when a paired Telegram
+bot is ready, then the default of the kind:
 
 | Kind | Default without Telegram |
 |---|---|
-| `brief` | Discord when `PA_DISCORD_WEBHOOK` is set |
-| `approval` | Discord when `PA_DISCORD_WEBHOOK` and `PA_PUBLIC_APPROVAL_URL` are set |
+| `brief` | Discord when `PA_DISCORD_WEBHOOK` is set; ntfy only with `PA_NOTIFY_BRIEF=ntfy` |
+| `approval` | nowhere without `PA_PUBLIC_APPROVAL_URL`; with it ntfy when `PA_NTFY_URL` is set, otherwise Discord when `PA_DISCORD_WEBHOOK` is set |
 | `task_done` | Discord only with `PA_TASK_DISCORD=counts` |
 | `alert` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere (opt-in on Discord with `PA_NOTIFY_ALERT=discord`) |
 | `info` | nowhere (opt-in, e.g. `PA_NOTIFY_INFO=ntfy` or `discord`) |
 | `mail` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere |
 | `security` | ntfy when `PA_NTFY_URL` is set, otherwise nowhere (opt-in on Discord with `PA_NOTIFY_SECURITY=discord`) |
 
-So nothing changes for an existing Discord setup. Telegram is ready once a bot is [paired](#telegram);
+So nothing changes for an existing Discord setup without ntfy. Telegram is ready once a bot is [paired](#telegram);
 until then `telegram` routes are skipped with a log line. `personal-agent telegram status` prints the
 resolved channel for each kind.
 
@@ -664,22 +687,37 @@ personal-agent devices list | revoke iphone
 
 Step by step for iPhone and Android: [docs/PHONE-SHORTCUT.md](docs/PHONE-SHORTCUT.md).
 
-### Web app (in progress)
+### Web app
 
 The browser app gets its own listener, so the internal routes (`/escalate`, `/internal/`) simply do not
 exist on the port a proxy can reach. Off by default. It serves health, the approval page, the Twilio
-webhooks and `/chat`, sign-in, and behind the sign-in an API for today, approvals, system, settings, live
-updates (server-sent events) and web push subscriptions; the screens of the app follow. Each person sees
+webhooks and `/chat`, sign-in, and behind the sign-in an API for today, approvals, files, system, settings, live
+updates (server-sent events) and web push subscriptions. Each person sees
 only the approvals they could decide, in the list, the count, live updates and push: owners all, office
 accounts no level 3, employees only their own level-2 requests (once requests carry who asked, stage M4).
 Live event ids are `<run>-<n>`; after a restart of `serve` the app gets `reset` and reloads.
 
+The app itself is served under `/app/`. Its texts are German for now. The screens:
+
+| Screen | What it does |
+|---|---|
+| Heute | focus lists, open points, inbox and waiting approvals |
+| Freigaben | decide approvals; level 3 needs a fresh second factor |
+| Dateien | the [file area](#the-files-screen-of-the-web-app) |
+| Einstellungen | the settings listed below, and the passkeys |
+| Verbindungen | which mailboxes are connected and how they are doing (read only); calendar is a placeholder |
+| Roadmap | a read-only page for owners, see below |
+| System | state of the agent, its modules and the browser notices |
+
+There is no chat in the app yet, and mailboxes are set up on the machine, not in the app. Planned routes of the
+API that have no code behind them answer `501`.
+
 Accounts come only from the command line; there is no open sign-up page:
 
 ```
-personal-agent web init marco      # prints a one-time setup link (15 minutes)
+personal-agent web init alpha      # prints a one-time setup link (15 minutes)
 personal-agent web users           # who exists, whether set up, recovery codes left (never a secret)
-personal-agent web reset marco     # clears password, authenticator and recovery codes, ends all sessions
+personal-agent web reset alpha     # clears password, authenticator and recovery codes, ends all sessions
 ```
 
 The link sets a password (at least 12 characters, stored with scrypt) and an authenticator app (TOTP,
@@ -702,7 +740,7 @@ only, never an address or a code; ntfy then follows only if no subscription acce
 ntfy alone. An instance without an ntfy server needs nothing else.
 
 ```
-pip install -e '.[web]'                           # from the project folder: cryptography, for passkeys and web push
+.venv/bin/pip install -e '.[web]'                 # from the project folder: cryptography, for passkeys and web push
 PA_WEB=on
 PA_WEB_PORT=8788                                  # its own port, never PA_PORT
 PA_WEB_ORIGIN=https://<machine>.<tailnet>.ts.net:8788   # the address you open, byte for byte
@@ -715,11 +753,14 @@ comes from `X-Forwarded-For` only when the request arrives from a proxy in `PA_T
 (default `127.0.0.1,::1`, which covers `tailscale serve` and a local Caddy), and then from its rightmost
 entry that is not a proxy.
 
-Settings the app will be able to change (brief and rhythm times, language, mail display, notices,
-voice length, modules, cost caps; never commands, paths, network, phone or access) are kept in
+Owners can change these settings in the app: brief and rhythm times, quiet hours, language, how many days of mail are
+read, the detail of task notices, voice length, modules, cost caps and quota stops, the file area and the proactive agent.
+Commands, network, phone, access and models are never among them, and `PA_FILES_ROOT` is the only path. Quiet hours,
+modules, costs, the file area and the proactive agent need a fresh second factor. The values are kept in
 `state_dir/web/settings.json` (0600). Your environment always wins: a key you set there is shown as
 locked. Every save is checked with the same validation as `serve` and refused as a whole if it would
-not start; the previous file stays as `settings.json.last-good`.
+not start; the previous file stays as `settings.json.last-good`. **A saved change applies after the next restart of
+`serve`**; only the file area and the switch of the proactive agent are read again while it runs.
 
 **Roadmap page.** `GET /api/roadmap` (owners only, read only) shows a cut-down copy of one JSON file that you
 maintain elsewhere (keys `stand`, `hinweis`, `projekte` with `jetzt`, `naechstes`, `spaeter`, `erledigt`,
@@ -918,14 +959,14 @@ log, `mail undo <run>`, mails flagged by you are never moved). Old mail you have
 agent never writes a mail on its own, and it can only send the exact text it put into your drafts folder (a later
 edit of the vault file or of the draft in your mail program is not picked up; make a new draft instead). Every
 single mail needs your level-3 approval: `serve` posts the one-time link, the page shows sender, recipient,
-subject and the whole text, and only tap plus PIN lets it go out. Denied, expired or no `serve` running means not
+subject and the whole text, and only tap plus the send code lets it go out. Denied, expired or no `serve` running means not
 sent. A reply longer than the approval page can show (1200 characters) is not sendable this way; a draft a Claude
 session wrote through `pa-mail` says so on the approval page.
 
 - **Switches:** `PA_MAIL_SEND=on`, the hardened mail worker below (`PA_MAIL_WORKER_SERVICE=on`), and per account
   `"allow_send": true` with `"address"` and `"smtp_host"` (`"smtp_port"` defaults to 587) in the connector file.
   Approvals need `PA_API_TOKEN` and the remote approval setup of `serve`; the approval page also asks for the send
-  PIN, which goes only to the worker.
+  code, which goes only to the worker.
 - **Only replies:** before it connects to SMTP, the mail worker looks into the account (read-only) and checks that
   the answered mail is still there and that its sender is the recipient. So even a process that starts the
   worker directly can only answer someone who wrote to that account.
@@ -969,6 +1010,11 @@ sudo scripts/install_mail_worker.sh set-code         # the send code: shows a ke
 sudo scripts/install_mail_worker.sh check            # what is in place, plus one describe over the socket
 ```
 
+`config` checks the file with the installed worker before it replaces the one in use, so `install` comes first; a file
+with a mistake is refused and nothing changes. The version before stays next to it as `pa_mail.json.old` (same
+owner and mode, and it holds passwords too: delete it when you no longer need it). `check` ends with an error when
+the worker does not answer or answers with one.
+
 Then set `PA_MAIL_WORKER_SERVICE=on` for `serve` (and for the CLI and `pa-mail`) and drop `PA_MAIL_CONFIG`, or point
 it at `/etc/personal-agent/pa_mail.json`. Run `install` again after every update of the mail modules: the worker
 always runs the copy. `remove` stops the service and deletes the units and the copy, and keeps `/etc`, the state
@@ -992,24 +1038,39 @@ sudo scripts/install_mail_worker.sh --instance studio config FILE
 sudo scripts/install_mail_worker.sh --instance studio set-code
 ```
 
-The script never touches the units, files or user of another instance (`--instance` or the variable
-`PA_INSTANCE` goes before the command). Note that the socket and the send code belong to the user that ran
+The script never touches the units, files or user of another instance. Name the instance with `--instance`, before the
+command: `sudo` drops the variable `PA_INSTANCE`, and without the option the script works on the first instance. Every
+command that does something prints the instance it works on first. Note that the socket and the send code belong to the user that ran
 `sudo`: two instances run by the same operating-system user can still connect to each other's worker socket (the
 config and the send code stay apart). Give a person who must be fully separate their own operating-system user.
 
 `deploy/systemd/*.in` are templates (placeholders only, no values) for the other services of one instance:
-`serve`, the watcher with its 5-minute timer, the daily backup and the weekly restore probe. Fill them in with
+`serve`, the watcher with its 5-minute timer, the daily backup and the weekly restore probe. They start the Python
+of the virtual environment in the checkout (`.venv`, see [Quick start](#quick-start-no-phone-no-cost)). Fill them in with
 `sed` and install them as user units named `personal-agent-<role>-<instance>`:
 
 ```bash
+python3 -m venv .venv && .venv/bin/pip install -e '.[web]'     # once per checkout; [web] only for the web app
+mkdir -p ~/.config/systemd/user
 for f in deploy/systemd/*.in; do
   sed -e 's|@INSTANCE@|studio|g' -e "s|@REPO@|$PWD|g" -e 's|@STATE_DIR@|/srv/pa/studio/state|g' \
       -e 's|@ENV_FILE@|/srv/pa/studio/env|g' -e 's|@PORT@|8801|g' -e 's|@WEB_PORT@|8802|g' "$f" \
       > ~/.config/systemd/user/"$(basename "${f%.in}" | sed 's/^personal-agent-\([a-z]*\)\./personal-agent-\1-studio./')"
 done
+systemctl --user daemon-reload
+systemctl --user enable --now personal-agent-serve-studio.service personal-agent-{watch,backup,probe}-studio.timer
+sudo loginctl enable-linger "$USER"                            # once per user
 ```
 
-The ports must differ per instance, and `ENV_FILE` is a 0600 file that only you can read.
+Without `enable-linger` the user units stop when you log out and do not start after a reboot: no `serve`, no
+backup, no watcher, and no message about it.
+
+The ports must differ per instance, and `ENV_FILE` is a 0600 file that only you can read. Two things about that file:
+
+- It wins over the values in the units. Keep `PA_INSTANCE`, `PA_STATE_DIR`, `PA_PORT` and `PA_WEB_PORT` out of it; with a
+  file copied from another instance, backup, probe and watcher would silently work on that other instance.
+- Set `PA_CLAUDE_BIN` in it to the absolute path of `claude` (`command -v claude`). A user unit does not search
+  `~/.local/bin`, and without the path every model turn fails.
 
 ### Mail for your Claude sessions (MCP)
 
@@ -1148,6 +1209,11 @@ Archives go to `$PA_STATE_DIR/backups` (or `--dir`), 0600 in a 0700 folder. They
 directory and the vault, but not the Claude Code login (`claude-config`), runtime files (`run/`,
 locks, sockets) or symlinks; after a restore, run `claude setup-token` again. The archives contain
 private data, and a copy on the same disk does not survive the disk: copy them off the machine.
+
+**The file area is not in the archives.** The folder behind `PA_FILES_ROOT`, with its trash and its journal (`.nightporch/`),
+always lies outside the state folder, and `backup create` does not pack it; the archives hold only its catalogue. Neither
+`backup verify` nor `backup probe` notices that, so back up that folder yourself.
+
 Only an archive that is complete and passes its check removes older ones, and `--keep` counts complete
 archives only; when files could not be read or the check fails, `backup create` exits 1, keeps every
 complete archive (and at most 3 incomplete ones) and notes the outcome in `backups/created.json` for the
@@ -1203,6 +1269,24 @@ the mark and the watcher announces that all is fine again. Only that error text 
 the notice. A used-up subscription is deliberately no notice: it lifts itself at the reset time that the status
 already shows.
 
+The same round looks at a few slower things:
+
+| Check | Raises a notice when | What to do |
+|---|---|---|
+| Disk | less than 1 GiB or less than 5 % is free on the volume of the state folder (the vault or a backup folder on another volume is not measured) | free some space: on a full disk, saving state and backups fails |
+| State files | a state file was set aside as unreadable or as written by a newer version; it is named for 7 days | look at the copy next to it (`<name>.corrupt-<time>` or `<name>.v<N>-<time>`); the agent goes on as if the file were empty |
+| Morning brief | `PA_BRIEF_TIME` is set and the last brief is older than 36 hours | check the log of `serve` |
+| Rhythm updates | a slot that is switched on last ran more than 36 hours ago (midday, evening) or 8 days ago (weekly) | check the log of `serve` |
+| Metrics line | the newest line of `personal-agent metrics` is older than 36 hours | check that `serve` runs its loops |
+
+A job that has never run raises nothing, so a fresh install stays quiet. When notices were lost today, or had no channel
+to go to, a watcher notice that goes out anyway names their number and kind at its end; that alone never raises one.
+
+**What the watcher cannot tell you:** a mistake in the configuration (`PA_PORT=abc`, for example) stops `serve` and the
+watcher at the same time. Both read the same environment file, both end with exit code 2 before they can send anything,
+and the message is only in the journal. After every change of that file, look at
+`systemctl --user status personal-agent-serve-<instance>` or run `personal-agent watch check` with the same environment.
+
 ### Updating instances
 
 One command updates one or several instances on a host, with a backup first and a way back. The code folder of
@@ -1211,14 +1295,14 @@ forced). The instance list is a text file, one instance per line, the first one 
 
 ```
 # name  state folder             code folder            optional: unit=…  env=…
-marco   state=/srv/pa/marco/state  repo=/srv/pa/marco/repo
+alpha   state=/srv/pa/alpha/state  repo=/srv/pa/alpha/repo
 studio  state=/srv/pa/studio/state repo=/srv/pa/studio/repo env=/srv/pa/studio/env
 ```
 
 ```bash
 export PA_UPDATE_INSTANCES=/srv/pa/instances.txt        # or --instances FILE
 personal-agent update --tag v0.2.0                      # dry run: shows the plan, changes and fetches nothing
-personal-agent update --tag v0.2.0 --only marco --run   # really update one instance
+personal-agent update --tag v0.2.0 --only alpha --run   # really update one instance
 personal-agent update --tag v0.2.0 --run                # all, one after the other; stops at the first failure
 ```
 
@@ -1231,7 +1315,8 @@ checked. The **state is not rolled back automatically** (the new code may have w
 the exact `stop`, `mv` and `backup restore --archive … --to …` commands for the case that the old code cannot read
 the state. `--require-signed` refuses a tag without a valid git signature. Not touched: the hardened mail worker
 (a system unit with its own root-owned copy; reinstall it with its install script after a release that changes
-it) and the watcher and backup timers (they start fresh code on every run). The checkout of an instance must not
+it), the watcher and backup timers (they start fresh code on every run) and the virtual environment (`.venv`; run
+`.venv/bin/pip install -e '.[web]'` in the checkout again when a release changes the dependencies). The checkout of an instance must not
 be shared with another instance, because the code of the other would change without a restart.
 
 ### Measuring an instance
@@ -1422,6 +1507,14 @@ It uses only the file routes described above, no new capability:
 
 The chat marker `[[datei:<id>]]` is not rendered yet: the web app has no chat view.
 
+**When the file area stays unavailable.** The agent remembers the exact folder (device and inode), not only its path. After
+the folder was moved to another disk, restored from a backup or created again, every request answers 409 "the file
+root is not available", and saving the same path once more does not help. The way out today is to clear
+`PA_FILES_ROOT` in the settings, save, set it again and save (when the environment sets it, take it out there and
+restart `serve` first). The files themselves stay as they are, but this starts a new catalogue: all labels are gone, and entries
+that were in the trash are still listed but can be neither restored nor deleted in the app. Their files lie in
+`.nightporch/trash/<day>/<id>` of the folder and can only be taken from there by hand.
+
 ## Connect your Claude Code sessions
 
 Your sessions report their state through a small hook (standard library only) that writes one status
@@ -1484,8 +1577,8 @@ Calls cost money (a few cents per minute plus the number). The limits above keep
 
 ## Security
 
-This project is designed for an agent that will eventually read mail and steer coding sessions, so it is
-built against prompt injection from the start: data never becomes a command, every send needs your
+This agent reads mail, orders files and runs Claude Code sessions of its own, so it is built against prompt
+injection from the start: data never becomes a command, every mail that goes out needs your
 approval, roles get separate rights, callers must enter a PIN, webhooks are signature-checked, the server
 binds to `127.0.0.1`. Details in [docs/CONCEPT.md](docs/CONCEPT.md#security-model).
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
@@ -1493,7 +1586,8 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 ## Development
 
 ```bash
-python3 -m pip install -e '.[dev,web]'   # without web the passkey and push tests are skipped
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e '.[dev,web]'   # both: without web many tests fail with ModuleNotFoundError
 python3 -m pytest
 ```
 
@@ -1502,6 +1596,10 @@ settings, passkey with a virtual authenticator, code lock) in a throw-away state
 and a Chromium that are not dependencies of this repository; point `PA_E2E_PLAYWRIGHT` (package folder) and
 `PA_E2E_CHROME` (browser binary) at them, then run `node web/e2e/run.mjs` or `PA_E2E=1 python3 -m pytest
 tests/test_web_e2e.py`. Without them it skips. `PA_E2E_SHOTS=<folder>` saves screenshots.
+
+A second run opens the one-time approval page from its link and decides on it in the browser, with the same
+requirements: `node web/e2e/approve.mjs` or `PA_E2E=1 python3 -m pytest tests/test_approve_e2e.py`. Run it after every
+change to that page or to its headers.
 
 GitHub Actions runs the same tests on Python 3.10, and checks that the committed web build matches its
 sources, on every push and pull request to `main`.

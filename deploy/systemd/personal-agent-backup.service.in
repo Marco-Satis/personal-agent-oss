@@ -1,5 +1,6 @@
 # Daily backup of one instance's state folder (keeps the newest 7 complete archives). Placeholders: see
 # personal-agent-serve.service.in. Failure shows in the watcher through backups/created.json.
+# The environment file wins over the Environment= lines: with a PA_STATE_DIR in it this backs up that folder instead.
 [Unit]
 Description=Personal Agent backup - instance @INSTANCE@
 
@@ -10,4 +11,4 @@ Environment=PYTHONPATH=@REPO@/src
 Environment=PA_INSTANCE=@INSTANCE@
 Environment=PA_STATE_DIR=@STATE_DIR@
 EnvironmentFile=@ENV_FILE@
-ExecStart=/usr/bin/python3 -m personal_agent backup create --keep 7
+ExecStart=@REPO@/.venv/bin/python3 -m personal_agent backup create --keep 7

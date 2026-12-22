@@ -1,5 +1,7 @@
 # One round of the watcher for one instance (oneshot, started by personal-agent-watch.timer). Placeholders: see
 # personal-agent-serve.service.in. The watcher checks /healthz, the sign of life and the backup age of THIS state folder.
+# The environment file wins over the Environment= lines: with a PA_STATE_DIR or PA_PORT in it this watches the
+# instance those values belong to.
 [Unit]
 Description=Personal Agent watcher - instance @INSTANCE@
 
@@ -12,5 +14,5 @@ Environment=PA_STATE_DIR=@STATE_DIR@
 Environment=PA_PORT=@PORT@
 Environment=PA_WEB_PORT=@WEB_PORT@
 EnvironmentFile=@ENV_FILE@
-ExecStart=/usr/bin/python3 -m personal_agent watch check
+ExecStart=@REPO@/.venv/bin/python3 -m personal_agent watch check
 TimeoutStartSec=60

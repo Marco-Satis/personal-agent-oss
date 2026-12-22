@@ -7,7 +7,10 @@
 	servers {
 		timeouts {
 			read_header 5s
-			read_body 30s
+			# This timeout counts for every path, and an upload may take 15 minutes. A slow client may take that
+			# long for a small body as well; the web listener still closes a connection that is silent for
+			# 15 seconds and stops an upload slower than 10 KB/s over a minute.
+			read_body 16m
 			write 35m       # live updates (/api/events) end after 30 minutes and reconnect
 			idle 2m
 		}
@@ -15,7 +18,14 @@
 }
 
 agent.example.org {
-	request_body {
+	# One limit per request, never both: the smaller of two would win. The app takes files up to 25 MiB
+	# (26,214,400 bytes, more than Caddy's decimal 26MB) and at most 64 KiB on every other /api/ path.
+	@upload path /api/files/folders/*/upload
+	@other not path /api/files/folders/*/upload
+	request_body @upload {
+		max_size 26MiB
+	}
+	request_body @other {
 		max_size 3MB
 	}
 

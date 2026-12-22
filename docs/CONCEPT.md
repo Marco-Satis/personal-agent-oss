@@ -75,10 +75,22 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 | `assistant.py` | Shared construction of the assistant for `chat` and serve's Telegram assistant: workdir guard, vault, plugins, broker, quota guard, latch, sessions and Router |
 | `telegram.py` | The Bot API client (HTTPS, long polling, no webhook), token redaction, the state files (owner, pairing code, offset, poll lock), pairing, the Telegram notice channel and approval prompts |
 | `telegram_bot.py` | The Telegram assistant in `serve`: supervisor, poller, inbound owner messages through the Router, approval channel, outbox |
-| `cli.py` | `serve`, `escalate`, `status`, `simulate`, `chat`, `vault`, `plugins`, `brief`, `hooks snippet` (prints only), `telegram pair/status/unpair`, `safety status/clear` |
+| `cli.py` | The commands: `serve`, `escalate`, `status`, `simulate`, `chat`, `vault`, `plugins`, `brief`, `hooks snippet` (prints only), `telegram pair/status/unpair`, `safety status/clear`, `mail`, `modules`, `web`, `devices`, `audit`, `feedback`, `metrics`, `proactive`, `backup`, `watch`, `update` |
+| `config.py`, `settings.py`, `modules.py` | Configuration from the environment; the fixed list of settings the app may change (`state_dir/web/settings.json`, the environment wins); the built-in modules an installation switches on |
+| `roles.py`, `audit.py` | The four roles and what each may do; the log of decided approvals and changes |
+| `focus.py`, `steward.py`, `availability.py` | Focus lists, inbox, shopping list, open points and the decision log in one SQLite file; the plan for open points (pure functions); the working plan file (3c-2) |
+| `rhythm.py`, `timeaware.py` | The optional midday, evening and weekly updates; the time line in front of a model turn |
+| `mail.py`, `mail_worker.py`, `mailconfig.py`, `mailparse.py`, `mailtriage.py`, `mailpoll.py`, `mailsum.py`, `mail_mcp.py` | Mail: the commands without a model; the one process that holds the passwords (reading, drafts, and the opt-in sorting and approved sending); its config file; parsing to inert text; sorting rules and the payment check; the timer and its push; the summary by a local model; the `pa-mail` MCP server |
+| `files.py`, `fdtree.py`, `filecatalog.py`, `filejournal.py`, `fileorganize.py`, `fileupload.py`, `filetrash.py`, `filepurge.py`, `filetool.py` | The file area (3f-3 to 3f-7): access through directory descriptors, catalog, change journal and undo, ordering, upload, trash (the only place that deletes), its daily clock, the assistant's tool |
+| `proactive.py`, `proactive_tick.py`, `proactive_outcome.py` | Proactive rules (3f-9): register, throttle and journal; the daily clock; whether a suggestion was taken up |
+| `ntfy_inbox.py`, `devchat.py`, `stt.py` | More ways to talk to the assistant: the ntfy topic, `POST /chat` for phone shortcuts, Telegram voice messages through a local program |
+| `spend.py` | Spend guard for the access mode `api`: day and month cap in place of the quota guard (section 7) |
+| `notify_stats.py`, `metrics.py`, `feedback.py`, `roadmap.py`, `connections.py` | Delivery counters, one line of measurements per day, notes from the app to the operator, the read-only roadmap page (3f-2), the registry of connections |
+| `backup.py`, `watch.py`, `update.py`, `instance_lock.py` | Backups with verify, restore and probe; the sign of life and the check that runs outside `serve`; updates with a way back; one `serve` per state folder |
+| `web/` | The web app's own listener (`listener.py`), its route table (`routes.py`), accounts and sessions (`auth.py`), passkeys (`webauthn.py`), live events (`events.py`), web push (`push.py`) and file delivery (`filesend.py`); the built interface is in `web/dist`, its source in the repo folder `web/` |
 | `plugins/core/` (repo folder, not a module) | The shipped core plugin: skills `organize-inbox`, `daily-plan` and `capture-note` for the vault; checked like any other plugin |
 
-## v1 scope (this release)
+## v1 scope (the first stage)
 
 - **Escalation call:** an event with severity `critical` (from a script, cron, n8n, or the built-in
   session watch) triggers an outbound call, within the configured limits.
@@ -88,7 +100,7 @@ Normal notifications stay in whatever chat channel you already use. The phone ri
 - **Simulator:** the full conversation runs in the terminal without any provider or cost.
 
 Explicitly **not** in v1: sending anything into a session, reading mail, inbound calls, an LLM in the
-call loop. These come later, behind the security model below.
+call loop. Later stages follow behind the security model below; the [roadmap](#roadmap) says what is built by now.
 
 ## Security model
 
@@ -330,8 +342,8 @@ outside service, and it runs unattended. Hence:
   done; a retry continues only the channels that are not, and a channel that became ready meanwhile is
   not added mid-day. Every run holds an flock on `brief.lock`; the scheduler takes it without waiting
   and decides on the state it re-reads under the lock. `sending` is written before the first post and a
-  failure to write it means no post; a leftover `sending` after a crash counts as sent. Retries: at most
-  three, five minutes apart, inside the grace window, resuming after the chunks already posted. The resume
+  failure to write it means no post; a leftover `sending` after a crash counts as sent. At most three
+  attempts in all, at least five minutes apart, inside the grace window, resuming after the chunks already posted. The resume
   source is the stored chunk list of the failed attempt (`state_dir/brief-chunks.json`, checked against
   the digest in `brief.json`), not a fresh rendering: quota, session status and captures change between
   attempts, and a new rendering would repost chunks that already went out. In-memory
@@ -358,7 +370,7 @@ outside service, and it runs unattended. Hence:
   Only the person's own input (source `person`, or the assistant acting for them) changes a point; text from
   mail or imports can only create a "parked" suggestion that the person accepts. A condition is shown as a
   question and never evaluated. The audit log gets area `point`, the operation and the id, never the text.
-  `GET /api/focus` carries the open points as data; a screen for them follows.
+  `GET /api/today` carries the open points as data, and the screen `Heute` shows them read only.
 - Working plan (steward V2): `steward.plan` is a pure function (no I/O, no model) from open points, an
   availability and a fixed `today` to days with blocks of at most three points, oldest first. Budget per day by
   type (`frei` 60, `arbeit` 20, `wenig` 0 minutes, changeable), at most two tasks of 30 minutes or more per day,
@@ -526,8 +538,9 @@ only **reads** about them:
 Every notice that leaves the machine goes through `notify.py`. Kinds: `brief`, `alert`, `approval`,
 `task_done`, `info`, `mail`, `security`; `PA_NOTIFY_<KIND>` routes each to `telegram`, `discord`, `ntfy` (an approval notice with the one-time link only, never the decision; read access to the topic is assumed to be the owner's), a comma list of
 them, or `none`. Without a
-route a kind goes to a paired Telegram bot when one is ready, else to Discord exactly as before (brief with
-a webhook, approvals with webhook and public URL, task counts only with `PA_TASK_DISCORD=counts`); alerts,
+route a kind goes to a paired Telegram bot when one is ready. Without one, the brief goes to Discord (with a
+webhook), an approval notice to your own ntfy server or else to Discord (both only with a public approval URL), and
+task counts to Discord only with `PA_TASK_DISCORD=counts`; alerts,
 mail notices and the web app's security notices (sign-in, passkeys, sign out everywhere, sensitive
 settings) go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like
 info notices, so an existing Discord setup gets no new posts. An explicit
@@ -610,8 +623,9 @@ source; the only unlink in the whole flow removes a copy this call created and c
 existing entry needs a strict `If-Match` (one quoted ETag), is judged on the disk first, and runs under one write lock
 (a thread lock plus a `flock` on `.nightporch/lock`), so of two renames to one name exactly one wins. The journal
 (`.nightporch/journal.jsonl`, 0600, opened only through descriptors, at most 400 lines) records identity, size and
-mtime; undo is limited to rename, move and labels within the newest 50 changes, runs only if the entry is unchanged
-and the old name is free, and is refused otherwise instead of touching anything. Audit lines carry the operation word,
+mtime; undo covers rename, move, labels, copy, new folder and upload within the newest 50 changes, once each. It runs
+only if the entry is unchanged and the old name is free, and is refused otherwise instead of touching anything. Undoing a
+copy, a new folder (only while it is empty) or an upload moves the created object into the trash (3f-6). Audit lines carry the operation word,
 the actor and the id, never a name. Residual risk, as in the design: a foreign process of the same account can still
 race the final rename; the descriptors and the no-replace flag keep that to a refused change, not an overwrite.
 
@@ -709,8 +723,9 @@ read limit (at most 16 images of at most 300 KB per view).
 One server addition: after a successful change, `_files_changed(rec)` publishes the event `files.changed` carrying only
 the root id on the existing event stream (ordering and upload paths; the stream skips `files.*` for roles without
 `files.view`). The client treats it as "reload what is open". Permanent deletion reuses the on-demand second factor
-(`403 confirm required`); the 20-file limit answers `409` and is shown as a message, because the web layer has no
-send-code route.
+(`403 confirm required`). Above 20 files the server answers `409` with the exact number and touches nothing; the screen
+shows that number, and only when the person confirms it is the request sent again with it (`{"files": N}`). If the number
+changed in the meantime, the server refuses again with the new one.
 
 While wiring the screen, a race in `Catalog.set_root` was found and fixed: two simultaneous first requests on a root
 set by environment each registered a new random root id, so ids from the first answer returned 404 on the second. The
@@ -853,7 +868,9 @@ servers. Discord keeps counts by default.
   leak to a proxy.
 - Docker deployments must publish ports as `127.0.0.1:PORT:PORT`; a bare `PORT:PORT` bypasses host
   firewalls such as UFW.
-- Request bodies are capped at 8 KiB.
+- Request bodies are capped per path: 8 KiB on the internal server and on the web app's paths outside `/api/`,
+  100 KiB for a confidential note (`/internal/notes`, read only after the token check), 64 KiB under `/api/`, and
+  25 MiB for a file upload, which is streamed to disk and may take up to 15 minutes (3f-5).
 - One state folder, one `serve`: the process holds an exclusive lock on `run/instance.lock` and requires
   `PA_STATE_DIR` to be set explicitly, so two instances never share accounts and sessions by accident.
   `backup restore --to <folder>` moves an instance by restoring an archive into a new or empty, unused folder;
@@ -907,8 +924,13 @@ certainly refused (an error answer or no connection) does not count and its key 
 10 minutes; a call that may have gone out (a timeout after sending, a server error) still counts.
 Limits survive a restart.
 
-The assistant uses only the subscription, never paid usage. Before each chat turn the quota guard
-checks the last `rate_limit_event` Claude Code reported. It refuses the turn without starting any
+What the assistant may cost depends on the access mode (`PA_ACCESS_MODE`). In the mode `api` every token is
+billed: the spend guard (`spend.py`) books the cost Claude Code reports for each turn and refuses the next turn once the
+day or month cap is reached (`PA_SPEND_CAP_DAY_USD`, default 3; `PA_SPEND_CAP_MONTH_USD`, default 40). Turns that
+are already running can overrun a cap, so a spend limit in the Claude Console stays the outer bound.
+
+In the mode `subscription`, the default, the assistant uses only the subscription, never paid usage. Before each chat
+turn the quota guard checks the last `rate_limit_event` Claude Code reported. It refuses the turn without starting any
 model when the status is not `allowed`, when paid overage is in use, or when the five-hour or seven-day
 window has reached `PA_QUOTA_STOP` (default 90 %). A refusal lasts until the reported reset time, or
 15 minutes when that time is unknown, so one probe turn can refresh stale data. Paid overage gets no
@@ -928,8 +950,8 @@ session. A leading `!` forces the main session.
 | phase 3 | Task board with background helpers, approval scopes, completion notices, optional self-delegation, domain memory files with links (done); a read-only `sessions` view of other Claude Code sessions and `hooks snippet` (done); session control documented as not implemented | Helpers starting helpers or writing outside their notes (tool allowlist, write allowlist, scopes); quota drain by unattended work (lower threshold, caps, expiry); injection through delegated text and results (approval, delimiting, no result back into the main session); privacy of other projects' sessions (basename only, opt-in agents source, never forwarded) |
 | phase 4 | Notification layer with routes per kind and privacy by construction (done); Telegram as the owner's channel for notices, chat and approvals (done) | Private text in a third-party channel (counts and inert text, renderer-only sends); notice storms (per-kind limits, async queue); a stolen phone or token (owner binding, PIN for level 3, terminal-only resets, hijack detection) |
 | v2 | Conversational call (speech in/out via a realtime voice pipeline such as Pipecat or LiveKit Agents), optional LLM summary of status; sending to a waiting session only if Claude Code documents a stable mechanism (see SESSION-CONTROL.md) | Injection from session text into the voice model |
-| v3 | Mail reader: classify and summarise mail, write reply **drafts**; approval flow (chat or phone) before sending | Injection from mail content, separate process and credentials |
-| v4 | Voice dashboard (status, numbers, news) | Exposure of a web UI, auth |
+| v3 | Mail reader: classify mail, write reply **drafts**, optional summary by a local model, optional sorting into folders, sending an own draft after a level-3 approval (done, off until configured) | Injection from mail content, separate process and credentials |
+| v4 | Web app: sign-in with passkeys or codes, today view, approvals, settings, connections, file area, roadmap page (done, off until `PA_WEB=on`; chatting and reading mail in the app are not built); voice dashboard (open) | Exposure of a web UI, auth |
 | later | More providers (Telnyx, SIP), more languages, packaging (Docker image with 127.0.0.1 bindings); the agent as a planning partner that walks through open items with you (batched in small groups, each with a deadline or a condition, reminders in the digest) and records the decisions, deciding on its own only for non-critical matters; it reads your availability (work plan) and adapts the deadlines it proposes per day; a phone stage with speech and a wake word of its own (say the name, then the request, like the hotword of a built-in assistant), after checking feasibility on Android (background detection, battery, microphone permission, assistant role) | — |
 
 ## Open questions
