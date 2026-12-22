@@ -404,7 +404,7 @@ class ClaudeSession:
                 if not self._wait(proc, 1):
                     # Output closed but still alive: it can never answer again, so the next turn needs a new one.
                     self.close(timeout_s=0)
-                if self._resuming and not self._stopping and (proc.returncode or 0) >= 0:
+                if self._could_not_resume(proc):
                     raise self._resume_failed(self.stderr_tail())
                 raise BridgeError(f"Claude Code exited ({proc.returncode}): {self.stderr_tail()[-300:]}")
             try:
@@ -464,7 +464,15 @@ class ClaudeSession:
             self.close(timeout_s=0)
             raise BridgeError("Claude Code did not read the message in time")
         if failed:
+            if not self._wait(proc, 1):  # its exit status tells a lost conversation from a stopped process
+                self.close(timeout_s=0)  # alive but deaf: the next turn needs a new one
+            if self._could_not_resume(proc):
+                raise self._resume_failed(self.stderr_tail()) from failed[0]
             raise BridgeError(f"Claude Code stopped: {self.stderr_tail()[-300:]}") from failed[0]
+
+    def _could_not_resume(self, proc: subprocess.Popen) -> bool:
+        """Whether proc, started with --resume, ended by itself before it began the turn."""
+        return self._resuming and not self._stopping and (proc.returncode or 0) >= 0
 
     def _resume_failed(self, detail: str) -> BridgeError:
         """A process started with --resume ended before it began the turn: give up that conversation.

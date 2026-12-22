@@ -427,6 +427,20 @@ def test_a_conversation_that_cannot_be_resumed_is_given_up(tmp_path, mode):
     assert fresh.text == "echo: again" and fresh.session_id != first.session_id
 
 
+def test_a_failed_resume_is_noticed_when_the_message_was_not_read(tmp_path):
+    # Longer than a pipe holds: the write itself fails when the process ends without reading it.
+    script = script_bin(tmp_path, RESUME_FAILS.replace("MODE", "pass").replace("FAKE", repr(str(FAKE))))
+    session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=20)
+    try:
+        session.send("hello")
+        session.close()
+        with pytest.raises(BridgeError, match="could not resume"):
+            session.send("\N{GRINNING FACE}" * 20_000)
+        assert session.session_id is None and not session.turn_sent
+    finally:
+        session.close()
+
+
 def test_interrupting_a_resumed_turn_keeps_the_conversation(tmp_path):
     script = script_bin(tmp_path, RESUME_FAILS.replace("MODE", "time.sleep(20)").replace("FAKE", repr(str(FAKE))))
     session = ClaudeSession(make_config(tmp_path, script), turn_timeout_s=20)
