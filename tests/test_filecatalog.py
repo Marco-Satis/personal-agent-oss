@@ -370,6 +370,42 @@ def test_a_folder_that_cannot_be_read_for_a_moment_keeps_its_ids_and_labels(svc,
     assert (again["id"], again["labels"]) == (deep["id"], ["wichtig"])
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_folder_that_stays_unreadable_does_not_keep_deleted_files_elsewhere_alive(svc, rec):
+    put(rec, "locked/kept.txt")
+    put(rec, "locked/deep/kept2.txt")
+    put(rec, "gone/away.txt")
+    svc.scan(rec)
+    os.unlink(os.path.join(rec.root.path, "gone", "away.txt"))
+    os.rmdir(os.path.join(rec.root.path, "gone"))
+    path = os.path.join(rec.root.path, "locked")
+    os.chmod(path, 0)
+    try:
+        result = svc.scan(rec)
+        assert (result.complete, result.limited) == (False, "unreadable")
+        assert names(svc.search(rec, "away")) == [] and names(svc.search(rec, "gone")) == []
+        assert sorted(names(svc.search(rec, "kept"))) == ["kept.txt", "kept2.txt"]
+    finally:
+        os.chmod(path, 0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_cut_folder_next_to_an_unreadable_one_still_loses_no_rows(svc, rec, monkeypatch):
+    put(rec, "a-locked/x.txt")
+    for i in range(8):
+        put(rec, f"b/f{i}.txt")
+    svc.scan(rec)
+    monkeypatch.setattr(files, "MAX_DIR_ENTRIES", 5)
+    path = os.path.join(rec.root.path, "a-locked")
+    os.chmod(path, 0)
+    try:
+        assert svc.scan(rec).limited == "dir"
+    finally:
+        os.chmod(path, 0o700)
+    with svc.catalog._db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE kind='file'").fetchone()[0] == 9
+
+
 def test_a_huge_folder_is_cut_and_says_so(svc, rec, monkeypatch):
     monkeypatch.setattr(files, "MAX_DIR_ENTRIES", 5)
     for i in range(8):
