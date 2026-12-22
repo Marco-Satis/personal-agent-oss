@@ -51,6 +51,7 @@ SESSIONS_FILE = "sessions.json"
 VERSION = 1
 MAX_FILE_BYTES = 256 * 1024
 USER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+RESERVED_USERS = frozenset({"me", "shared", "system"})  # names the focus lists and records use for no account
 MIN_PASSWORD = 12
 MAX_PASSWORD = 1024
 SCRYPT_N = 2 ** 17
@@ -349,6 +350,8 @@ class Accounts:
                 raise AuthError("this account exists already; use reset")
             if user not in users and reset:
                 raise AuthError("no such account")
+            if user not in users and user in RESERVED_USERS:  # "me" would own the items of the sole owner
+                raise AuthError("this id is reserved; choose another one")
             if (user not in users and role == Role.OWNER.value and not SECOND_OWNER_READY
                     and any(isinstance(e, dict) and e.get("role") == Role.OWNER.value for e in users.values())):
                 # Two owners need the two-person chain for level 3 (MB334/MB352); until it exists a second owner

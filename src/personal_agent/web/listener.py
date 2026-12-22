@@ -724,8 +724,11 @@ class WebHandler(Handler):
                 items = rows(store.items(person, "focus", owner=owner, include_done_since=midnight))
                 kind = "own" if owner == me else "shared" if owner == SHARED else "other"
                 if items or kind != "other":
-                    lists.append({"kind": kind, "name": owner[:64] if kind == "other" else "", "items": items})
-            inbox = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "inbox")]
+                    name = self._shown_name(owner)[:64] if kind == "other" else ""
+                    lists.append({"kind": kind, "name": name, "items": items})
+            # "mine": whether this person may assign or drop the entry; other accounts' entries are only shown
+            inbox = [{"id": i.id, "text": i.text[:300], "mine": i.owner in (me, SHARED)}
+                     for i in store.items(person, "inbox")]
             joy = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "joy")]
             points = [{"id": q.id, "text": q.text[:300], "due": q.due, "condition": q.condition,
                        "minutes": q.minutes, "overdue": bool(q.due and q.due < today_iso)}
@@ -734,6 +737,14 @@ class WebHandler(Handler):
             log.warning("focus view failed: %s", type(exc).__name__)
             return {"unavailable": True}
         return {"lists": lists, "inbox": inbox, "joy": joy, "points": points}
+
+    def _shown_name(self, owner: str) -> str:
+        """The account name behind a list owner: OWNER_ID stands for the sole owner; for display only."""
+        if owner != OWNER_ID:
+            return owner
+        names = [user for user, role, password, totp, _ in self.web.accounts.people()
+                 if role == "owner" and password and totp]
+        return names[0] if len(names) == 1 else owner
 
     def _may_approve(self) -> bool:
         role = self._role()
@@ -1634,7 +1645,9 @@ class WebHandler(Handler):
         role = (self.web.accounts.get(user) or {}).get("role")
         self._notice(f"web: account {user} set up from {self._address()}", code="account", person=user)
         self._reply(200, {"authenticated": True, "user": user, "role": role, "csrf": csrf_token(session),
-                          "recovery_codes": codes}, [cookie(SESSION_COOKIE, session, SESSION_MAX_S)])
+                          "recovery_codes": codes},
+                    [cookie(SESSION_COOKIE, session, SESSION_MAX_S),
+                     cookie(DEVICE_COOKIE, device_token(self.web.key, user), DEVICE_MAX_S)])
 
     def _web_app(self, params: dict, query: str, body: bytes) -> None:
         target = static_file(self.dist_dir, params["rest"])

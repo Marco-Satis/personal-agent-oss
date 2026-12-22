@@ -124,6 +124,21 @@ def test_a_second_owner_is_refused_until_the_two_person_chain_exists(tmp_path, m
     assert dict((row[0], row[1]) for row in accounts.people())["lena"] == "owner"
 
 
+@pytest.mark.parametrize("name", ["me", "shared", "system"])
+def test_ids_with_a_meaning_of_their_own_are_no_accounts(tmp_path, name):
+    accounts = Accounts(tmp_path, Clock())
+    with pytest.raises(AuthError, match="reserved"):
+        accounts.start_setup(name, auth.Role.EMPLOYEE)
+    assert accounts.people() == []
+
+
+def test_an_existing_account_with_a_reserved_id_can_still_be_reset(tmp_path):
+    accounts = Accounts(tmp_path, Clock())
+    accounts.start_setup("anna", auth.Role.EMPLOYEE)
+    accounts.file.update(lambda data: data["users"].update(me=data["users"].pop("anna")))
+    assert accounts.setup_user(accounts.start_setup("me", reset=True)) == "me"
+
+
 def test_totp_and_recovery_codes_work_once(tmp_path):
     clock = Clock()
     accounts = Accounts(tmp_path, clock)
@@ -359,6 +374,8 @@ def test_setup_link_signs_in_and_the_cookie_is_strict(web):
     for flag in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict", "Max-Age=604800"):
         assert flag in line
     cookie = jar(headers)
+    device = parse_cookies(cookie)[auth.DEVICE_COOKIE]  # the browser of the setup is a known device from now on
+    assert auth.device_user(auth.server_key(config.state_dir), device) == "marco"
     code, _, state = call(base + "/api/session", headers={"Cookie": cookie})
     assert state == {"authenticated": True, "user": "marco", "role": "owner", "csrf": done["csrf"]}
     assert call(base + "/api/setup/begin", "POST", {"token": token})[0] == 401  # the link works once
@@ -392,7 +409,7 @@ def test_password_then_authenticator_and_each_code_once(web):
     assert code == 200 and body == {"next": "totp"}
     pending = jar(headers)
     assert PENDING_COOKIE in pending and SESSION_COOKIE not in pending
-    used = totp_code(secret, totp_step(time.time()))  # the setup used the current step
+    used = totp_code(secret, Accounts(config.state_dir).get("marco")["totp"]["last_step"])  # the step of the setup
     assert call(base + "/api/login/totp", "POST", {"code": used}, {"Cookie": pending})[0] == 401
     assert call(base + "/api/login/totp", "POST", {"code": "123456"})[0] == 401  # no pending cookie
     fresh = totp_code(secret, totp_step(time.time()) + 1)
