@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from personal_agent.audit import read_audit
 from personal_agent.config import Config
 from personal_agent.remote import ApprovalInbox, render_page
 from personal_agent.server import Agent, make_server
@@ -227,6 +228,50 @@ def test_serve_sends_after_the_page_with_the_send_pin(served):
     assert served.service.on_wrong_code == served.inbox.lockout.record_wrong  # wrong send codes count in serve
 
 
+def ask_to_send(served):
+    return in_thread(lambda: http("POST", f"{served.base}/internal/mail-send",
+                                  json.dumps({"ref": "abc123"}).encode(), bearer(), timeout=30))
+
+
+@pytest.mark.parametrize("ending", ["allow", "deny", "no channel"])
+def test_every_asked_send_leaves_one_audit_line(served, ending):
+    if ending == "no channel":
+        served.notifier.ok = False
+    thread, _ = ask_to_send(served)
+    if ending != "no channel":
+        assert approve_on_the_page(served, decision=ending)[0] == 200
+    thread.join(10)
+    [line] = read_audit(served.agent.config.state_dir)
+    allow = ending == "allow"
+    assert {k: line[k] for k in ("scope", "channel", "tool", "level", "decision")} == {
+        "scope": "mail", "channel": "discord", "tool": "mail_send", "level": 3,
+        "decision": "allow" if allow else "deny"}
+    assert line["reason"] == ("approved on the one-time page" if allow
+                              else "denied, expired or no approval page available")
+    text = json.dumps(line)
+    assert SPIN not in text and "example.org" not in text and "Hallo" not in text
+
+
+def test_a_send_too_long_for_the_page_is_audited_as_not_asked(served, monkeypatch):
+    monkeypatch.setattr(served.service, "send_draft",
+                        lambda ref, approve, **kw: ("not sent", not approve("x" * 5000)))
+    thread, _ = ask_to_send(served)
+    thread.join(10)
+    [line] = read_audit(served.agent.config.state_dir)
+    assert line["decision"] == "deny" and line["reason"].startswith("not asked:") and served.notifier.posts == []
+
+
+def test_a_failing_audit_log_does_not_stop_the_send(served, monkeypatch):
+    def full(*args, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("personal_agent.server.record_approval", full)
+    thread, box = ask_to_send(served)
+    assert approve_on_the_page(served)[0] == 200
+    thread.join(10)
+    assert json.loads(box["result"][1])["error"] is False
+
+
 def test_the_page_without_a_send_pin_asks_again(served):
     thread, box = in_thread(lambda: http("POST", f"{served.base}/internal/mail-send",
                                          json.dumps({"ref": "abc123"}).encode(), bearer(), timeout=30))
@@ -319,6 +364,7 @@ def test_mail_send_via_serve_end_to_end(served):
     thread.join(10)
     assert box["result"] == ("sent from work@example.org", False)
     assert lines and "send code" in lines[0] and SPIN not in " ".join(lines)
+    assert "confirmation word" in lines[0] and "PIN" not in lines[0]
 
 
 @pytest.mark.parametrize("status,needle", [(401, "PA_API_TOKEN"), (429, "another send"), (503, "approval page"),

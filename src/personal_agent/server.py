@@ -43,6 +43,7 @@ import json
 import logging
 import re
 import signal
+import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +55,7 @@ from .conversation import Call, CallRegistry
 from .devchat import WAIT_S
 from .escalation import EscalationPolicy, Event
 from .approval import CONFIRM_WORD, ApprovalRequest, Level
+from .audit import record_approval
 from .confidential import (
     MAX_NOTE_BODY, NOTE_ID_RE, NOTE_TOKEN_FILE, NoteStore, ensure_note_token, parse_note, render_note_message,
     render_note_page, render_note_text, texts as note_texts,
@@ -270,8 +272,8 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 15  # public clients on /approve/ and /twilio/ must not hold a thread forever
 
     def log_message(self, fmt: str, *args) -> None:  # route through logging, without paths or queries
-        try:
-            path = urllib.parse.urlsplit(self.path).path  # as routed: an absolute-form target is redacted too
+        try:  # http.server refuses a broken request line before it sets path (and command): log it, do not crash
+            path = urllib.parse.urlsplit(getattr(self, "path", "")).path  # as routed: absolute-form is redacted too
         except ValueError:  # e.g. "http://[x/" on a 400: logged without any part of it
             path = "…"
         if path.startswith(APPROVE_PREFIX):
@@ -282,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
             path = INTERNAL_PREFIX + "/…" + ("/cancel" if path.endswith("/cancel") else "")
         elif path.startswith(CHAT_PATH + "/"):
             path = CHAT_PATH + "/…"
-        log.debug("%s %s", self.command, path)
+        log.debug("%s %s", getattr(self, "command", None) or "-", path or "-")
 
     def _send(self, code: int, body: str, content_type: str, headers: dict[str, str] | None = None) -> None:
         data = body.encode()
@@ -411,6 +413,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             event = Event.from_dict(json.loads(body.decode() or "{}"))
+        except RecursionError:  # deeply nested JSON inside the size limit
+            self._json(400, {"error": "invalid JSON"})
+            return
         except (ValueError, UnicodeDecodeError) as exc:
             self._json(400, {"error": str(exc)})
             return
@@ -445,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             data = json.loads(body.decode() or "{}")
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             self._json(400, {"error": "invalid JSON"})
             return
         if not isinstance(data, dict):
@@ -489,7 +494,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             data = json.loads(body.decode() or "{}")
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             data = None
         if not isinstance(data, dict):
             self._json(400, {"error": "invalid request"})
@@ -555,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             data = json.loads(body.decode() or "{}")
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             data = None
         ref = data.get("ref") if isinstance(data, dict) else None
         if not isinstance(ref, str) or set(data) != {"ref"} or not REF_RE.fullmatch(ref):
@@ -574,8 +579,12 @@ class Handler(BaseHTTPRequestHandler):
             page = RemoteChannel.page_summary(ApprovalRequest(
                 tool_name="mail_send", level=Level.DANGER, summary=summary, tool_use_id=None, scope_label="mail"))
             if len(page) > 2000:  # the page shows everything that goes out, or nothing is asked
+                self._audit_send(inbox, False, "not asked: the text does not fit on the approval page")
                 return False
-            return inbox.ask_send_pin("mail_send", page, timeout_s) or False
+            code = inbox.ask_send_pin("mail_send", page, timeout_s)
+            self._audit_send(inbox, bool(code), "approved on the one-time page" if code
+                             else "denied, expired or no approval page available")
+            return code or False
 
         try:
             text, error = service.send_draft(ref, approve, on_wrong_code=inbox.lockout.record_wrong)
@@ -586,6 +595,14 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.agent.mail_send_lock.release()
         self._json(200, {"text": text, "error": bool(error)})
+
+    def _audit_send(self, inbox: ApprovalInbox, allow: bool, reason: str) -> None:
+        """One audit line per asked send: no recipient, subject or code. A full disk never stops the answer."""
+        try:
+            record_approval(self.agent.config.state_dir, scope="mail", channel=inbox.page_route(), tool="mail_send",
+                            level=int(Level.DANGER), allow=allow, reason=reason)
+        except (OSError, ValueError) as exc:
+            log.warning("audit log failed: %s", type(exc).__name__)
 
     # --- confidential notes: local API (confidential.py) ---
 
@@ -695,8 +712,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 error = _page_text(language, outcome)
             self._html(200, render_page(entry, language, error))
-        elif outcome in ("locked", "code_locked"):
+        elif outcome in ("locked", "pin_disabled", "code_locked"):
             self._html(403, render_message(_page_text(language, outcome), language))
+        elif outcome == "checking":
+            self._html(409, render_message(_page_text(language, outcome), language))
         elif outcome == "bad_csrf":
             self._html(403, render_message(_page_text(language, "rejected"), language))
         elif outcome == "bad_request":
@@ -778,9 +797,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, render_twiml(turn, action), "text/xml")
 
 
+class _Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:  # noqa: ANN001 - socketserver signature
+        """Only the type, never a traceback with request data or the client address on stderr."""
+        log.warning("connection failed: %s", getattr(sys.exc_info()[0], "__name__", "?"))
+
+
 def make_server(agent: Agent) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"agent": agent})
-    return ThreadingHTTPServer((agent.config.bind_host, agent.config.port), handler)
+    return _Server((agent.config.bind_host, agent.config.port), handler)
 
 
 def _watch_loop(agent: Agent, stop: threading.Event, interval_s: int = 60) -> None:

@@ -6,14 +6,19 @@ log would hold every file the assistant looked at. The one exception is a plugin
 allowed run is logged with the skill's name (taken from the checked plugin, never from the
 request), because a skill can steer a whole turn.
 
-A line holds the time, the session (`main` or a helper task), the channel the person answers
-on (`chat`, `telegram`), the tool name, the level, allow/deny and the reason, which is one of
-the broker's own fixed texts. It never holds the tool input (paths, mail text, notes) or
-anything a sender wrote. The log is append-only for the agent, 0600, capped at MAX_BYTES (the
-oldest lines go first); `personal-agent audit` shows the newest lines.
+A line holds the time, the scope (`main`, a helper task, `mail` or `web`), the channel, the tool
+name, the level, allow/deny and the reason, which is one of our own fixed texts. The channel is
+where the asking session runs (`chat`, `telegram`), not where the person answered: a chat approval
+decided on the one-time page still says `chat`. Two kinds of lines name the deciding side instead:
+`web` (denied in the app) and a mail send, which names the route of its one-time page (`ntfy`,
+`discord`). A line never holds the tool input (paths, mail text, notes) or anything a sender wrote.
+The log is append-only for the agent, 0600, capped at MAX_BYTES (the oldest lines go first);
+`personal-agent audit` shows the newest lines.
 
 With roles (M4) a line can name the person who answered (`person`, a login id, never a name
-from outside). Changes to shared state (for example the focus lists) get their own lines
+from outside). One owner can appear under two ids: `me` for changes made in the terminal or a
+chat, which know no accounts, and the account name for changes made in the app.
+Changes to shared state (for example the focus lists) get their own lines
 (`action: "change"`): who changed it (`person`), whether the person or the assistant acting
 for the person did it (`actor`), the area, the operation and a target such as `item:12`.
 Item texts, list contents and settings values are never written, only ids and fixed words.

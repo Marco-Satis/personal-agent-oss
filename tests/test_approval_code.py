@@ -93,7 +93,7 @@ def test_a_second_tap_during_the_check_burns_no_second_try():
     inbox = inbox_with(check)
     entry = inbox.register("mcp__mail__delete", 3, SUMMARY, 120)
     assert inbox.resolve(entry.id, entry.csrf, "allow", "confirm", "", CODE) == "ok"
-    assert answers == ["invalid"] and calls == [CODE]
+    assert answers == ["checking"] and calls == [CODE]
 
 
 def test_a_used_code_burns_no_try_and_counts_nowhere():
