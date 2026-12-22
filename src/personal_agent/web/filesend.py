@@ -1,4 +1,4 @@
-"""Delivery of file content to the browser (package D2 of the file management, design MB622 3.6).
+"""Delivery of file content to the browser (package D2 of the file management).
 
 Pure helpers, no I/O and no listener state beyond three small counters:
 

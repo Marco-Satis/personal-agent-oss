@@ -15,7 +15,7 @@ lock: users.json (accounts) and sessions.json (only hashes of session tokens).
 - Lockouts: per account and client address the wait grows after the fifth failure (1, 2, 4 ... 60
   min); per account at most 20 failures an hour over all addresses. Kept in memory: a restart clears
   them, which an attacker cannot trigger from outside.
-- Daily cap (W-M2): 50 wrong second-factor codes (authenticator or recovery code after a right
+- Daily cap: 50 wrong second-factor codes (authenticator or recovery code after a right
   password, or the confirmation code inside a session) lock the codes of that account for 24 hours.
   Saved in users.json, so a restart does not open it; a right code does not reset the count. While
   locked the authenticator code is refused even when it is right; only a passkey sign-in or a recovery
@@ -62,9 +62,9 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * 1024 * 1024
 SETUP_TTL_S = 15 * 60
-SECOND_OWNER_READY = False  # flips to True with the two-person chain for level 3 (MB334/MB352); tests set it
+SECOND_OWNER_READY = False  # flips to True with the two-person chain for level 3; tests set it
 PENDING_TTL_S = 5 * 60
-PENDING_MAX_FAILS = 5  # wrong second factors before a passed password is discarded (review W-M2)
+PENDING_MAX_FAILS = 5  # wrong second factors before a passed password is discarded
 SESSION_IDLE_S = 12 * 3600
 SESSION_MAX_S = 7 * 24 * 3600
 SESSION_TOUCH_S = 300
@@ -77,7 +77,7 @@ MAX_PASSKEYS = 10
 FREE_FAILURES = 5
 MAX_WAIT_S = 3600
 ACCOUNT_FAILURES_PER_HOUR = 20   # beyond: one try a minute per account, a brake, never a lock-out
-CODE_FAILS_PER_DAY = 50          # wrong second-factor codes per account and window; then the codes are locked (W-M2)
+CODE_FAILS_PER_DAY = 50          # wrong second-factor codes per account and window; then the codes are locked
 CODE_WINDOW_S = 24 * 3600        # the window of that count, from the first wrong code
 CODE_LOCK_S = 24 * 3600          # how long the lock lasts; a passkey or a recovery code opens it earlier
 ADDRESS_FAILURES_PER_HOUR = 30   # one address over all accounts
@@ -166,7 +166,7 @@ _DUMMY: dict[int, str] = {}
 
 
 def prepare() -> None:
-    """Compute the dummy hash at start, so the first unknown account takes no longer (review N7)."""
+    """Compute the dummy hash at start, so the first unknown account takes no longer."""
     _dummy_hash()
 
 
@@ -243,7 +243,7 @@ def _recovery_hash(code: str) -> str:
 
 
 def private_dir(directory: Path) -> Path:
-    """Create state_dir/web with 0700, or tighten an existing one that we own (review 24.11.)."""
+    """Create state_dir/web with 0700, or tighten an existing one that we own."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         info = os.stat(directory, follow_symlinks=False)
@@ -258,7 +258,7 @@ class _LockedFile:
     """Read-modify-write of one private JSON file under an flock.
 
     A file that exists but cannot be read (wrong owner, damaged, newer version, I/O error) is never
-    replaced by an empty one: the update fails instead (review 24.11., M2). Before every write the
+    replaced by an empty one: the update fails instead. Before every write the
     previous state is kept as `<name>.last-good`; reads fall back to it. Nothing is written when the
     change left the data as it was (e.g. a wrong code).
     """
@@ -357,7 +357,7 @@ class Accounts:
                 raise AuthError("this id is reserved; choose another one")
             if (user not in users and role == Role.OWNER.value and not SECOND_OWNER_READY
                     and any(isinstance(e, dict) and e.get("role") == Role.OWNER.value for e in users.values())):
-                # Two owners need the two-person chain for level 3 (MB334/MB352); until it exists a second owner
+                # Two owners need the two-person chain for level 3; until it exists a second owner
                 # would leave every level-3 approval waiting for nobody. An account that is created but not yet
                 # set up counts here as well, so it cannot be slipped in before the first owner's setup ends.
                 raise AuthError("a second owner needs the two-person approval chain, which is not built yet")
@@ -446,7 +446,7 @@ class Accounts:
 
         return self.file.update(change)  # type: ignore[return-value]
 
-    # --- daily cap of wrong codes (W-M2) ---
+    # --- daily cap of wrong codes ---
 
     @staticmethod
     def _lock_active(fails: object, now: float) -> bool:
@@ -564,7 +564,7 @@ class Accounts:
             entry = self._users(data).get(user)
             for key in (entry.get("passkeys") or []) if isinstance(entry, dict) else []:
                 if isinstance(key, dict) and key.get("id") == cid:
-                    # only upwards: two parallel sign-ins must not set the counter back (review W-N3)
+                    # only upwards: two parallel sign-ins must not set the counter back
                     key["count"] = max(int(count), int(key.get("count") or 0))
 
         self.file.update(change)
@@ -749,7 +749,7 @@ class Pending:
 
 
 def address_key(address: str) -> str:
-    """The lockout key of a client address: IPv6 per /64, since one host owns a whole /64 (review N6)."""
+    """The lockout key of a client address: IPv6 per /64, since one host owns a whole /64."""
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -760,13 +760,13 @@ def address_key(address: str) -> str:
 
 
 class Lockout:
-    """Brakes against guessing, checked and counted in one step (review N3).
+    """Brakes against guessing, checked and counted in one step.
 
     - per (account, address): FREE_FAILURES free tries, then a growing wait (1, 2, 4 ... 60 min);
     - per account over all addresses: beyond ACCOUNT_FAILURES_PER_HOUR one try a minute. A brake, not a
-      lock-out, so nobody can shut the owner out for an hour (review M3); a device that signed in before
+      lock-out, so nobody can shut the owner out for an hour; a device that signed in before
       (`known_device`) is not slowed by it at all;
-    - per address over all accounts: beyond ADDRESS_FAILURES_PER_HOUR one try a minute (review N2).
+    - per address over all accounts: beyond ADDRESS_FAILURES_PER_HOUR one try a minute.
 
     `attempt` counts the try at once; `success` takes it back. Kept in memory: a restart clears it.
     """
@@ -825,9 +825,9 @@ class Lockout:
                     recent.pop()
 
 
-WRITES_PER_MINUTE = 60          # every writing route, per signed-in session (MB621)
+WRITES_PER_MINUTE = 60          # every writing route, per signed-in session
 SENSITIVE_WRITES_PER_MINUTE = 10  # drop, settings and secrets: the narrower bucket
-PASSKEY_BEGINS_PER_MINUTE = 20  # public sign-in challenges per client address (C3-05)
+PASSKEY_BEGINS_PER_MINUTE = 20  # public sign-in challenges per client address
 NOTICED_WRITES = 3              # writes that each cause a security notice: new push devices, feedback ...
 NOTICED_WINDOW_S = 10 * 60      # ... per this window, the one in which the notifier sends at most ten notices
 RATE_WINDOW_S = 60
@@ -835,7 +835,7 @@ MAX_RATE_SESSIONS = 1_000
 
 
 class RateLimit:
-    """A sliding window of writing calls per session (MB621): too many in a minute get a wait, never a lock-out.
+    """A sliding window of writing calls per session: too many in a minute get a wait, never a lock-out.
 
     `hit` counts the call at once, before anything is run, so refused calls (401/403/400) count too and
     guessing cannot be used to dodge the limit. A call over the limit is not counted again, so the wait
@@ -878,7 +878,7 @@ class RateLimit:
             return 0
 
 
-# --- known devices (review M3) --------------------------------------------------------------------------
+# --- known devices --------------------------------------------------------------------------------------
 
 DEVICE_COOKIE = "__Host-pa_device"
 DEVICE_MAX_S = 365 * 24 * 3600

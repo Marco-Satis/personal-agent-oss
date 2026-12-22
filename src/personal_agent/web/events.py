@@ -8,7 +8,7 @@ HEARTBEAT_S seconds keeps proxies and the 15 s socket timeout happy, and a strea
 MAX_STREAM_S so a browser reconnects instead of holding a thread forever.
 
 Event ids are "<boot>-<n>": `boot` is random per start of serve, so a browser that reconnects after a
-restart with an id of the old run gets `reset` instead of a silently wrong replay (review 02.12.2026).
+restart with an id of the old run gets `reset` instead of a silently wrong replay.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ import threading
 
 RING = 200
 MAX_STREAMS = 8
-# One person cannot take every live slot (audit F14). 4 and not 2: the app now shares one stream per tab,
-# and a second tab or the old stream of a screen that is still closing must not lock the person out (C3-02).
+# One person cannot take every live slot. 4 and not 2: the app now shares one stream per tab,
+# and a second tab or the old stream of a screen that is still closing must not lock the person out.
 MAX_STREAMS_PER_PERSON = 4
 HEARTBEAT_S = 15.0
 MAX_STREAM_S = 30 * 60
@@ -63,7 +63,7 @@ class EventHub:
 
     def _since(self, last_id: int) -> list[tuple[int, str, dict]] | None:
         if last_id < 0 or last_id > self._next - 1:
-            return None  # an id from another run or a negative one: the app reloads (T-26, review 02.12.)
+            return None  # an id from another run or a negative one: the app reloads
         if last_id == self._next - 1:
             return []
         if self._events and last_id < self._events[0][0] - 1:

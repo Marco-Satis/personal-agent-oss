@@ -158,7 +158,7 @@ def cookie(name: str, value: str, max_age: int) -> str:
     return f"{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max(0, int(max_age))}"
 
 
-# Writing routes with the narrower bucket: dropping an entry, settings and everything that holds secrets (MB621).
+# Writing routes with the narrower bucket: dropping an entry, settings and everything that holds secrets.
 SENSITIVE_WRITES = frozenset({"focus_drop", "settings_put", "secret_put", "secret_delete", "mail_accounts_put",
                               "mail_accounts_delete", "feedback", "files_trash_purge", "files_trash_empty"})
 
@@ -170,15 +170,15 @@ class WebState:
         self.accounts = Accounts(state_dir)
         self.sessions = Sessions(state_dir)
         self.lockout = Lockout()
-        self.rate = RateLimit()  # writing calls per session (MB621)
-        self.key = server_key(state_dir)  # known-device cookies (review M3)
-        prepare()  # the dummy hash, so the first unknown account takes no longer (review N7)
+        self.rate = RateLimit()  # writing calls per session
+        self.key = server_key(state_dir)  # known-device cookies
+        prepare()  # the dummy hash, so the first unknown account takes no longer
         self.pending_login = Pending()           # password passed, second factor missing
         self.pending_setup = Pending(ttl_s=900)  # TOTP secret shown on the setup page, not yet confirmed
         self.pending_passkey = Pending()         # passkey registration challenges (signed in): one use, 5 minutes
-        # sign-in challenges are public: their own pot, so a flood of them cannot push out a registration (C3-05)
+        # sign-in challenges are public: their own pot, so a flood of them cannot push out a registration
         self.pending_passkey_login = Pending()
-        self.passkey_rate = RateLimit(general=PASSKEY_BEGINS_PER_MINUTE)  # begin calls per client address (C3-05)
+        self.passkey_rate = RateLimit(general=PASSKEY_BEGINS_PER_MINUTE)  # begin calls per client address
         # what an account can trigger at will must not use up the notices a foreign sign-in needs
         self.feedback_notices = RateLimit(general=NOTICED_WRITES, window_s=NOTICED_WINDOW_S)  # all accounts together
         self.push_adds = RateLimit(general=NOTICED_WRITES, window_s=NOTICED_WINDOW_S)         # per account
@@ -275,7 +275,7 @@ class WebHandler(Handler):
         super().end_headers()
 
     def client_ip(self) -> Address | None:
-        forwarded = ", ".join(self.headers.get_all("X-Forwarded-For") or [])  # every header line (review N5)
+        forwarded = ", ".join(self.headers.get_all("X-Forwarded-For") or [])  # every header line
         return client_ip(str(self.client_address[0]), forwarded or None, self.agent.config.trusted_proxies)
 
     def _read_body(self, limit: int = MAX_BODY) -> bytes | None:
@@ -322,7 +322,7 @@ class WebHandler(Handler):
                 self._json(401, {"error": "unauthorized"})
                 return
             self.session_token, self.user = session
-            if method != "GET":  # before any check, so refused calls count too (MB621)
+            if method != "GET":  # before any check, so refused calls count too
                 wait = self.web.rate.hit(self.session_token, route.name in SENSITIVE_WRITES)
                 if wait:
                     self._rate_limited(wait)
@@ -333,7 +333,7 @@ class WebHandler(Handler):
                 self._json(403, {"error": "forbidden"})
                 return
             if route.access == "confirm" and not self.web.sessions.confirmed(self.session_token):
-                self._json(403, {"error": "confirm required"})  # fail closed (review M4)
+                self._json(403, {"error": "confirm required"})  # fail closed
                 return
         elif route.access == "public" and method != "GET" and not self._same_origin():
             self._json(403, {"error": "forbidden"})  # sign-in forms only from the app itself (login CSRF)
@@ -431,7 +431,7 @@ class WebHandler(Handler):
             if notifier is None:
                 return
             try:
-                notifier.send("security", lambda _target: text, key=key)  # own kind, ntfy by default (MB412)
+                notifier.send("security", lambda _target: text, key=key)  # own kind, ntfy by default
             except Exception as exc:  # noqa: BLE001 - a notice never blocks a sign-in
                 log.warning("sign-in notice failed: %s", type(exc).__name__)
 
@@ -443,7 +443,7 @@ class WebHandler(Handler):
             if replaces and via_push == "queued":
                 # A subscription takes it; ntfy follows only if the push reaches nobody. "limited" (same key within the
                 # hour, or the rate cap) sends no push at all, so ntfy stays the way out: a second sign-in with stolen
-                # credentials must not go unreported (review 17.12., C3-01).
+                # credentials must not go unreported.
                 send_ntfy = False
         if send_ntfy:
             ntfy()
@@ -457,13 +457,13 @@ class WebHandler(Handler):
                      cookie(DEVICE_COOKIE, device_token(self.web.key, user), DEVICE_MAX_S)])
 
     def _code_locked(self) -> None:
-        """The answer for a refused code while the account's daily cap is reached (W-M2). The caller passed the
+        """The answer for a refused code while the account's daily cap is reached. The caller passed the
         password or holds a session, so naming the reason tells nobody anything new."""
         self._reply(423, {"error": "locked", "detail": "too many wrong codes today: sign in with a passkey or a "
                                                        "recovery code"})
 
     def _wrong_code(self, user: str) -> None:
-        """Count one wrong second-factor code toward the daily cap; the notice names no code (W-M2)."""
+        """Count one wrong second-factor code toward the daily cap; the notice names no code."""
         try:
             locked = self.web.accounts.note_wrong_code(user)
         except OSError as exc:  # the code is refused anyway and the in-memory brakes still hold
@@ -525,14 +525,14 @@ class WebHandler(Handler):
         if not unlocks and self.web.accounts.code_locked(user):
             self._code_locked()
             return
-        key = "2fa:" + user  # its own counter: guessing passwords never blocks the second step (review M3)
+        key = "2fa:" + user  # its own counter: guessing passwords never blocks the second step
         wait = self.web.lockout.attempt(key, self._address(), self._known_device(user))
         if wait:
             self._too_many(wait)
             return
         if not check(user, data.get("code")):
             self._wrong_code(user)
-            if self.web.pending_login.fail(pending):  # the password was right: someone may be guessing (W-M2)
+            if self.web.pending_login.fail(pending):  # the password was right: someone may be guessing
                 self._notice(f"web: {PENDING_MAX_FAILS} wrong second factors after a correct password for {user} "
                              f"from {self._address()}; that sign-in was discarded", code="second_factor", person=user)
             self._json(401, {"error": "sign-in failed"})
@@ -726,7 +726,7 @@ class WebHandler(Handler):
 
         def row(i) -> dict:
             out = {"id": i.id, "text": i.text[:300], "done": i.status == "done"}
-            if i.waiting_for and i.status == "open":  # J3: absent when the item is not waiting (backwards compatible)
+            if i.waiting_for and i.status == "open":  # absent when the item is not waiting (backwards compatible)
                 out["waiting"] = {"for": i.waiting_for[:100], "until": i.waiting_until,
                                   "overdue": bool(i.waiting_until and i.waiting_until < today_iso)}
             return out
@@ -748,7 +748,7 @@ class WebHandler(Handler):
             joy = [{"id": i.id, "text": i.text[:300]} for i in store.items(person, "joy")]
             points = [{"id": q.id, "text": q.text[:300], "due": q.due, "condition": q.condition,
                        "minutes": q.minutes, "overdue": bool(q.due and q.due < today_iso)}
-                      for q in store.points(person)]  # data only for now, the app screen follows (steward V0)
+                      for q in store.points(person)]  # the app lists them as open points
         except (FocusError, sqlite3.Error, OSError) as exc:
             log.warning("focus view failed: %s", type(exc).__name__)
             return {"unavailable": True}
@@ -776,7 +776,7 @@ class WebHandler(Handler):
         everybody who sees approvals gets `approval.resolved`, so their list empties; a new entry that is gone
         or not theirs is skipped (fail closed)."""
         if allowed(self._role(), "approve.level3") or kind == "approval.resolved":
-            return True  # owners see all; a decided id opens nothing any more (review 2, A4)
+            return True  # owners see all; a decided id opens nothing any more
         inbox = self.agent.approvals
         entry = inbox.get(str(data.get("id", ""))) if inbox is not None else None
         return entry is not None and bool(self._visible([entry]))
@@ -885,7 +885,7 @@ class WebHandler(Handler):
         hub = self.web.events
         person = self.user or ""
         role = self._role()
-        # approval ids open /approve/<id>: only people who may decide approvals get them (Tiefen-Audit T-02)
+        # approval ids open /approve/<id>: only people who may decide approvals get them
         sees_approvals = allowed(role, "approve.level2", own=True) or allowed(role, "approve.level3")
         sees_files = allowed(role, "files.view", own=False)  # "the file area changed" is for the people who may open it
         if not hub.open_stream(person):
@@ -903,7 +903,7 @@ class WebHandler(Handler):
             while time.monotonic() - started < live.MAX_STREAM_S:
                 batch = hub.wait(last, live.HEARTBEAT_S)
                 if self.web.sessions.peek(self.session_token) != self.user:
-                    break  # signed out (here or everywhere): end the stream within one heartbeat (audit F14)
+                    break  # signed out (here or everywhere): end the stream within one heartbeat
                 if batch is None:
                     last = hub.last_id  # with an id of this run, so the next reconnect does not reset again
                     self.wfile.write(f"id: {hub.boot}-{last}\nevent: reset\ndata: {{}}\n\n".encode())
@@ -1037,7 +1037,7 @@ class WebHandler(Handler):
             self._json(400, {"error": "invalid request"})
         except LimitError:
             self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
-        except FilesError:  # review A6: any other refusal gets a fixed answer instead of a bare 500
+        except FilesError:  # any other refusal gets a fixed answer instead of a bare 500
             self._json(500, {"error": "the request failed"})
         else:
             self._json(200, {"root": service.public_root(rec), **result})
@@ -1142,7 +1142,7 @@ class WebHandler(Handler):
             self._json(409, {"error": "cannot be undone", "reason": str(exc)})
         except filetrash.OriginMissing:
             self._json(409, {"error": "origin folder missing"})
-        except filetrash.TooMany as exc:  # F-04: the person confirms the exact count and sends it again as `files`
+        except filetrash.TooMany as exc:  # the person confirms the exact count and sends it again as `files`
             self._json(409, {"error": "too many files", "files": exc.count, "limit": filetrash.MAX_PERMANENT_FILES,
                              "reason": "more files than the limit: send the current number as `files` to confirm"})
         except QuotaError:
@@ -1151,14 +1151,14 @@ class WebHandler(Handler):
             self._json(409, {"error": "the file root is not available"})
         except InvalidName as exc:
             self._json(400, {"error": "invalid request", "reason": str(exc)})
-        except FilesBusy:  # review A7: a class, not a look at the message text
+        except FilesBusy:  # a class, not a look at the message text
             self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
         except LimitError as exc:
             self._json(400, {"error": "invalid request", "reason": str(exc)})
         except OpError:
             self._json(500, {"error": "the change failed"})
         else:
-            try:  # ids and fixed words only, never a name (MB621)
+            try:  # ids and fixed words only, never a name
                 target, count = target_of(result) if target_of else (f"file:{result['id']}", None)
                 record_change(self.agent.config.state_dir, person=self.user or "?", actor="person", area="files",
                               op=op, target=target, count=count)
@@ -1204,7 +1204,7 @@ class WebHandler(Handler):
             need_match=False, need_id=False)
 
     def _files_read_rate(self) -> bool:
-        """True when the read may go on; otherwise the 429 is sent (journal and trash list count like every file read, F-06)."""
+        """True when the read may go on; otherwise the 429 is sent (journal and trash list count as file reads)."""
         wait = self.web.file_rate.hit(self.session_token or "")
         if wait:
             self._rate_limited(wait)
@@ -1410,7 +1410,7 @@ class WebHandler(Handler):
         except FilesError as exc:
             self._upload_refused(exc)
         else:
-            try:  # ids and fixed words only, never a name or content (MB621)
+            try:  # ids and fixed words only, never a name or content
                 record_change(config.state_dir, person=self.user or "?", actor="person", area="files",
                               op="upload", target=f"file:{result['id']}")
             except OSError:
@@ -1445,7 +1445,7 @@ class WebHandler(Handler):
                 self._json(409, {"error": "changed, try again"})
             elif isinstance(exc, InvalidName):
                 self._json(400, {"error": "invalid request", "reason": str(exc)})
-            elif isinstance(exc, FilesBusy):  # review A7: a class, not a look at the message text
+            elif isinstance(exc, FilesBusy):  # a class, not a look at the message text
                 self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
             elif isinstance(exc, LimitError):
                 self._json(400, {"error": "invalid request", "reason": str(exc)})
@@ -1505,7 +1505,7 @@ class WebHandler(Handler):
         except RootError:
             self._json(409, {"error": "the file root is not available"})
             return
-        except FilesBusy:  # C3-04: Busy is a LimitError, but a busy area is no oversized file
+        except FilesBusy:  # Busy is a LimitError, but a busy area is no oversized file
             self._reply(503, {"error": "busy, try again"}, extra={"Retry-After": "2"})
             return
         except LimitError:
@@ -1594,7 +1594,7 @@ class WebHandler(Handler):
         self._json(200, {"ok": True})
 
     def _web_login_passkey_begin(self, params: dict, query: str, body: bytes) -> None:
-        wait = self.web.passkey_rate.hit(self._address())  # public route: every call counts (C3-05)
+        wait = self.web.passkey_rate.hit(self._address())  # public route: every call counts
         if wait:
             self._rate_limited(wait)
             return
@@ -1643,7 +1643,7 @@ class WebHandler(Handler):
 
     def _setup_guard(self, data: dict | None) -> tuple[str, str] | None:
         """(token, user) of a valid setup link, or None after an answer was sent."""
-        key = "setup@" + self._address()  # per address only: a 256-bit link needs no global cap (review N1)
+        key = "setup@" + self._address()  # per address only: a 256-bit link needs no global cap
         wait = self.web.lockout.attempt(key, self._address())
         if wait:
             self._too_many(wait)
@@ -1748,7 +1748,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
     def handle_error(self, request, client_address) -> None:  # noqa: ANN001
-        """Only the type, never a traceback with request data (review N4)."""
+        """Only the type, never a traceback with request data."""
         log.warning("web connection failed: %s", getattr(sys.exc_info()[0], "__name__", "?"))
 
 

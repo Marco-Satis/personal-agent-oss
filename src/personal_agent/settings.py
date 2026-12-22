@@ -51,7 +51,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ("modules", ("PA_MODULES",), True),
     ("costs", ("PA_SPEND_CAP_DAY_USD", "PA_SPEND_CAP_MONTH_USD", "PA_QUOTA_STOP", "PA_TASK_QUOTA_STOP"), True),
     # the file root is the security border of the file management: a fresh factor, and the listener checks the
-    # path with files.register_root before it is saved (MB622, D1b)
+    # path with files.register_root before it is saved (D1b)
     # whether the chat assistant may read the text of files (D6a); anything but "on" or empty means off
     ("roots", ("PA_FILES_ROOT", "PA_FILES_ASSISTANT_CONTENT", "PA_FILES_PURGE"), True),
     # the proactive agent (P1d): it writes to the owner on its own, so every change needs a fresh factor; the
