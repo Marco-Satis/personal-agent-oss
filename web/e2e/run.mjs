@@ -238,6 +238,8 @@ async function mainFlow(browser, viewport, label, password) {
       await page.getByRole('navigation', { name: 'Bereiche' }).getByRole('link', { name: 'Freigaben' }).click();
       await heading(page, 'Freigaben').waitFor(T);
       await page.getByText('1 offen').waitFor(T);
+      await page.waitForTimeout(400); // let the 240 ms enter animation finish, or the picture shows half-faded text
+      await shot(page, `${label}-freigaben-liste`);
       await page.getByRole('link', { name: /^Prüfen/ }).click();
       await heading(page, /^Freigabe Nr\./).waitFor(T);
       const summary = await page.locator('.summary').innerText();
