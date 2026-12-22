@@ -42,6 +42,7 @@ from .auth import (
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
 from ..audit import record_approval, record_change
+from ..config import Config, ConfigError
 from ..feedback import CATEGORIES, FeedbackError, add_feedback
 from ..filecatalog import ID_RE as FILE_ID_RE, FileService
 from .. import filetrash, fileupload
@@ -904,12 +905,22 @@ class WebHandler(Handler):
             self._json(403, {"error": "forbidden"})
             return
         state_dir = self.agent.config.state_dir
-        revision, _ = layers.read_settings(state_dir)
+        revision, saved = layers.read_settings(state_dir)
         merged, locked = layers.merged_environ(state_dir), layers.operator_keys()
         groups = [{"name": name, "confirm": confirm,
                    "keys": [{"key": k, "value": merged.get(k), "locked": k in locked} for k in keys]}
                   for name, keys, confirm in layers.GROUPS]
-        self._json(200, {"revision": revision, "groups": groups})
+        self._json(200, {"revision": revision, "groups": groups, "ignored": bool(saved) and self._ignored(merged)})
+
+    @staticmethod
+    def _ignored(merged: dict) -> bool:
+        """The saved values no longer pass together with the environment: `settings.load_config` leaves all of
+        them out at the next start, so the values shown here do not apply."""
+        try:
+            Config.from_env(merged)
+        except ConfigError:
+            return True
+        return False
 
     def _web_settings_put(self, params: dict, query: str, body: bytes) -> None:
         """Save a change of the fixed list; marked groups need a fresh factor (G2); 409 when someone saved first."""

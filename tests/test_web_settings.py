@@ -6,7 +6,7 @@ from test_web_approvals import app, unconfirm  # noqa: F401 - fixture
 from test_web_auth import call, fast_scrypt  # noqa: F401 - fixture
 
 from personal_agent.audit import read_audit
-from personal_agent.settings import EDITABLE, read_settings
+from personal_agent.settings import EDITABLE, load_config, read_settings
 from personal_agent.web import auth
 
 
@@ -67,3 +67,15 @@ def test_only_owners_see_and_change_settings(app):
     auth.Accounts(config.state_dir).file.update(lambda data: data["users"]["marco"].update(role="office"))
     assert call(base + "/api/settings", headers=session)[0] == 403
     assert call(base + "/api/settings", "PUT", {"revision": 0, "changes": {"PA_LANGUAGE": "de"}}, session)[0] == 403
+
+
+def test_saved_values_a_start_would_ignore_are_marked(app, monkeypatch):
+    _, base, config, _, session = app
+    assert call(base + "/api/settings", headers=session)[2]["ignored"] is False  # nothing saved
+    caps = {"PA_SPEND_CAP_DAY_USD": "1", "PA_SPEND_CAP_MONTH_USD": "5"}
+    assert call(base + "/api/settings", "PUT", {"revision": 0, "changes": caps}, session)[0] == 200
+    assert call(base + "/api/settings", headers=session)[2]["ignored"] is False
+    monkeypatch.setenv("PA_SPEND_CAP_MONTH_USD", "0.5")  # the operator's month cap is now below the saved day cap
+    start = load_config({"PA_STATE_DIR": str(config.state_dir), "PA_SPEND_CAP_MONTH_USD": "0.5"})
+    assert start.spend_cap_day_usd == 0.5  # not the saved 1: a start leaves the saved values out
+    assert call(base + "/api/settings", headers=session)[2]["ignored"] is True
