@@ -82,6 +82,27 @@ def test_only_mode_on_collects(tmp_path, mode):
     assert proactive.collected_lines(tmp_path, NOON + HOUR) == []
 
 
+def test_a_low_time_day_does_not_repeat_what_was_sent_or_listed_within_the_window(tmp_path):
+    days = [NOON.replace(hour=20) + timedelta(hours=h) for h in (0, 12, 24, 36)]   # the rule repeats after 24 h
+    assert _eval(tmp_path, now=days[0])[0].decision == "sent"
+    assert availability.save(tmp_path, Availability(
+        rules=(DayRule(days[1].date(), days[3].date(), "wenig"),)))
+    result, _ = _eval(tmp_path, now=days[1])
+    assert result.reason == "low_time_day" and proactive.collected_lines(tmp_path, days[1]) == []   # just sent
+    _eval(tmp_path, now=days[2])
+    assert proactive.collected_lines(tmp_path, days[2]) == [f"- {TEXT}"]
+    proactive.clear_collected(tmp_path, days[2].timestamp())            # listed in a brief
+    result, _ = _eval(tmp_path, now=days[3])
+    assert result.reason == "low_time_day" and proactive.collected_lines(tmp_path, days[3]) == []   # just listed
+
+
+def test_a_text_held_back_by_the_quiet_hours_does_not_block_the_notice_itself(tmp_path):
+    late = NOON.replace(hour=23, minute=30)
+    assert _eval(tmp_path, now=late)[0].reason == "quiet_hours"
+    result, sent = _eval(tmp_path, now=late + timedelta(hours=9))
+    assert result.decision == "sent" and sent == [TEXT]
+
+
 def test_a_delivered_notice_is_not_collected(tmp_path):
     result, _ = _eval(tmp_path)
     assert result.decision == "sent" and not _file(tmp_path).exists()
@@ -142,11 +163,11 @@ def test_long_and_empty_texts(tmp_path):
     assert not _file(other).exists()
 
 
-def test_the_window_is_24_hours_and_the_future_is_not_listed(tmp_path):
+def test_every_waiting_text_is_listed_and_the_future_is_not(tmp_path):
     now = NOON
-    for hours, text in ((-25, "too old"), (-23, "inside"), (-1, "recent"), (1, "future")):
+    for hours, text in ((-60, "days old"), (-23, "inside"), (-1, "recent"), (1, "future")):
         proactive.collect_text(tmp_path, (now + hours * HOUR).timestamp(), "r", text, "daily_limit", text)
-    assert proactive.collected_lines(tmp_path, now) == ["- inside", "- recent"]
+    assert proactive.collected_lines(tmp_path, now) == ["- days old", "- inside", "- recent"]
     assert proactive.collected_lines(tmp_path, now, window_s=2 * 3600) == ["- recent"]
 
 
@@ -173,16 +194,22 @@ def test_the_summary_is_the_count_line_plus_the_texts(tmp_path):
     proactive.append_journal(tmp_path, NOON - HOUR, Decision("mail.waiting", "M", "collected", "daily_limit", "a"))
     proactive.collect_text(tmp_path, (NOON - HOUR).timestamp(), "mail.waiting", "a", "daily_limit", TEXT)
     summary = proactive.held_back_summary(tmp_path, NOON, "de")
-    count = proactive.digest_line(tmp_path, NOON, "de")
-    assert summary == f"{count}\n- {TEXT}"
-    assert "1 Hinweise" in count
+    assert summary == f"Zurückgehalten: 1 Hinweise, die der Agent von sich aus gesendet hätte\n- {TEXT}"
+
+
+def test_the_number_is_that_of_the_listed_texts_whatever_held_them_back(tmp_path):
+    proactive.append_journal(tmp_path, NOON - HOUR, Decision("mail.waiting", "M", "collected", "daily_limit", "a"))
+    for key, reason in (("a", "daily_limit"), ("b", "quiet_hours"), ("c", "low_time_day")):
+        proactive.collect_text(tmp_path, (NOON - HOUR).timestamp(), "mail.waiting", key, reason, f"text {key}")
+    lines = proactive.held_back_summary(tmp_path, NOON, "en").split("\n")
+    assert lines == ["Held back: 3 notices the agent would have sent on its own", "- text a", "- text b", "- text c"]
 
 
 def test_texts_without_a_journal_count_use_the_listed_count_line(tmp_path):
     for i in range(2):
         proactive.collect_text(tmp_path, (NOON - HOUR).timestamp(), "r", f"k{i}", "quiet_hours", f"text {i}")
     assert proactive.held_back_summary(tmp_path, NOON, "de").split("\n") == [
-        "Zurückgehalten: 2 Hinweise, die der Agent von sich aus gesendet hätte (letzte 24 Stunden)", "- text 0",
+        "Zurückgehalten: 2 Hinweise, die der Agent von sich aus gesendet hätte", "- text 0",
         "- text 1"]
     english = proactive.held_back_summary(tmp_path, NOON, "en").split("\n")[0]
     assert english.startswith("Held back: 2 notices")

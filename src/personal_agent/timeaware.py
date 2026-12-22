@@ -15,13 +15,16 @@ is skipped.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Callable
 
-from .statefiles import persist_or_warn, read_private_json
+from .statefiles import file_lock, persist_or_warn, read_private_json
+
+log = logging.getLogger(__name__)
 
 EVENTS_FILE = "events.jsonl"
 LAST_SEEN_FILE = "last_seen.json"
@@ -121,27 +124,43 @@ class TimeAwareness:
         self.state_dir = Path(state_dir)
         self.channel = channel if _LABEL_RE.fullmatch(channel) else "console"
         self.clock = clock
+        self._noted_at: float | None = None  # the time of the last note(), until remember() has stored it
 
     def _last_seen(self) -> dict:
         data = read_private_json(self.state_dir, LAST_SEEN_FILE, 16 * 1024, LAST_SEEN_VERSION) or {}
         seen = data.get("seen")
         return dict(seen) if isinstance(seen, dict) else {}
 
-    def note(self) -> str:
+    def note(self, remember: bool = True) -> str:
+        """The time note of this turn. With remember=False the caller stores the time itself, with remember()
+        after the turn went through: a failed turn then does not swallow what happened since the last one."""
         now = self.clock()
-        seen = self._last_seen()
-        last = seen.get(self.channel)
+        last = self._last_seen().get(self.channel)
         parts = [time.strftime("%a %Y-%m-%d %H:%M", time.localtime(now))]
         if isinstance(last, (int, float)) and 0 <= now - last:
             if now - last >= GAP_MIN_S:
                 parts.append(f"{format_gap(now - last)} since the last message ({time.strftime('%H:%M', time.localtime(last))})")
             events = summarize(read_events(self.state_dir, last))
             parts.append(f"since then: {events}" if events else "nothing new since then")
-        seen[self.channel] = now
-        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        persist_or_warn(self.state_dir, LAST_SEEN_FILE, {"version": LAST_SEEN_VERSION, "seen": seen},
-                        what="last-seen times are not kept; the next message reports no gap")
+        self._noted_at = now
+        if remember:
+            self.remember()
         return "[time: " + " · ".join(parts) + "]"
+
+    def remember(self) -> None:
+        """Store the time of the last note() as this channel's last message. Never raises for a file problem."""
+        noted, self._noted_at = self._noted_at, None
+        if noted is None:
+            return
+        what = "last-seen times are not kept; the next message reports no gap"
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with file_lock(self.state_dir / LAST_SEEN_FILE):  # the other channels write the same file
+                seen = self._last_seen()
+                seen[self.channel] = noted
+                persist_or_warn(self.state_dir, LAST_SEEN_FILE, {"version": LAST_SEEN_VERSION, "seen": seen}, what=what)
+        except OSError as exc:
+            log.error("state not persisted: %s (%s)", what, type(exc).__name__)
 
 
 __all__ = ["TimeAwareness", "format_gap", "read_events", "record_event", "summarize"]

@@ -1,5 +1,6 @@
 """AOS-ZEIT-01: time, gap and events in front of each model turn (timeaware.py)."""
 
+import contextlib
 import json
 import os
 import stat
@@ -114,3 +115,35 @@ def test_finished_helper_tasks_are_recorded(tmp_path):
         coordinator._notify(TaskEvent("t1", status, None, None))
     assert [e["kind"] for e in read_events(tmp_path, 0)] == ["task.done", "task.failed"]
     assert len(seen) == 4
+
+
+def test_a_turn_that_failed_does_not_move_the_last_seen_time(tmp_path):
+    clock = lambda: now[0]  # noqa: E731
+    now = [ts(8)]
+    aware = TimeAwareness(tmp_path, "console", clock)
+    aware.note()
+    record_event(tmp_path, "task.done", now=ts(9))
+    now[0] = ts(10)
+    first = aware.note(remember=False)             # the turn fails: nobody calls remember()
+    now[0] = ts(11)
+    assert "since then: " in first and "since then: " in aware.note(remember=False)
+    aware.remember()
+    now[0] = ts(11, 5)
+    assert "nothing new since then" in aware.note()
+
+
+def test_remember_reads_and_writes_the_file_under_one_lock(tmp_path, monkeypatch):
+    first = TimeAwareness(tmp_path, "console", lambda: ts(8))
+    first.note(remember=False)
+    real_lock = timeaware.file_lock
+
+    @contextlib.contextmanager
+    def lock(path):
+        monkeypatch.setattr(timeaware, "file_lock", real_lock)
+        TimeAwareness(tmp_path, "telegram", lambda: ts(9)).note()   # another channel gets the lock first
+        with real_lock(path):
+            yield
+    monkeypatch.setattr(timeaware, "file_lock", lock)
+    first.remember()
+    seen = json.loads((tmp_path / timeaware.LAST_SEEN_FILE).read_text())["seen"]
+    assert seen == {"console": ts(8), "telegram": ts(9)}

@@ -45,6 +45,7 @@ RUN_AFTER = (8, 0)                  # local time, after the quiet hours end and 
 RETRY_AFTER_S = 600.0
 MAX_ATTEMPTS = 3
 MAX_PER_RULE = 5                    # triggers one source may hand over per run
+MAX_ITEMS = 500                     # focus items one source reads
 WAIT_REPEAT_DAYS = 7                # the same overdue item is suggested again after a week (the state keeps 7 days)
 
 RULE_WAIT_OVERDUE = "wait.overdue"
@@ -73,13 +74,17 @@ def build_registry(language: str) -> proactive.Registry:
 
 
 def wait_overdue_triggers(config: "Config", now_ts: float) -> list[Trigger]:
-    """Open focus items whose waiting date lies in the past, the longest overdue first (read only)."""
+    """Open focus items whose waiting date lies in the past, the longest overdue first (read only).
+
+    An item suggested within the repeat window goes to the end: it would only be refused as a repeat, and with more
+    than MAX_PER_RULE overdue items it would keep the others from ever being suggested.
+    """
     if "focus" not in config.modules or not (Path(config.state_dir) / DB_FILE).is_file():
         return []
     today = datetime.fromtimestamp(now_ts).date()
     store = FocusStore(config.state_dir, clock=lambda: now_ts)
     found: list[tuple[int, int]] = []
-    for item in store.items(Person(OWNER_ID), "focus"):
+    for item in store.items(Person(OWNER_ID), "focus", limit=MAX_ITEMS):
         if not item.waiting_for or not item.waiting_until:
             continue
         try:
@@ -89,7 +94,9 @@ def wait_overdue_triggers(config: "Config", now_ts: float) -> list[Trigger]:
         days = (today - due).days
         if days >= 1:
             found.append((days, item.id))
-    found.sort(key=lambda pair: (-pair[0], pair[1]))
+    repeated = proactive.recently_sent(config.state_dir, build_registry(config.language).get(RULE_WAIT_OVERDUE),
+                                       proactive.load_config(config.state_dir).mode, datetime.fromtimestamp(now_ts))
+    found.sort(key=lambda pair: (f"item{pair[1]}" in repeated, -pair[0], pair[1]))
     return [(f"item{item_id}", {"item": item_id, "days": days}) for days, item_id in found[:MAX_PER_RULE]]
 
 
@@ -108,7 +115,8 @@ def wait_overdue_outcome(config: "Config", key: str, sent_ts: float, now_ts: flo
     if match is None or "focus" not in config.modules or not (Path(config.state_dir) / DB_FILE).is_file():
         return None
     store = FocusStore(config.state_dir, clock=lambda: now_ts)
-    item = next((i for i in store.items(Person(OWNER_ID), "focus") if i.id == int(match.group(1))), None)
+    item = next((i for i in store.items(Person(OWNER_ID), "focus", limit=MAX_ITEMS)
+                 if i.id == int(match.group(1))), None)
     if item is None:
         return proactive_outcome.ACCEPTED
     try:
@@ -170,8 +178,8 @@ class ProactiveScheduler:
                  local: datetime, counts: dict[str, int]) -> None:
         """Decide earlier suggestions, pause rules that are rarely taken up and report each new pause once.
 
-        A failure here is logged by type and counted; it never stops the run. The notice of a pause that could
-        not be delivered (quiet hours, daily limit, no channel) is tried again on the next run.
+        A failure here is logged by type and counted; it never stops the run. A notice that waits as a collected
+        text for the next brief counts as reported; one that could not be delivered is tried again on the next run.
         """
         state_dir = Path(self.config.state_dir)
         try:
@@ -187,7 +195,8 @@ class ProactiveScheduler:
                 decision = proactive.evaluate(registry, proactive_outcome.RULE_PAUSE,
                                               proactive_outcome.pause_facts(report), key=report["rule"],
                                               state_dir=state_dir, config=pconfig, now=local, deliver=self._deliver)
-                if decision.decision == "sent":
+                if decision.decision == "sent" or proactive.is_collected(
+                        state_dir, proactive_outcome.RULE_PAUSE, report["rule"]):
                     proactive_outcome.mark_reported(state_dir, report["rule"])
             except Exception as exc:  # noqa: BLE001 - one bad entry skips only its own notice
                 log.warning("proactive pause notice skipped: %s", type(exc).__name__)
@@ -248,6 +257,8 @@ class ProactiveScheduler:
         if self._read().get("day") == day:  # a restart after today's run
             self._done_day = day
             return
+        if proactive.quiet_hours_end_later_today(when, proactive.load_config(self.config.state_dir).quiet):
+            return  # quiet hours that reach past RUN_AFTER: run once they are over, or no notice would ever go out
         self._attempts += 1
         self._last_attempt = now
         try:

@@ -217,7 +217,10 @@ def pending_reports(state_dir: Path | str, now_ts: float) -> list[dict]:
 
 
 def mark_reported(state_dir: Path | str, rule: str) -> None:
-    """Remember that the notice of the pause of `rule` was delivered (or journaled in dry mode)."""
+    """Remember that the notice of the pause of `rule` was delivered or waits as a collected text for the next brief.
+
+    A dry run marks nothing: the notice stays pending, so it still goes out when the mode is switched to on.
+    """
     directory = Path(state_dir)
     if not directory.is_dir():
         return

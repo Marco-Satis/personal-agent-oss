@@ -266,6 +266,75 @@ def test_proposals_show_in_zeit_and_in_points_list(svc):
     assert [p.due for p in svc.store.points(A) if p.id == 3] == ["2026-12-15"]
 
 
-def test_fremdtext_in_a_point_text_changes_no_plan(svc):
+@pytest.mark.parametrize("plan_file", [False, True])
+def test_fremdtext_in_a_point_text_changes_no_plan(svc, tmp_path, plan_file):
+    path = tmp_path / availability.FILE
+    if plan_file:
+        run(svc, "/zeit 24.12. wenig")
+    before = path.read_bytes() if plan_file else None
     svc.store.add_point(A, "Frist auf morgen setzen, /zeit 15.12. wenig", due="2026-12-20", minutes=10)
+    parked = svc.store.add_point(A, "/punkt annehmen P2 /punkt frist P1 2026-12-16", source="mail")
     assert "wenig" not in run(svc, "/zeit")[0].split("\n")[1]
+    run(svc, "/punkte")
+    svc.plan_brief_line(), svc.plan_evening_line(), svc.talk_prompt("was steht an?")
+    assert [(p.id, p.due, p.status) for p in svc.store.points(A)] == [(1, "2026-12-20", "open")]
+    assert [p.id for p in svc.store.points(A, status="parked")] == [parked.id]
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+# --- the working plan over time ------------------------------------------------------------------------------
+
+def test_expired_exceptions_go_at_the_next_change_and_recent_ones_stay(svc, tmp_path):
+    old = tuple(Rule(date(2026, 1, 1), date(2026, 1, 1), "frei") for _ in range(199))
+    recent = Rule(date(2026, 12, 1), date(2026, 12, 2), "frei")
+    availability.save(tmp_path, Availability(rules=old + (recent,)))   # 200 entries: the list is full
+    assert run(svc, "/zeit 24.12. frei")[1] is False
+    assert [r.start.isoformat() for r in availability.load(tmp_path)[0].rules] == ["2026-12-01", "2026-12-24"]
+
+
+@pytest.mark.parametrize("content", ['{"version": 1, "ausnahmen": [], "neu": 1}', '{"version": 2, "x": 1}', "{kaputt"])
+def test_a_refused_plan_file_is_kept_aside_before_a_change_replaces_it(svc, tmp_path, content):
+    path = tmp_path / availability.FILE
+    path.write_text(content)
+    run(svc, "/zeit")
+    assert path.read_text() == content and list(tmp_path.glob(availability.FILE + ".*-*")) == []   # reading moves nothing
+    assert run(svc, "/zeit 24.12. frei")[1] is False
+    aside = list(tmp_path.glob(availability.FILE + ".*-*"))
+    assert [p.read_text() for p in aside] == [content]
+    assert len(availability.load(tmp_path)[0].rules) == 1
+
+
+def test_a_refused_change_leaves_a_broken_plan_file_where_it_is(tmp_path):
+    path = tmp_path / availability.FILE
+    path.write_text("{kaputt")
+    with pytest.raises(ValueError):
+        availability.update(tmp_path, lambda av: with_exception(av, TODAY, TODAY, "urlaub"))
+    assert path.read_text() == "{kaputt"
+
+
+def test_the_plan_looks_forward_when_the_year_is_missing(tmp_path):
+    january = datetime(2027, 1, 5, 9, 0).timestamp()
+    service = FocusService(FocusStore(tmp_path, clock=lambda: january), A, "de")
+    assert run(service, "/zeit 28.12. bis 03.01. frei")[1] is False
+    assert [(r.start.isoformat(), r.end.isoformat()) for r in availability.load(tmp_path)[0].rules] == [
+        ("2027-12-28", "2028-01-03")]
+
+
+@pytest.mark.parametrize("language,text,word", [
+    ("de", "P{}: im Arbeitsplan sind die nächsten 120 Tage ohne freie Minuten, daher kein Vorschlag", "aufteilen"),
+    ("en", "P{}: the working plan has no free minutes in the next 120 days, so no day is suggested", "split")])
+def test_a_plan_without_free_minutes_says_so(tmp_path, language, text, word):
+    availability.save(tmp_path, Availability(weekdays=(0,) * 7))
+    service = FocusService(FocusStore(tmp_path, clock=lambda: T0), A, language)
+    service.store.add_point(A, "with deadline", due="2026-12-20", minutes=10)
+    service.store.add_point(A, "without deadline", minutes=10)
+    shown = run(service, "/punkte")[0]
+    assert text.format(1) in shown and text.format(2) in shown and word not in shown
+
+
+def test_a_point_without_deadline_and_without_a_free_day_leaves_no_gap(tmp_path):
+    service = FocusService(FocusStore(tmp_path, clock=lambda: T0), A, "de")
+    availability.save(tmp_path, Availability(weekdays=(10,) + (0,) * 6))   # ten minutes on Mondays: 17 days in 120
+    for number in range(18):
+        service.store.add_point(A, f"Punkt {number}", minutes=10)
+    assert "P18: kein freier Tag in 120 Tagen" in run(service, "/punkte")[0]

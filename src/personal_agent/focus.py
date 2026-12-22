@@ -207,14 +207,16 @@ class Decision:
 
 _UNTIL_ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _UNTIL_DE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(?:(\d{4}))?")
-_PAST_WINDOW_DAYS = 60  # a yearless date this far back or less is meant as overdue, further back as next year
+_PAST_WINDOW_DAYS = 60  # a yearless date this far back or less is meant as overdue, further back as a coming year
+_LEAP_GAP_YEARS = 8     # "29.02." exists again after at most eight years
 
 
-def parse_until(raw: str, today: date) -> str:
+def parse_until(raw: str, today: date, *, last_year: bool = True) -> str:
     """A date as ISO "YYYY-MM-DD", "TT.MM." or "TT.MM.JJJJ"; returns the ISO form, anything else is refused.
 
-    Without a year the date is this year's; one more than 60 days in the past means next year
-    (typed on 28 December, "05.01." is January). A date a few days back stays and shows as overdue.
+    Without a year it is the first such date that lies at most 60 days in the past: typed on 28 December,
+    "05.01." is the coming January; typed on 5 January, "28.12." is a week ago and shows as overdue;
+    "29.02." is the next one that exists. last_year=False (a plan looks forward) starts at 1 January.
     """
     text = (raw or "").strip()
     try:
@@ -226,10 +228,16 @@ def parse_until(raw: str, today: date) -> str:
             day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
             if year:
                 return date(int(year), month, day).isoformat()
-            found = date(today.year, month, day)
-            if (today - found).days > _PAST_WINDOW_DAYS:
-                found = date(today.year + 1, month, day)
-            return found.isoformat()
+            earliest = today - timedelta(days=_PAST_WINDOW_DAYS)
+            if not last_year:
+                earliest = max(earliest, date(today.year, 1, 1))
+            for candidate in range(earliest.year, today.year + _LEAP_GAP_YEARS + 1):
+                try:
+                    found = date(candidate, month, day)
+                except ValueError:  # 29 February outside a leap year (or no date at all)
+                    continue
+                if found >= earliest:
+                    return found.isoformat()
     except ValueError:
         pass
     raise FocusError("date as YYYY-MM-DD or DD.MM.")
@@ -659,6 +667,30 @@ class FocusStore:
         finally:
             conn.close()
 
+    def _count(self, person: Person, table: str, where: str, args: list[object]) -> int:
+        """Visible rows of a table (fixed names from this module only), without the limit of the lists."""
+        if not allowed(person.role, "dashboard.view"):
+            return 0
+        conn = self._connect()
+        try:
+            return conn.execute("SELECT COUNT(*) FROM " + table + " WHERE " + where
+                                + " AND (visibility = 'team' OR owner = ?)", [*args, person.id]).fetchone()[0]
+        finally:
+            conn.close()
+
+    def count_points(self, person: Person, *, status: str = "open", due_before: str | None = None) -> int:
+        """How many points of one status the person sees, optionally only those with a deadline before an ISO day."""
+        if due_before is None:
+            return self._count(person, "points", "status = ?", [status])
+        return self._count(person, "points", "status = ? AND due_iso < ?", [status, due_before])
+
+    def count_items(self, person: Person, list_name: str) -> int:
+        """How many open items of one list the person sees."""
+        return self._count(person, "items", "list = ? AND status = 'open'", [list_name])
+
+    def count_done_since(self, person: Person, since: float) -> int:
+        return self._count(person, "items", "status = 'done' AND done_at >= ?", [since])
+
     def points(self, person: Person, *, status: str = "open", limit: int = SHOW_LIMIT) -> list[Point]:
         """Visible points of one status in the order to look at them: overdue first, then by deadline, then by age."""
         if not allowed(person.role, "dashboard.view"):
@@ -896,8 +928,10 @@ POINTS_WORDS = ("punkte", "points")
 POINT_WORDS = ("punkt", "point")
 _POINT_MINUTES = re.compile(r"\s+(\d{1,3})\s*min$", re.I)
 _POINT_WHEN = re.compile(r"(.+?)\s+(bis|until|wenn|when|if)\s+(.+)", re.I | re.S)
+_POINT_BY = re.compile(r"(.+)\s+(?:bis|until)\s+(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.(?:\d{4})?)", re.I | re.S)
 _POINT_ID = re.compile(r"[pP]?#?(\d{1,9})")
 DUE_WORDS = ("frist", "due", "deadline")
+ACCEPT_WORDS = ("annehmen", "accept")
 _POINT_DUE = re.compile(r"[pP]?#?(\d{1,9})(?:\s+(\S.*))?", re.S)
 DECIDE_WORDS = ("entscheiden", "decide")
 DECISIONS_WORDS = ("entscheidungen", "decisions")
@@ -914,13 +948,16 @@ _WORD_TO_LIST = {word: name for name, words in LIST_WORDS.items() for word in wo
 
 
 def _parse_point(rest: str) -> FocusCommand:
-    """"/punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min]", "/punkt erledigt|verwerfen <n>"."""
+    """"/punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min]", "/punkt erledigt|verwerfen|annehmen <n>".
+
+    The deadline is the last "bis <date>" at the end, so "bis" and "wenn" may also occur in the text; the
+    minutes may stand before or after it.
+    """
     head, _, tail = rest.partition(" ")
-    if head.lower() in DONE_WORDS or head.lower() in DROP_WORDS:
-        match = _POINT_ID.fullmatch(tail.strip())
-        if not match:
-            return FocusCommand("point_usage")
-        return FocusCommand("point_done" if head.lower() in DONE_WORDS else "point_drop", item_id=int(match.group(1)))
+    for words, kind in ((DONE_WORDS, "point_done"), (DROP_WORDS, "point_drop"), (ACCEPT_WORDS, "point_accept")):
+        if head.lower() in words:
+            match = _POINT_ID.fullmatch(tail.strip())
+            return FocusCommand(kind, item_id=int(match.group(1))) if match else FocusCommand("point_usage")
     if head.lower() in DUE_WORDS:  # "/punkt frist P<n> <date>"; other text starting with the word is a point text
         found = _POINT_DUE.fullmatch(tail.strip())
         if not tail.strip():
@@ -937,7 +974,13 @@ def _parse_point(rest: str) -> FocusCommand:
     if found:
         minutes, rest = int(found.group(1)), rest[:found.start()].strip()
     until = condition = ""
-    found = _POINT_WHEN.fullmatch(rest)
+    dated = _POINT_BY.fullmatch(rest)
+    if dated:
+        rest, until = dated.group(1).strip(), dated.group(2)
+        found = None if minutes else _POINT_MINUTES.search(rest)
+        if found:
+            minutes, rest = int(found.group(1)), rest[:found.start()].strip()
+    found = None if dated else _POINT_WHEN.fullmatch(rest)
     if found:
         rest = found.group(1).strip()
         if found.group(2).lower() in ("bis", "until"):
@@ -1187,9 +1230,11 @@ TEXTS = {
         "note_title": "Day note {day}", "note_done": "Done", "note_highlights": "Highlights",
         "note_carried": "Carried to tomorrow", "note_private": "(+{n} private, not listed)",
         "point_usage": "usage: /punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min] · "
-                       "/punkt erledigt|verwerfen <n> · /punkt frist P<n> <date> · /punkte · /zeit · "
+                       "/punkt erledigt|verwerfen|annehmen <n> · /punkt frist P<n> <date> · /punkte · /zeit · "
                        "/entscheiden · /entscheidungen",
         "points_title": "Open points", "points_empty": "(no open points)",
+        "points_parked": "Suggestions from outside, not accepted yet ({n}) · /punkt annehmen P<n> or /punkt verwerfen P<n>",
+        "point_accepted": "P{id} accepted",
         "point_added": "P{id} added", "point_done": "P{id} done: {text}", "point_dropped": "P{id} dropped: {text}",
         "point_until": "until {date}", "point_when": "when {condition}", "point_min": "{n} min",
         "brief_points": "Open points ({n}): {items}", "brief_points_more": "+{n} more",
@@ -1206,7 +1251,9 @@ TEXTS = {
         "proposal_capacity": "P{id}: deadline {due} is not enough, suggested: {day}",
         "proposal_overdue": "P{id}: overdue (deadline {due}), earliest free day: {day}",
         "proposal_none": "P{id}: deadline {due}, no free day in {days} days",
+        "proposal_full": "P{id}: no free day in {days} days",
         "proposal_too_big": "P{id}: {n} min fit into no day, please split it",
+        "proposal_no_time": "P{id}: the working plan has no free minutes in the next {days} days, so no day is suggested",
         "question": "P{id}: has this happened - {condition}? ({text})",
         "plan_today": "Today ({min} min): {items}", "plan_blocks_more": "more blocks: {n}",
         "plan_little": "Little time today, {n} overdue point(s)",
@@ -1257,9 +1304,12 @@ TEXTS = {
         "note_title": "Tagesnotiz {day}", "note_done": "Erledigt", "note_highlights": "Highlights",
         "note_carried": "Auf morgen übertragen", "note_private": "(+{n} privat, nicht aufgeführt)",
         "point_usage": "So geht es: /punkt [privat] <Text> [bis <Datum>|wenn <Bedingung>] [<n> min] · "
-                       "/punkt erledigt|verwerfen <n> · /punkt frist P<n> <Datum> · /punkte · /zeit · "
+                       "/punkt erledigt|verwerfen|annehmen <n> · /punkt frist P<n> <Datum> · /punkte · /zeit · "
                        "/entscheiden · /entscheidungen",
         "points_title": "Offene Punkte", "points_empty": "(keine offenen Punkte)",
+        "points_parked": "Vorschläge von außen, noch nicht angenommen ({n}) · /punkt annehmen P<n> oder "
+                         "/punkt verwerfen P<n>",
+        "point_accepted": "P{id} angenommen",
         "point_added": "P{id} eingetragen", "point_done": "P{id} erledigt: {text}",
         "point_dropped": "P{id} verworfen: {text}",
         "point_until": "bis {date}", "point_when": "wenn {condition}", "point_min": "{n} min",
@@ -1278,6 +1328,8 @@ TEXTS = {
         "proposal_overdue": "P{id}: überfällig (Frist {due}), frühester freier Tag: {day}",
         "proposal_none": "P{id}: Frist {due}, kein freier Tag in {days} Tagen",
         "proposal_too_big": "P{id}: {n} min passen in keinen Tag, bitte aufteilen",
+        "proposal_no_time": "P{id}: im Arbeitsplan sind die nächsten {days} Tage ohne freie Minuten, daher kein Vorschlag",
+        "proposal_full": "P{id}: kein freier Tag in {days} Tagen",
         "question": "P{id}: ist das eingetreten - {condition}? ({text})",
         "plan_today": "Heute ({min} min): {items}", "plan_blocks_more": "weitere Blöcke: {n}",
         "plan_little": "Heute wenig Zeit, {n} Punkt(e) überfällig",
@@ -1440,6 +1492,10 @@ class FocusService:
             self._person_only(source)  # a proposal never applies itself: this is the person's own act
             point = store.set_point_due(person, cmd.item_id, parse_until(cmd.until, self._today()), "person")
             return t["point_due_set"].format(id=point.id, date=self._date_text(point.due or "")), f"point:{point.id}"
+        if cmd.kind == "point_accept":
+            self._person_only(source)  # text from outside becomes an open point only by the person's own act
+            point = store.accept_point(person, cmd.item_id, "person")
+            return t["point_accepted"].format(id=point.id) + ": " + self._point_text(point), f"point:{point.id}"
         if cmd.kind == "point_done":
             point = store.complete_point(person, cmd.item_id, src)
             return t["point_done"].format(id=point.id, text=point.text), f"point:{point.id}"
@@ -1502,15 +1558,16 @@ class FocusService:
         if cmd.kind == "zeit_show":
             return self._zeit_text(), None
         today = self._today()
-        start = parse_until(cmd.until, today)
-        end = parse_until(cmd.end, today) if cmd.end else start
-        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        start = parse_until(cmd.until, today, last_year=False)
+        first = date.fromisoformat(start)
+        end = parse_until(cmd.end, first, last_year=False) if cmd.end else start
+        last = date.fromisoformat(end)
         if last < first:
             raise FocusError(t["zeit_usage"])
         span = self._date_text(start) + (f"–{self._date_text(end)}" if end != start else "")
         try:
             if cmd.kind == "zeit_set":
-                new = availability.update(state_dir, lambda av: steward.with_exception(av, first, last, cmd.arg))
+                new = availability.update(state_dir, lambda av: steward.with_exception(av, first, last, cmd.arg, today))
                 return t["zeit_set"].format(span=span, kind=t["kind_" + cmd.arg],
                                             minutes=new.minutes_on(first)), "availability"
             removed = [0]
@@ -1537,8 +1594,7 @@ class FocusService:
         return "; ".join(f"P{p.id} {p.text} ({p.minutes} min)" for p in block.points)
 
     def _overdue_count(self) -> int:
-        today = self._today().isoformat()
-        return sum(1 for p in self.store.points(self.person, limit=500) if p.due and p.due < today)
+        return self.store.count_points(self.person, due_before=self._today().isoformat())
 
     def _plan_part(self, plan: steward.Plan, key: str, day: date) -> str:
         blocks = plan.days.get(day.isoformat(), [])
@@ -1640,10 +1696,12 @@ class FocusService:
     def _proposal_line(self, proposal: steward.Proposal) -> str:
         t, p = self.t, proposal.point
         due = self._date_text(proposal.due) if proposal.due else ""
+        if proposal.reason == "no_time":
+            return t["proposal_no_time"].format(id=p.id, days=steward.HORIZON_DAYS)
         if proposal.reason == "too_big":
             return t["proposal_too_big"].format(id=p.id, n=p.minutes)
         if proposal.suggested is None:
-            return t["proposal_none"].format(id=p.id, due=due, days=steward.HORIZON_DAYS)
+            return t["proposal_none" if due else "proposal_full"].format(id=p.id, due=due, days=steward.HORIZON_DAYS)
         key = "proposal_overdue" if proposal.reason == "overdue" else "proposal_capacity"
         return t[key].format(id=p.id, due=due, day=self._date_text(proposal.suggested))
 
@@ -1693,10 +1751,7 @@ class FocusService:
         return " · ".join(parts)
 
     def _points_text(self) -> str:
-        points = self.store.points(self.person)
-        lines = [self.t["points_title"]]
-        lines += [f"  · {self._point_text(p)}" + (" 🔒" if p.visibility == "private" else "") for p in points] \
-            or [f"  {self.t['points_empty']}"]
+        lines = [self.t["points_title"]] + (self._listed_points("open", "·") or [f"  {self.t['points_empty']}"])
         try:  # the deadline proposals are only shown; a failing plan never breaks the list
             proposals = self._plan()[0].proposals
             lines += [f"  ? {self.t['proposal_title']}: {self._proposal_line(p)}{self._apply_hint(p)}"
@@ -1704,25 +1759,34 @@ class FocusService:
             self._journal_proposals(proposals)
         except (OSError, sqlite3.Error, ValueError, KeyError):
             pass
+        parked = self._listed_points("parked", "?")
+        if parked:
+            total = self.store.count_points(self.person, status="parked")
+            lines += [self.t["points_parked"].format(n=total)] + parked
         return "\n".join(lines)
+
+    def _listed_points(self, status: str, mark: str) -> list[str]:
+        """One line per visible point of a status, at most SHOW_LIMIT, then "+n more" with the real rest."""
+        points = self.store.points(self.person, status=status)
+        lines = [f"  {mark} {self._point_text(p)}" + (" 🔒" if p.visibility == "private" else "") for p in points]
+        rest = self.store.count_points(self.person, status=status) - len(points) if len(points) >= SHOW_LIMIT else 0
+        return lines + ([f"  {self.t['brief_points_more'].format(n=rest)}"] if rest > 0 else [])
 
     def points_brief_line(self) -> str:
         """One line with the first three open points (overdue first), "" without any. No model."""
-        points = self.store.points(self.person, limit=SHOW_LIMIT)
-        if not points:
+        total = self.store.count_points(self.person)
+        if not total:
             return ""
         t = self.t
-        items = "; ".join(self._point_text(p) for p in points[:3])
-        if len(points) > 3:
-            items += " (" + t["brief_points_more"].format(n=len(points) - 3) + ")"
-        return t["brief_points"].format(n=len(points), items=items)
+        points = self.store.points(self.person, limit=3)
+        items = "; ".join(self._point_text(p) for p in points)
+        if total > 3:
+            items += " (" + t["brief_points_more"].format(n=total - 3) + ")"
+        return t["brief_points"].format(n=total, items=items)
 
     def points_evening_line(self) -> str:
-        points = self.store.points(self.person, limit=SHOW_LIMIT)
-        if not points:
-            return ""
-        today = self._today().isoformat()
-        return self.t["evening_points"].format(n=len(points), late=sum(1 for p in points if p.due and p.due < today))
+        total = self.store.count_points(self.person)
+        return self.t["evening_points"].format(n=total, late=self._overdue_count()) if total else ""
 
     def _today(self) -> date:
         return datetime.fromtimestamp(self.store.clock()).date()
@@ -1761,6 +1825,13 @@ class FocusService:
             self._audit("carry", f"item:{item.id}", source)
         return carried
 
+    def waiting_for_tomorrow(self) -> list[Item]:
+        """The focus items (own and shared list) that already stand for tomorrow: carried earlier today by
+        "/übertrag" or by an evening update whose delivery failed. Lists of other people are not among them."""
+        tomorrow = (self._today() + timedelta(days=1)).isoformat()
+        return [i for owner in (self.person.id, SHARED) for i in self.store.items(self.person, "focus", owner=owner)
+                if i.day == tomorrow]
+
     def day_note(self, carried: list[Item]) -> tuple[str, str]:
         """(file name, markdown) of the day note: done today, highlights and the carry-over. No model.
 
@@ -1770,8 +1841,7 @@ class FocusService:
         day = self.store.day_of()
         if not carried:
             # carried earlier today ("/übertrag"): the evening note still lists what waits for tomorrow
-            tomorrow = (self._today() + timedelta(days=1)).isoformat()
-            carried = [i for i in self.store.items(person, "focus") if i.day == tomorrow]
+            carried = self.waiting_for_tomorrow()
         done = self.store.done_since(person, self._midnight())
         highlights, _good = self.store.review(person)
         lines = [f"# {t['note_title'].format(day=day)}", "", f"## {t['note_done']}"]
@@ -1809,11 +1879,10 @@ class FocusService:
         t, store, person = self.t, self.store, self.person
         own = store.items(person, "focus", owner=person.id)
         shared = store.items(person, "focus", owner=SHARED)
-        inbox = store.items(person, "inbox")
-        shopping = store.items(person, "shopping")
         joy = store.items(person, "joy")
-        counts = t["brief_counts"].format(own=len(own), max=MAX_FOCUS, shared=len(shared), inbox=len(inbox),
-                                          shopping=len(shopping))
+        counts = t["brief_counts"].format(own=len(own), max=MAX_FOCUS, shared=len(shared),
+                                          inbox=store.count_items(person, "inbox"),
+                                          shopping=store.count_items(person, "shopping"))
         lines = []
         for title, items in ((f"{t['focus']} · {t['you']}", own), (f"{t['focus']} · {t['shared']}", shared)):
             lines.append(f"{title}: " + (self._items_text(items) or t["empty"]))
@@ -1828,7 +1897,9 @@ class FocusService:
         """What went well today and what is still open, plus how to do the review."""
         t, store, person = self.t, self.store, self.person
         done = store.done_since(person, self._midnight())
-        lines = [t["evening_done"].format(n=len(done)) + (": " + "; ".join(i.text for i in done[:5]) if done else "")]
+        shown_done = "; ".join(i.text for i in done[:5])
+        count = store.count_done_since(person, self._midnight())
+        lines = [t["evening_done"].format(n=count) + (f": {shown_done}" if done else "")]
         still = store.items(person, "focus", owner=person.id)
         if still:
             order = ["q_do", "q_plan", "q_delegate", "q_drop"]
