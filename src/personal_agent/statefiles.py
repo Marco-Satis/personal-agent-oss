@@ -117,9 +117,12 @@ def _prune_aside(path: Path) -> None:
             pass
 
 
-def read_private_json(directory: Path, name: str, cap: int, version: int | tuple[int, ...], *,
+def read_private_json(directory: Path, name: str, cap: int, version: int | tuple[int | None, ...], *,
                       set_aside: bool = False) -> dict | None:
     """directory/<name> as a JSON object of the given version(s), or None (missing or unusable).
+
+    `None` among the versions stands for a file without a version field: a state file that gets its
+    first version number passes (None, 1), or the files already on disk would count as unusable.
 
     Default: an unusable file (not JSON, not an object, over the cap, another version) is only
     reported as None and stays where it is. Callers that treat None as "start fresh and
