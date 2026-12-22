@@ -393,14 +393,15 @@ def _save_state(directory: Path, state: dict, now_ts: float) -> None:
         _UNSAVED[str(directory)] = copy.deepcopy(state)
 
 
-def recently_sent(state_dir: Path | str, rule: Rule, mode: str, now: datetime) -> set[str]:
-    """The keys of `rule` that went out in `mode` within its repeat window (read only)."""
+def recently_told(state_dir: Path | str, rule: Rule, mode: str, now: datetime) -> set[str]:
+    """The keys of `rule` that went out or were collected for a brief in `mode` within its repeat window (read only)."""
     directory, prefix = Path(state_dir), f"{rule.id}:"
     data = _UNSAVED.get(str(directory)) or read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1) or {}
     modes = data.get("modes")
     bucket = modes.get(mode) if isinstance(modes, dict) else None
-    last = _times(bucket.get("last")) if isinstance(bucket, dict) else {}
-    return {k[len(prefix):] for k, at in last.items()
+    if not isinstance(bucket, dict):
+        return set()
+    return {k[len(prefix):] for table in ("last", "held") for k, at in _times(bucket.get(table)).items()
             if k.startswith(prefix) and now.timestamp() - at < rule.throttle.window_s}
 
 
@@ -673,8 +674,9 @@ def status_summary(state_dir: Path | str, now: datetime, config: ProactiveConfig
                    last: int = 20) -> dict:
     """The read-only overview behind `personal-agent proactive status`.
 
-    Settings ("mode" says "idle" when no switch is set: the clock does not run then), the 24-hour tally of decisions, what each mode counted today, the active pauses, how many held-back
-    texts wait for the next brief and the newest `last` journal lines. Identifiers, numbers and decision words only:
+    Settings ("mode" says "idle" when no switch is set: the clock does not run then), the 24-hour tally of decisions,
+    what each mode counted today, the active pauses, how many held-back texts wait for the next brief and the newest
+    `last` journal lines. Identifiers, numbers and decision words only:
     the journal holds no content and no notice text is read out here. Writes nothing and sets nothing aside; an
     unreadable file gives an empty part, never an exception.
     """

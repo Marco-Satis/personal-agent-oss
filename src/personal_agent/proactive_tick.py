@@ -76,8 +76,8 @@ def build_registry(language: str) -> proactive.Registry:
 def wait_overdue_triggers(config: "Config", now_ts: float) -> list[Trigger]:
     """Open focus items whose waiting date lies in the past, the longest overdue first (read only).
 
-    An item suggested within the repeat window goes to the end: it would only be refused as a repeat, and with more
-    than MAX_PER_RULE overdue items it would keep the others from ever being suggested.
+    An item suggested or collected for a brief within the repeat window goes to the end: with more than MAX_PER_RULE
+    overdue items it would keep the others from ever having their turn.
     """
     if "focus" not in config.modules or not (Path(config.state_dir) / DB_FILE).is_file():
         return []
@@ -94,7 +94,7 @@ def wait_overdue_triggers(config: "Config", now_ts: float) -> list[Trigger]:
         days = (today - due).days
         if days >= 1:
             found.append((days, item.id))
-    repeated = proactive.recently_sent(config.state_dir, build_registry(config.language).get(RULE_WAIT_OVERDUE),
+    repeated = proactive.recently_told(config.state_dir, build_registry(config.language).get(RULE_WAIT_OVERDUE),
                                        proactive.load_config(config.state_dir).mode, datetime.fromtimestamp(now_ts))
     found.sort(key=lambda pair: (f"item{pair[1]}" in repeated, -pair[0], pair[1]))
     return [(f"item{item_id}", {"item": item_id, "days": days}) for days, item_id in found[:MAX_PER_RULE]]

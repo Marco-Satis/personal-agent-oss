@@ -7,10 +7,11 @@ from datetime import datetime
 
 import pytest
 
-from personal_agent import proactive, proactive_tick, server
+from personal_agent import availability, proactive, proactive_tick, server
 from personal_agent.config import Config
 from personal_agent.focus import DB_FILE, OWNER_ID, FocusStore, Person
 from personal_agent.proactive_tick import ProactiveScheduler, build_registry, wait_overdue_triggers
+from personal_agent.steward import Rule as DayRule
 
 DAY = 86400
 T0 = datetime(2026, 12, 18, 9, 0, 0).timestamp()  # Friday, after RUN_AFTER and outside the quiet hours
@@ -311,6 +312,26 @@ def test_every_overdue_item_gets_its_turn(config, _env):
     clock.now = T0 + DAY
     scheduler(config, clock=clock, notifier=notifier).tick()
     assert [key for _, _, key in notifier.sent] == [f"proactive_wait.overdue_item{i}" for i in ids]
+
+
+def test_every_overdue_item_gets_its_turn_in_the_briefs_of_low_time_days(config, _env):
+    """Texts collected for a brief make room as well: a week with little time must not repeat the same first items."""
+    _env.setattr(proactive_tick, "MAX_PER_RULE", 2)
+    _env.setenv("PA_PROACTIVE", "on")
+    ids = [add_waiting(config, f"2026-12-{day:02d}") for day in (10, 11, 12)]
+    days = [datetime.fromtimestamp(T0 + n * DAY) for n in range(3)]
+    assert availability.save(config.state_dir, availability.Availability(
+        rules=(DayRule(days[0].date(), days[1].date(), "wenig"),)))
+    clock, notifier, told = Clock(), Notifier(), []
+    for day in days[:2]:
+        clock.now = day.timestamp()
+        scheduler(config, clock=clock, notifier=notifier).tick()
+        told.append([line.split(":")[0] for line in proactive.collected_lines(config.state_dir, day)])
+        proactive.clear_collected(config.state_dir, day.timestamp())     # a brief listed them
+    assert told == [[f"- Punkt #{ids[0]}", f"- Punkt #{ids[1]}"], [f"- Punkt #{ids[2]}"]] and notifier.sent == []
+    clock.now = days[2].timestamp()                                      # a normal day: a collected item still goes out
+    scheduler(config, clock=clock, notifier=notifier).tick()
+    assert len(notifier.sent) == 2
 
 
 def test_the_checks_see_items_beyond_the_display_limit(config, _env):
