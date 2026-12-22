@@ -592,6 +592,8 @@ def test_a_failure_shows_the_last_output_lines_without_a_login(tmp_path):
     shown = upd._detail(text)
     assert shown.endswith("'https://***@example.org/r.git/' |  [31mred") and "geheim" not in shown
     assert len(shown) <= upd.DETAIL_CHARS + 2 and upd._detail(" \n") == ""
+    at_sign = "fatal: https://user:first@second@example.org/r.git/ and https://example.org/a@b"  # pragma: allowlist secret
+    assert upd._detail(at_sign) == ": fatal: https://***@example.org/r.git/ and https://example.org/a@b"
 
 
 def test_files_that_are_not_utf_8_are_reported_not_raised(tmp_path, capsys):

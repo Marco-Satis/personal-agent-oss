@@ -41,7 +41,7 @@ from .watch import ALIVE_MAX_S, read_alive
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
 UNIT_RE = re.compile(r"[A-Za-z0-9@._-]{1,80}\.service")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
-URL_LOGIN_RE = re.compile(r"://[^/\s@]+@")
+URL_LOGIN_RE = re.compile(r"://[^/\s]+@")  # up to the last @: a password may hold one itself
 DETAIL_CHARS = 300
 DEFAULT_WAIT_S = 150.0  # serve beats at once on start; the unit may need a few seconds to come up
 POLL_S = 2.0

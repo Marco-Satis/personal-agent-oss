@@ -437,6 +437,8 @@ def test_cli_probe(tmp_path, monkeypatch, capsys):
 # --- the archive itself is damaged ---------------------------------------------------------------------
 
 def test_flipped_bits_never_pass_the_check_and_never_escape_as_an_exception(tmp_path):
+    import gzip
+
     from personal_agent.backup import restore_backup
 
     state = tmp_path / "state"
@@ -444,11 +446,16 @@ def test_flipped_bits_never_pass_the_check_and_never_escape_as_an_exception(tmp_
     (state / "big.bin").write_bytes(os.urandom(40_000) + b"text " * 8_000)
     archive = create_backup(state, tmp_path / "none", now=NOW).path
     good = archive.read_bytes()
+    plain = gzip.decompress(good)
     for offset in range(10, len(good), max(1, len(good) // 60)):  # behind the gzip header, whose time and OS are not checked
         damaged = bytearray(good)
         damaged[offset] ^= 0x10
         archive.write_bytes(bytes(damaged))
-        assert not verify_backup(archive).ok, offset
+        if verify_backup(archive).ok:  # a few bits of the compressed form carry no data (padding at its end)
+            assert gzip.decompress(bytes(damaged)) == plain, offset
+    damaged = bytearray(good)
+    damaged[len(good) // 2] ^= 0x10
+    archive.write_bytes(bytes(damaged))
     assert not probe_backup(archive, now=NOW).ok
     with pytest.raises(BackupError, match="did not pass the check"):
         restore_backup(archive, tmp_path / "restored")
