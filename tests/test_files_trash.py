@@ -346,6 +346,26 @@ def test_an_entry_swapped_in_the_last_instant_is_not_trashed_and_the_index_stays
     assert index_items(rec) == [] and in_trash(rec) == []
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_an_entry_swapped_in_the_trash_in_the_last_instant_is_not_restored(svc, rec, org, tree, monkeypatch, fallback):
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+    stored = os.path.join(trash_root(rec), in_trash(rec)[0])
+    monkeypatch.setattr(files, "_force_fallback", fallback)
+
+    def hook(stage, _name):
+        if stage == "restore":
+            Path(stored + ".swap").write_bytes(b"other file")
+            os.replace(stored + ".swap", stored)
+
+    monkeypatch.setattr(files, "_race_hook", hook)
+    with pytest.raises(StaleError):
+        org.restore(rec, view["nr"], "marco")
+    assert Path(stored).read_bytes() == b"other file" and len(in_trash(rec)) == 1
+    assert not os.path.exists(os.path.join(rec.root.path, "a.txt"))
+    assert [i["n"] for i in index_items(rec)] == [view["nr"]]
+
+
 def test_a_second_trashing_of_the_same_object_is_refused(svc, rec, org, tree):
     item = find(svc, rec, "a.txt")
     other = find(svc, rec, "Berichte/q1.txt")

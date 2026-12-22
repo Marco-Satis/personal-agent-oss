@@ -22,7 +22,7 @@ from personal_agent.audit import AUDIT_FILE, read_audit
 from personal_agent.filecatalog import FileService
 from personal_agent.fileorganize import Organizer
 from personal_agent.files import (Conflict, InvalidName, LimitError, NotFound, NotUndoable, OpError,
-                                  Precondition, QuotaError, RootError)
+                                  Precondition, QuotaError, RootError, StaleError)
 from personal_agent.web import auth
 from personal_agent.web.auth import RateLimit
 
@@ -254,6 +254,32 @@ def test_a_name_taken_in_the_last_instant_is_never_overwritten(svc, rec, org, tr
         org.rename(rec, item["id"], "late.txt", item["etag"], "marco")
     assert open(target, "rb").read() == b"theirs"
     assert open(os.path.join(rec.root.path, "a.txt"), "rb").read() == b"alpha"
+
+
+@pytest.mark.parametrize("change", ["rename", "move"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_an_entry_swapped_in_the_last_instant_goes_back_to_its_old_name(svc, rec, org, tree, monkeypatch, fallback,
+                                                                        change):
+    monkeypatch.setattr(files, "_force_fallback", fallback)
+    item, folder = find(svc, rec, "a.txt"), find(svc, rec, "Leer")
+    source = os.path.join(rec.root.path, "a.txt")
+
+    def hook(stage, _name):
+        if stage == "rename":
+            with open(source + ".swap", "wb") as fh:
+                fh.write(b"other file")
+            os.replace(source + ".swap", source)
+
+    monkeypatch.setattr(files, "_race_hook", hook)
+    with pytest.raises((StaleError, Precondition)):
+        if change == "rename":
+            org.rename(rec, item["id"], "neu.txt", item["etag"], "marco")
+        else:
+            org.move(rec, item["id"], folder["id"], item["etag"], "marco")
+    with open(source, "rb") as fh:
+        assert fh.read() == b"other file"
+    assert not os.path.exists(os.path.join(rec.root.path, "neu.txt"))
+    assert os.listdir(os.path.join(rec.root.path, "Leer")) == []
 
 
 @pytest.mark.parametrize("fallback", [False, True])
