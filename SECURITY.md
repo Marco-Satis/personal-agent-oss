@@ -1,7 +1,8 @@
 # Security Policy
 
-This project places phone calls and will later read e-mail and steer Claude Code sessions. Security
-reports are very welcome.
+This project places phone calls, reads and sorts e-mail and drafts replies, sends a single reply after an
+approval, manages a file area, runs its own locked-down Claude Code sessions and has a web app with sign-in.
+Security reports are very welcome.
 
 ## Reporting a vulnerability
 
@@ -19,8 +20,10 @@ Only the latest release receives fixes while the project is below 1.0.
 
 Especially interesting:
 
-- Ways for text from sessions, events, e-mails or callers to trigger an action (prompt or command injection)
+- Ways for text from sessions, events, e-mails, files or callers to trigger an action (prompt or command injection)
 - Bypassing the caller PIN, the webhook signature check or the bearer token
+- Bypassing an approval, the send code, the web sign-in or the fresh second factor
+- Reaching files outside the file area, or the mail passwords of the hardened mail worker
 - Ways to make the agent call more often than its limits allow
 - Secrets, PINs or full phone numbers ending up in logs or files
 
@@ -40,7 +43,7 @@ These are understood and accepted for now; a report that only restates one of th
   use a hard link and are not affected). Current Linux kernels with glibc 2.28 or later do not take the
   fallback.
 - **The fresh second factor covers several permanent deletions for 5 minutes.** Deleting from the trash for
-  good is capped at 20 files per call and sits in the narrow write rate limit, but within the 5-minute window
+  good asks for the exact number above 20 files and sits in the narrow write rate limit, but within the 5-minute window
   of a fresh second factor a hijacked session could remove several entries. One-time confirmation per
   deletion is a design decision that is still open.
 

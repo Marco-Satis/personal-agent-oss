@@ -1,6 +1,7 @@
 """AP3.3b: session control is documented as not implemented, and no code path sends to a session."""
 
 import argparse
+import re
 from pathlib import Path
 
 from personal_agent.cli import COMMANDS, build_parser
@@ -83,3 +84,22 @@ def test_readme_and_concept_point_to_the_snippet_and_the_design():
     assert "PA_SESSIONS_SOURCE" in readme
     assert "SESSION-CONTROL.md" in readme and "SESSION-CONTROL.md" in concept
     assert "claude -p --resume" not in concept.split("## Architecture")[0]  # the old principle is gone
+
+
+def test_concept_module_table_names_every_module_and_no_other():
+    concept = (ROOT / "docs" / "CONCEPT.md").read_text(encoding="utf-8")
+    table = [line for line in concept.split("## Architecture")[1].split("\n## ")[0].splitlines() if line.startswith("| `")]
+    named = set(re.findall(r"`(\w+\.py)`", " ".join(table)))
+    package = ROOT / "src" / "personal_agent"
+    modules = {p.name for folder in (package, package / "web") for p in folder.glob("*.py") if not p.name.startswith("__")}
+    assert len(modules) > 50  # the folder was found
+    assert modules - named == set() and named - modules == set()
+
+
+def test_concept_names_only_get_routes_that_exist():
+    from personal_agent.web.routes import ROUTES
+
+    known = {route.path for route in ROUTES if route.method == "GET"}
+    for name in ("README.md", "docs/CONCEPT.md"):
+        for path in re.findall(r"`GET (/api/[^`\s?]*)", (ROOT / name).read_text(encoding="utf-8")):
+            assert path in known, f"{name}: GET {path}"
