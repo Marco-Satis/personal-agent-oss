@@ -103,6 +103,17 @@ def test_a_text_held_back_by_the_quiet_hours_does_not_block_the_notice_itself(tm
     assert result.decision == "sent" and sent == [TEXT]
 
 
+def test_the_daily_limit_does_not_collect_a_listed_text_again_within_the_window(tmp_path):
+    times = [NOON + timedelta(hours=h) for h in (0, 21, 25)]   # the rule repeats after 24 h
+    assert _eval(tmp_path, limit=0, now=times[0])[0].decision == "collected"
+    proactive.clear_collected(tmp_path, times[0].timestamp())           # listed in a brief
+    result, _ = _eval(tmp_path, limit=0, now=times[1])
+    assert (result.decision, result.reason) == ("suppressed", "duplicate_within_window")
+    assert proactive.collected_lines(tmp_path, times[2]) == []
+    assert _eval(tmp_path, limit=0, now=times[2])[0].decision == "collected"
+    assert proactive.collected_lines(tmp_path, times[2]) == [f"- {TEXT}"]
+
+
 def test_a_delivered_notice_is_not_collected(tmp_path):
     result, _ = _eval(tmp_path)
     assert result.decision == "sent" and not _file(tmp_path).exists()

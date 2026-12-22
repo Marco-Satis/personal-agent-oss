@@ -223,6 +223,17 @@ def test_a_cache_without_the_last_arrival_takes_it_from_its_old_window(config):
     assert view.accounts[0].last_mail == NOW - 3600
 
 
+def test_an_unreadable_cache_is_kept_aside_before_it_is_rewritten(config):
+    path = config.state_dir / "mail-cache.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken")
+    os.chmod(path, 0o600)
+    service(config, StubWorker(scan=scan_response([record(1, "Hallo")]))).refresh(True, "console")
+    [kept] = config.state_dir.glob("mail-cache.json.corrupt-*")
+    assert kept.read_text() == "{broken"
+    assert json.loads(path.read_text())["accounts"]["work"]
+
+
 # --- a cache that cannot be saved: no login may go uncounted ---------------------------------------
 
 
@@ -695,10 +706,10 @@ def test_keep_subjects_from_env_and_rule(config, monkeypatch):
 
 
 def test_sort_plan_keeps_marked_subjects_in_the_inbox(config, monkeypatch):
-    before = service(Config.from_env(), StubWorker(scan=sort_scan())).sort_preview(force=True)
+    before = service(Config.from_env(), StubWorker(scan=sort_scan())).sort_preview(force=True)[0]
     assert "webde1: flag 2 · later 3 · keep 0" in before
     monkeypatch.setenv("PA_MAIL_KEEP_SUBJECTS", "neue angebote")
-    text = service(Config.from_env(), StubWorker(scan=sort_scan())).sort_preview(force=True)
+    text = service(Config.from_env(), StubWorker(scan=sort_scan())).sort_preview(force=True)[0]
     assert "webde1: flag 2 · later 2 · keep 1" in text  # "Neue Angebote" stays, the other newsletter goes
 
 
@@ -721,7 +732,7 @@ def test_sort_preview_counts_names_senders_and_changes_nothing(config, monkeypat
     monkeypatch.setenv("PA_MAIL_KEEP_SENDERS", "me@own.example")
     worker = StubWorker(scan=sort_scan())
     svc = service(Config.from_env(), worker)
-    text = svc.sort_preview(force=True)
+    text = svc.sort_preview(force=True)[0]
     assert "nothing was changed" in text.splitlines()[0]
     assert "webde1: flag 2 · later 2 · keep 1" in text
     assert "303047" not in text  # the list gets passed on, so codes are masked on the console too
@@ -744,7 +755,7 @@ class AddressWorker(StubWorker):
 def test_accounts_are_named_by_their_address_on_the_console(config):
     worker = AddressWorker(scan=sort_scan())
     svc = service(config, worker)
-    preview = svc.sort_preview(force=True)
+    preview = svc.sort_preview(force=True)[0]
     assert "first@mail.example: flag 2" in preview and "webde1" not in preview
     assert "webde2: flag 0" in preview  # no address configured: the name stays
     overview, _ = svc.command(parse_mail_command("mail"))
@@ -951,7 +962,7 @@ def test_a_second_run_leaves_decided_and_undone_mails_alone(config, monkeypatch)
     assert sum(1 for command, _ in worker.calls if command == "sort") == 1
     handled = svc._load_sort_state()[1]["webde1"]
     assert handled["uidvalidity"] == 7 and set(handled["uids"]) >= {1, 2, 4, 7, 301, 302}  # 301/302: back in INBOX
-    assert "nothing was changed" in svc.sort_preview() and "Would be flagged" not in svc.sort_preview()
+    assert "nothing was changed" in svc.sort_preview()[0] and "Would be flagged" not in svc.sort_preview()[0]
 
 
 @pytest.mark.parametrize("code", ["timeout", "no_answer"])
@@ -1054,7 +1065,7 @@ def test_sort_never_logs_in_to_an_account_without_allow_sort(config, monkeypatch
     assert not any(command == "sort" for command, _ in worker.calls)
     spawns = json.loads((config.state_dir / "mail-cache.json").read_text())["limits"]["spawns"]
     assert [origin for _, origin in spawns] == ["sort"]  # the refresh counted in the sort share
-    preview = svc.sort_preview()
+    preview = svc.sort_preview()[0]
     assert "webde1: flag 2 · later 2 · keep 1 · only shown (no allow_sort)" in preview
     assert "webde2: flag 0 · later 0 · keep 1\n" in preview
 
@@ -1079,7 +1090,7 @@ def test_sort_leaves_older_mail_and_mail_without_date_alone(config, monkeypatch)
         record(2, "Mahnung ohne Datum", sender="bill@shop.example", date=None),
         record(3, "Newsletter neu", sender="news@shop.example", lst=True, date=NOW - 6 * 86400)]})
     svc = sort_service(config, monkeypatch, worker)
-    assert "last 7 days" in svc.sort_preview(force=True).splitlines()[0]
+    assert "last 7 days" in svc.sort_preview(force=True)[0].splitlines()[0]
     svc.sort_apply(force=True)
     sent = [payload for command, payload in worker.calls if command == "sort"]
     assert len(sent) == 1 and sent[0]["later"] == [3] and sent[0]["flag"] == []

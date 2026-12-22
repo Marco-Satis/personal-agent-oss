@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from .mailparse import IBAN_LENGTHS, iban_ok  # defined there: the installed mail worker has no mailtriage
-from .statefiles import file_lock, persist_or_warn, read_private_json
+from .statefiles import _set_aside, file_lock, persist_or_warn, read_private_json
 
 CATEGORIES = ("call", "deadline", "payment", "complaint", "request", "confidential", "receipt", "automated",
               "other")
@@ -349,9 +349,12 @@ class PayeeStore:
 
     def _load(self) -> dict:
         data = read_private_json(self.state_dir, self.FILE, self.CAP, self.VERSION, set_aside=True)
-        if not data or not isinstance(data.get("salt"), str) or not isinstance(data.get("senders"), dict):
-            return {"version": self.VERSION, "salt": secrets.token_hex(16), "senders": {}}
-        return data
+        if data is not None:
+            if isinstance(data.get("salt"), str) and isinstance(data.get("senders"), dict):
+                return data
+            path = self.state_dir / self.FILE  # JSON of our version, but built wrong: keep it like a broken file
+            _set_aside(path, os.lstat(path), "corrupt")
+        return {"version": self.VERSION, "salt": secrets.token_hex(16), "senders": {}}
 
     def _save(self, data: dict) -> None:
         senders = data["senders"]

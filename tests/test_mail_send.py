@@ -653,3 +653,11 @@ def test_the_draft_answer_names_why_it_cannot_be_sent(svc_config, monkeypatch):
     monkeypatch.setattr(SendableDrafts, "_save", lambda self, drafts: False)
     text, error = svc.draft_reply(ref, "Neuer Text")
     assert not error and "could not be written" in text and "--mark" not in text
+
+
+def test_the_draft_answer_does_not_blame_the_file_for_an_unusable_draft(svc_config, monkeypatch):
+    svc, ref = drafted(svc_config, StubWorker())
+    monkeypatch.setattr("personal_agent.mail.clean_block", lambda body, limit: ("", False))  # nothing readable is left
+    text, error = svc.draft_reply(ref, "Neuer Text")
+    assert not error and "empty or in a form mail send does not accept" in text
+    assert "could not be written" not in text

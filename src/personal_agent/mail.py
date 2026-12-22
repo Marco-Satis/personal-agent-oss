@@ -699,7 +699,7 @@ class MailCache:
         self._corrupt_logged = False
 
     def _read(self) -> dict:
-        raw = read_private_json(self.state_dir, CACHE_FILE, CACHE_CAP, CACHE_VERSION)
+        raw = read_private_json(self.state_dir, CACHE_FILE, CACHE_CAP, CACHE_VERSION, set_aside=True)
         if raw is None:
             if os.path.lexists(self.state_dir / CACHE_FILE) and not self._corrupt_logged:
                 self._corrupt_logged = True
@@ -1105,8 +1105,10 @@ class SendableDrafts:
 
         return self._change(ref, update)
 
-    def refusal(self, ref: str) -> str:
-        """Why `put` just refused a draft for <ref>, for the person."""
+    def refusal(self, ref: str, fields: dict | None = None) -> str:
+        """Why `put` just refused a draft for <ref> with these fields, for the person."""
+        if fields is not None and not _sendable_entry({**fields, "state": "draft", "created": 0.0}):
+            return "its text, subject or recipient is empty or in a form mail send does not accept"
         drafts = self._load()
         if drafts is None:
             return (f"{self.state_dir / SENDABLE_FILE} cannot be read. Move it away (it holds the state of "
@@ -1720,9 +1722,10 @@ class MailService:
                                 m.subject, marks))
                 for m in view.messages() if m.folder.upper() == "INBOX" and m.date is not None and m.date >= since]
 
-    def sort_preview(self, force: bool = False) -> str:
+    def sort_preview(self, force: bool = False) -> tuple[str, bool]:
         """The dry run for the owner: counts per account, the senders that would go to the later
-        folder (to spot a wrong rule) and every mail that would be flagged."""
+        folder (to spot a wrong rule) and every mail that would be flagged. The flag is set when the
+        undo log cannot be read (named in the text): the real run would refuse too."""
         view, note = self.refresh(force, "console")
         state = self._load_sort_state()
         handled = state[1] if state else {}
@@ -1757,7 +1760,7 @@ class MailService:
                              f"{_pad(display_subject(mask_codes(m.subject), 40), 40)}  "
                              f"{category_label(category, self.config.language)}")  # a review list gets passed on
         lines.append("Keep a sender out of the later folder: PA_MAIL_KEEP_SENDERS=address,@domain")
-        return "\n".join(lines)
+        return "\n".join(lines), state is None
 
     # --- sorting in the mailbox (Mail-Hub stage 2): PA_MAIL_SORT=on and allow_sort per account ---
 
@@ -2502,14 +2505,15 @@ class MailService:
         # Stored is the cleaned text the worker put into the folder (and would send): the approval shows it whole.
         store = SendableDrafts(self.cache.state_dir)
         text, cut = clean_block(body, SEND_PREVIEW_CHARS)
+        fields = {"account": meta.account, "to": meta.from_addr, "subject": subject,
+                  "body": text, "origin": "mcp" if origin == "mcp" else "person",
+                  "in_reply_to": meta.message_id,
+                  "mail": {"folder": meta.folder, "uidvalidity": meta.uidvalidity, "uid": meta.uid}}
         if cut:
             store.drop(ref)  # an older, shorter draft for this mail must not be sent in its place
             note = f" It is too long for mail send (the approval page shows {SEND_PREVIEW_CHARS} characters)."
-        elif not store.put(ref, {"account": meta.account, "to": meta.from_addr, "subject": subject,
-                                 "body": text, "origin": "mcp" if origin == "mcp" else "person",
-                                 "in_reply_to": meta.message_id,
-                                 "mail": {"folder": meta.folder, "uidvalidity": meta.uidvalidity, "uid": meta.uid}}):
-            note = f" This draft cannot be sent with mail send: {store.refusal(ref)}."
+        elif not store.put(ref, fields):
+            note = f" This draft cannot be sent with mail send: {store.refusal(ref, fields)}."
         else:
             note = ""
         # the subject is masked here: this answer can go to a Claude session (review M4); the draft keeps it

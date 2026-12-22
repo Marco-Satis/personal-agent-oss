@@ -528,6 +528,26 @@ def test_cli_reset_changes_nothing_when_the_sessions_cannot_be_ended(cli_state, 
     assert (cli_state / "web" / "users.json").read_bytes() == before
 
 
+def test_cli_reset_still_shows_the_link_when_only_the_second_end_of_the_sessions_fails(cli_state, capsys, monkeypatch):
+    """The factors are cleared by then: without the link the person would be locked out."""
+    assert main(["web", "init", "anna"]) == 0
+    capsys.readouterr()
+    real, calls = Sessions.end_all, []
+
+    def end_all(self, user):
+        calls.append(user)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return real(self, user)
+
+    monkeypatch.setattr(Sessions, "end_all", end_all)
+    assert main(["web", "reset", "anna"]) == 1
+    out = capsys.readouterr()
+    link = [line for line in out.out.splitlines() if line.startswith(ORIGIN + "/app/#setup=")][0]
+    assert Accounts(cli_state).setup_user(link.split("=", 1)[1]) == "anna"
+    assert "disk full" in out.err and "may still be signed in" in out.err
+
+
 def test_cli_reset_takes_no_role_and_keeps_the_one_of_the_account(cli_state, capsys):
     assert main(["web", "init", "anna", "--role", "office"]) == 0
     with pytest.raises(SystemExit) as refused:

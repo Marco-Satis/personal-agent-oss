@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import personal_agent.router as router_module
-from personal_agent.bridge import TurnResult
+from personal_agent.bridge import BridgeError, TurnResult
 from personal_agent.config import Config, ConfigError
 from personal_agent.quota import PROBE_AFTER_S, QuotaGuard, parse_reset, summarize
 from personal_agent.router import Router, RouterConfig, choose_tier
@@ -409,6 +409,17 @@ def test_chat_tier3_by_default(chat, capsys):
     assert chat.run(["hello", "/exit"]) == 0
     assert "agent[3]> echo: hello" in capsys.readouterr().out
     assert json.loads((chat.state / "quota.json").read_text())["windows"]["five_hour"]["utilization"] == 0.25
+
+
+def test_chat_prints_no_escape_sequence_of_a_failed_turn(chat, capsys, monkeypatch):
+    def broken(self, text, on_event=None):
+        raise BridgeError("claude ended: \x1b[31mred\x1b]0;title\x07 \u202etxt")
+
+    monkeypatch.setattr(router_module.Router, "handle", broken)
+    assert chat.run(["hello", "/exit"]) == 0
+    out = capsys.readouterr().out
+    assert "[error] claude ended: " in out and "red" in out
+    assert not any(char in out for char in "\x1b\x07\u202e")
 
 
 def test_chat_tier1_starts_no_process(chat, capsys):
@@ -1118,6 +1129,36 @@ def test_time_note_goes_in_front_of_model_turns_but_not_plugin_commands(tmp_path
     clock[0] += 3600
     router.handle("!and now?")
     assert "1 h since the last message" in main.sent[-1] and "since then: 1 new mail (1 request)" in main.sent[-1]
+
+
+@pytest.mark.parametrize("fault", ["error result", "exception"])
+def test_a_failed_turn_does_not_move_the_time_of_the_last_message(tmp_path, monkeypatch, fault):
+    from personal_agent.timeaware import TimeAwareness, record_event
+
+    clock = [1_700_000_000.0]
+    main = StubSession("main")
+    router = make_router(main)
+    router.time_awareness = TimeAwareness(tmp_path, "console", lambda: clock[0])
+    router.handle("!first")
+    record_event(tmp_path, "mail.new", "request", now=clock[0] + 60)
+    clock[0] += 3600
+
+    def failing(text, on_event=None):
+        if fault == "exception":
+            raise BridgeError("claude ended")
+        return TurnResult("no", "sid", True, "error", [], 0.0, None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "send", failing)
+        if fault == "exception":
+            with pytest.raises(BridgeError):
+                router.handle("!second")
+        else:
+            assert router.handle("!second").is_error
+    clock[0] += 3600
+    router.handle("!second again")
+    assert "2 h since the last message" in main.sent[-1]
+    assert "since then: 1 new mail (1 request)" in main.sent[-1]  # the event was not lost with the failed turn
 
 
 def test_time_additions_never_push_a_message_over_the_limit(tmp_path):
