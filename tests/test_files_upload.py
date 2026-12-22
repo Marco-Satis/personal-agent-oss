@@ -7,6 +7,7 @@ urllib). Nothing here touches the real home folder, the network or a real accoun
 """
 
 import ast
+import errno
 import http.client
 import inspect
 import io
@@ -578,6 +579,43 @@ def test_a_root_error_over_the_web_is_a_409_and_changes_nothing(site):
     assert visible(folder) == []
 
 
+def test_a_disk_that_fills_up_during_the_upload_is_a_507_and_leaves_nothing(site, monkeypatch):
+    web, base, config, folder, session, root_id = site
+    real, chunks = files.fdtree.write_all, []
+
+    def full(fd, data):
+        if chunks:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        chunks.append(len(data))
+        real(fd, data)
+
+    monkeypatch.setattr(files.fdtree, "write_all", full)
+    code, _, body = raw_put(base, session, root_id, "gross.bin", b"x" * (fileupload.CHUNK * 2))
+    assert code == 507 and body["reason"] == "not enough free space on the disk" and "gross" not in json.dumps(body)
+    assert chunks and visible(folder) == [] and wait_incoming_empty(folder)
+
+
+def test_the_received_bytes_are_charged_to_the_free_disk_only_once(svc, rec, org, monkeypatch):
+    size, real = 5000, files.fdtree.write_all
+
+    class Vfs:
+        f_bavail = files.RESERVE_FREE_BYTES + size + 10       # fits once, not twice
+        f_frsize = 1
+
+    def writing(fd, data):
+        real(fd, data)
+        Vfs.f_bavail -= len(data)
+
+    monkeypatch.setattr(os, "fstatvfs", lambda fd: Vfs)
+    monkeypatch.setattr(files.fdtree, "write_all", writing)
+    out = org.upload(rec, "", "a.bin", size, reader(b"x" * size), "marco", magic=magic_ok)
+    assert out["size"] == size
+    Vfs.f_bavail = files.RESERVE_FREE_BYTES + size
+    monkeypatch.setattr(files.fdtree, "write_all", lambda fd, data: (writing(fd, data), setattr(Vfs, "f_bavail", 0)))
+    with pytest.raises(QuotaError):                           # somebody else filled the disk meanwhile
+        org.upload(rec, "", "b.bin", size, reader(b"x" * size), "marco", magic=magic_ok)
+
+
 # --- the core, without the web ----------------------------------------------------------------------------
 
 
@@ -771,6 +809,32 @@ def test_a_busy_file_area_is_a_503_and_any_other_refusal_a_fixed_500(site, monke
     assert code == 500 and body == {"error": "the request failed"}     # review A6: no bare 500, no detail leaked
 
 
+def place_is_free(web, seconds=3.0):
+    """Whether the only place of the gate comes back in time (the answer leaves before the handler does)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if web.transfers.try_enter():
+            web.transfers.leave()
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_a_copy_waits_for_a_place_and_gives_it_back(site):
+    web, base, config, folder, session, root_id = site
+    assert raw_put(base, session, root_id, "a.txt", b"abc")[0] == 200
+    entry = call(base + "/api/files", headers=session)[2]["entries"][0]
+    url, tag = base + f"/api/files/{entry['id']}/copy", {"If-Match": f'"{entry["etag"]}"', **session}
+    web.transfers = TransferGate(1)
+    assert web.transfers.try_enter()
+    code, headers, _ = call(url, "POST", {"parent": "", "name": "k.txt"}, tag)
+    assert code == 503 and visible(folder) == ["a.txt"]
+    web.transfers.leave()
+    assert call(url, "POST", {"parent": "", "name": "k.txt"}, tag)[0] == 200 and place_is_free(web)
+    assert call(url, "POST", {"parent": "", "name": "k.txt"}, tag)[0] == 409 and place_is_free(web)     # a refused copy frees it too
+    assert visible(folder) == ["a.txt", "k.txt"]
+
+
 def test_a_busy_gate_is_a_503_and_an_upload_gives_its_place_back(site):
     web, base, config, folder, session, root_id = site
     web.transfers = TransferGate(1)
@@ -780,12 +844,9 @@ def test_a_busy_gate_is_a_503_and_an_upload_gives_its_place_back(site):
     assert visible(folder) == []
     web.transfers.leave()
     assert raw_put(base, session, root_id, "a.txt", b"abc")[0] == 200
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and not web.transfers.try_enter():
-        time.sleep(0.02)
-    else:
-        web.transfers.leave()
+    assert place_is_free(web)
     assert raw_put(base, session, root_id, "b.txt", b"xyz", query="name=../zu")[0] == 400  # a refused call frees it too
+    assert place_is_free(web)
     assert raw_put(base, session, root_id, "c.txt", b"xyz")[0] == 200
 
 
@@ -890,9 +951,16 @@ def test_leftovers_older_than_one_upload_count_toward_the_quota_young_ones_do_no
 
 def test_only_our_regular_temp_files_count_as_leftovers(svc, rec):
     _temp(svc, rec, "fremd.txt", 70, 5000)
-    path = _temp(svc, rec, "up-real", 7, 5000)
+    path = _temp(svc, rec, "up-real", 7, fileupload.MAX_SECONDS + 100)
     os.symlink(path, os.path.join(os.path.dirname(path), "up-link"))
     assert fileupload.leftover_bytes(rec.root) == 7
+
+
+def test_leftovers_that_fill_the_quota_are_swept_and_never_block_an_upload_for_good(svc, rec, org, monkeypatch):
+    monkeypatch.setattr(files, "ROOT_QUOTA_BYTES", 100)
+    path = _temp(svc, rec, "up-old", 100, fileupload.TEMP_MAX_AGE_S + 100)
+    out = org.upload(rec, "", "a.txt", 50, reader(b"y" * 50), "marco", magic=magic_ok)
+    assert out["size"] == 50 and not os.path.exists(path)
 
 
 def test_a_stale_catalog_is_refreshed_before_the_quota_decision_only_after_a_complete_scan(home, state, monkeypatch):

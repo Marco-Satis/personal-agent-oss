@@ -5,22 +5,24 @@ helpers of test_web_files. Nothing here touches the real home folder, the networ
 """
 
 import ast
+import errno
 import inspect
 import json
 import os
 import threading
+import time
 import unicodedata
 
 import pytest
 from test_web_auth import call, fast_scrypt  # noqa: F401 - fast_scrypt is an autouse fixture
 from test_web_files import app, clean_env, enter_root  # noqa: F401 - fixtures
 
-from personal_agent import fileorganize, files, filejournal
+from personal_agent import filejournal, fileorganize, files, fileupload
 from personal_agent.audit import AUDIT_FILE, read_audit
 from personal_agent.filecatalog import FileService
 from personal_agent.fileorganize import Organizer
-from personal_agent.files import (Conflict, InvalidName, LimitError, NotFound, NotUndoable, Precondition,
-                                  QuotaError, RootError)
+from personal_agent.files import (Conflict, InvalidName, LimitError, NotFound, NotUndoable, OpError,
+                                  Precondition, QuotaError, RootError, StaleError)
 from personal_agent.web import auth
 from personal_agent.web.auth import RateLimit
 
@@ -254,6 +256,32 @@ def test_a_name_taken_in_the_last_instant_is_never_overwritten(svc, rec, org, tr
     assert open(os.path.join(rec.root.path, "a.txt"), "rb").read() == b"alpha"
 
 
+@pytest.mark.parametrize("change", ["rename", "move"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_an_entry_swapped_in_the_last_instant_goes_back_to_its_old_name(svc, rec, org, tree, monkeypatch, fallback,
+                                                                        change):
+    monkeypatch.setattr(files, "_force_fallback", fallback)
+    item, folder = find(svc, rec, "a.txt"), find(svc, rec, "Leer")
+    source = os.path.join(rec.root.path, "a.txt")
+
+    def hook(stage, _name):
+        if stage == "rename":
+            with open(source + ".swap", "wb") as fh:
+                fh.write(b"other file")
+            os.replace(source + ".swap", source)
+
+    monkeypatch.setattr(files, "_race_hook", hook)
+    with pytest.raises((StaleError, Precondition)):
+        if change == "rename":
+            org.rename(rec, item["id"], "neu.txt", item["etag"], "marco")
+        else:
+            org.move(rec, item["id"], folder["id"], item["etag"], "marco")
+    with open(source, "rb") as fh:
+        assert fh.read() == b"other file"
+    assert not os.path.exists(os.path.join(rec.root.path, "neu.txt"))
+    assert os.listdir(os.path.join(rec.root.path, "Leer")) == []
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_folders_and_files_move_with_either_rename_path(svc, rec, org, tree, monkeypatch, fallback):
     monkeypatch.setattr(files, "_force_fallback", fallback)
@@ -408,6 +436,45 @@ def test_copy_limits_size_quota_and_free_space(svc, rec, org, tree, monkeypatch)
     with pytest.raises(QuotaError):
         org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
     assert "k.txt" not in os.listdir(rec.root.path)
+
+
+def test_a_copy_gets_its_name_only_when_it_is_complete(svc, rec, org, tree, monkeypatch):
+    """A crash at any moment of the copy leaves nothing under the final name, only a leftover in incoming/."""
+    item = find(svc, rec, "a.txt")
+    inc = os.path.join(rec.root.path, files.APP_DIR, fileupload.INCOMING_DIR)
+    real, seen = files.fdtree.write_all, []
+
+    def crash(fd, data):
+        real(fd, data)
+        seen.append((os.path.exists(os.path.join(rec.root.path, "k.txt")), len(os.listdir(inc))))
+
+    monkeypatch.setattr(files.fdtree, "write_all", crash)
+    monkeypatch.setattr(fileupload, "commit", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(fileupload.Incoming, "close", lambda self: None)       # a killed process cleans nothing up
+    with pytest.raises(KeyboardInterrupt):
+        org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
+    assert seen and seen[0] == (False, 1)
+    assert not os.path.exists(os.path.join(rec.root.path, "k.txt"))
+    monkeypatch.undo()
+    assert fileupload.leftover_bytes(rec.root, now=time.time() + fileupload.TEMP_MAX_AGE_S + 5) == 0
+    assert os.listdir(inc) == []                                               # the leftover is swept later
+    out = org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
+    assert out["name"] == "k.txt" and os.stat(os.path.join(rec.root.path, "k.txt")).st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("code, error", [(errno.ENOSPC, QuotaError), (errno.EDQUOT, QuotaError), (errno.EIO, OpError)])
+def test_a_failed_write_of_a_copy_is_a_clear_refusal(svc, rec, org, tree, monkeypatch, code, error):
+    item = find(svc, rec, "a.txt")
+
+    def broken(fd, data):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(files.fdtree, "write_all", broken)
+    with pytest.raises(error):
+        org.copy(rec, item["id"], "", "k.txt", item["etag"], "marco")
+    monkeypatch.undo()
+    assert not os.path.exists(os.path.join(rec.root.path, "k.txt"))
+    assert os.listdir(os.path.join(rec.root.path, files.APP_DIR, fileupload.INCOMING_DIR)) == []
 
 
 def test_a_source_that_changes_while_copying_leaves_no_half_copy(svc, rec, org, tree, monkeypatch):
@@ -568,20 +635,108 @@ def test_undo_of_a_move_needs_the_old_folder_to_be_the_same(svc, rec, org, tree)
     assert os.path.isfile(os.path.join(base, "Leer", "q1.txt")) and os.listdir(os.path.join(base, "Berichte")) == []
 
 
-def test_undo_of_a_move_whose_old_folder_is_not_in_the_catalog_changes_nothing(svc, rec, org, tree):
+def _forget_folder(svc, name_id):
+    with svc.catalog._db() as conn:                         # the old folder vanishes from the catalog, not from the disk
+        conn.execute("DELETE FROM files WHERE id=?", (name_id,))
+
+
+def test_undo_of_a_move_reads_the_tree_again_when_the_old_folder_is_not_in_the_catalog(svc, rec, org, tree):
+    item, folder = find(svc, rec, "Berichte/q1.txt"), find(svc, rec, "Leer")
+    out = org.move(rec, item["id"], folder["id"], item["etag"], "marco")
+    _forget_folder(svc, find(svc, rec, "Berichte")["id"])
+    org.undo(rec, out["seq"], "marco")
+    assert os.path.isfile(os.path.join(rec.root.path, "Berichte", "q1.txt"))
+    assert find(svc, rec, "Berichte/q1.txt")["id"] == item["id"]
+    consistent(svc, rec)
+
+
+def test_undo_of_a_move_changes_nothing_when_the_old_folder_stays_unknown(svc, rec, org, tree, monkeypatch):
     item, folder = find(svc, rec, "Berichte/q1.txt"), find(svc, rec, "Leer")
     out = org.move(rec, item["id"], folder["id"], item["etag"], "marco")
     base = rec.root.path
-    with svc.catalog._db() as conn:                         # the old folder vanishes from the catalog (review B7)
-        conn.execute("DELETE FROM files WHERE id=?", (find(svc, rec, "Berichte")["id"],))
+    _forget_folder(svc, find(svc, rec, "Berichte")["id"])
     renames = []
     real = files.rename_entry
-    files_rename = lambda *a, **k: (renames.append(a), real(*a, **k))[1]  # noqa: E731
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(files, "rename_entry", files_rename)
-        with pytest.raises(files.StaleError):
-            org.undo(rec, out["seq"], "marco")
+    monkeypatch.setattr(files, "rename_entry", lambda *a, **k: (renames.append(a), real(*a, **k))[1])
+
+    def no_scan(*a, **k):
+        raise files.OpError("busy")
+
+    monkeypatch.setattr(svc, "_scan", no_scan)
+    with pytest.raises(files.StaleError):
+        org.undo(rec, out["seq"], "marco")
     assert renames == [] and os.path.isfile(os.path.join(base, "Leer", "q1.txt"))   # nothing was moved on disk
+
+
+def _sweep_during_rename(svc, rec, monkeypatch, *paths):
+    """Another process scans in the moment the entry is at neither place: the rows of `paths` go."""
+    ids = [find(svc, rec, p)["id"] for p in paths]
+    real = files.rename_entry
+
+    def rename(*args, **kwargs):
+        done = real(*args, **kwargs)
+        with svc.catalog._db() as conn:
+            for fid in ids:
+                conn.execute("DELETE FROM files WHERE id=?", (fid,))
+        return done
+
+    monkeypatch.setattr(files, "rename_entry", rename)
+
+
+@pytest.mark.parametrize("swept", [("Berichte", "Berichte/q1.txt", "Berichte/Alt", "Berichte/Alt/old.txt"),
+                                   ("Berichte/q1.txt", "Berichte/Alt", "Berichte/Alt/old.txt")])
+def test_a_scan_in_the_middle_of_a_move_costs_no_ids_and_no_labels(svc, rec, org, tree, monkeypatch, swept):
+    folder, deep = find(svc, rec, "Berichte"), find(svc, rec, "Berichte/Alt/old.txt")
+    svc.set_labels(rec, folder["id"], ["ordner"])
+    svc.set_labels(rec, deep["id"], ["wichtig"])
+    leer, etag = find(svc, rec, "Leer"), find(svc, rec, "Berichte")["etag"]
+    with monkeypatch.context() as mp:
+        _sweep_during_rename(svc, rec, mp, *swept)
+        out = org.move(rec, folder["id"], leer["id"], etag, "marco")
+    assert out["id"] == folder["id"] and out["journaled"]
+    for path, old, label in (("Leer/Berichte", folder, "ordner"), ("Leer/Berichte/Alt/old.txt", deep, "wichtig")):
+        now = find(svc, rec, path)
+        assert (now["id"], now["labels"]) == (old["id"], [label])
+    consistent(svc, rec)
+    with monkeypatch.context() as mp:
+        _sweep_during_rename(svc, rec, mp, "Leer/Berichte", "Leer/Berichte/Alt", "Leer/Berichte/Alt/old.txt")
+        org.undo(rec, out["seq"], "marco")
+    assert find(svc, rec, "Berichte/Alt/old.txt")["labels"] == ["wichtig"]
+    consistent(svc, rec)
+
+
+def test_rows_found_again_under_new_ids_give_way_to_the_old_ones(svc, rec, org, tree, monkeypatch):
+    item, leer = find(svc, rec, "a.txt"), find(svc, rec, "Leer")
+    svc.set_labels(rec, item["id"], ["wichtig"])
+    real = files.rename_entry
+
+    def rename(*args, **kwargs):
+        done = real(*args, **kwargs)
+        with svc.catalog._db() as conn:
+            conn.execute("DELETE FROM files WHERE id=?", (item["id"],))
+        svc._scan(rec)                                      # the other process finds the file at its new place
+        return done
+
+    monkeypatch.setattr(files, "rename_entry", rename)
+    out = org.move(rec, item["id"], leer["id"], find(svc, rec, "a.txt")["etag"], "marco")
+    assert out["id"] == item["id"] and find(svc, rec, "Leer/a.txt")["labels"] == ["wichtig"]
+    consistent(svc, rec)
+
+
+def test_a_catalog_that_cannot_follow_a_move_keeps_id_and_labels(svc, rec, org, tree, monkeypatch):
+    item, leer = find(svc, rec, "a.txt"), find(svc, rec, "Leer")
+    svc.set_labels(rec, item["id"], ["wichtig"])
+
+    def busy(*args, **kwargs):
+        raise files.OpError("the catalog is busy")
+
+    monkeypatch.setattr(svc.catalog, "relocate", busy)
+    out = org.move(rec, item["id"], leer["id"], find(svc, rec, "a.txt")["etag"], "marco")
+    now = find(svc, rec, "Leer/a.txt")
+    assert (now["id"], now["labels"]) == (item["id"], ["wichtig"])
+    org.undo(rec, out["seq"], "marco")
+    now = find(svc, rec, "a.txt")
+    assert (now["id"], now["labels"]) == (item["id"], ["wichtig"])
 
 
 def test_copy_and_folder_changes_are_undone_into_the_trash_not_deleted(svc, rec, org, tree):
@@ -766,9 +921,9 @@ def test_the_new_modules_import_no_web_or_network():
 
 
 def test_nothing_in_the_ordering_code_deletes_a_file():
-    """The only unlink calls: the unfinished own copy (files.copy_file) and the old name of a moved inode."""
+    """The only unlink calls: the new name of a move that caught a foreign inode and the old name of a moved one."""
     source = inspect.getsource(files)
-    assert source.count("os.unlink(") == 3 and "os.remove(" not in source and "rmdir(" not in source
+    assert source.count("os.unlink(") == 2 and "os.remove(" not in source and "rmdir(" not in source
     for module in (fileorganize, filejournal):
         text = inspect.getsource(module)
         assert "unlink(" not in text and "os.remove(" not in text and "rmtree" not in text

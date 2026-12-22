@@ -7,6 +7,7 @@ folder, the network or a real account. Process-wide state (monkeypatched switche
 """
 
 import ast
+import errno
 import hashlib
 import inspect
 import json
@@ -71,6 +72,11 @@ def age(rec, number, seconds):
 def index_items(rec):
     with open_journal(rec.root) as journal:
         return filetrash.Store(rec.root, journal).items()
+
+
+def kept_rows(svc):
+    with svc.catalog._db() as conn:
+        return conn.execute("SELECT COUNT(*) FROM trashed").fetchone()[0]
 
 
 def sha_tree(path):
@@ -141,6 +147,41 @@ def test_restore_puts_a_file_back_under_its_old_name_and_content(svc, rec, org, 
     assert ops[:2] == ["restore", "trash"]
 
 
+@pytest.mark.parametrize("scan_between", [False, True])
+def test_ids_and_labels_survive_the_trash(svc, rec, org, tree, scan_between):
+    paths = ("a.txt", "Berichte", "Berichte/Alt/old.txt")
+    before = {}
+    for i, path in enumerate(paths):
+        before[path] = find(svc, rec, path)["id"]
+        svc.set_labels(rec, before[path], [f"marke{i}"])
+    numbers = []
+    for path in ("a.txt", "Berichte"):
+        item = find(svc, rec, path)
+        numbers.append(org.trash(rec, item["id"], item["etag"], "marco")["nr"])
+    assert svc.search(rec, label="marke2")["entries"] == []          # out of sight while it is in the trash
+    if scan_between:
+        svc.scan(rec)
+    for number in numbers:
+        org.restore(rec, number, "marco")
+    for i, path in enumerate(paths):
+        now = find(svc, rec, path)
+        assert (now["id"], now["labels"]) == (before[path], [f"marke{i}"])
+        assert [e["id"] for e in svc.search(rec, label=f"marke{i}")["entries"]] == [before[path]]
+    consistent(svc, rec)
+    assert kept_rows(svc) == 0
+
+
+def test_labels_of_a_trashed_entry_are_gone_once_it_is_deleted_for_good(svc, rec, org, tree):
+    for path in ("a.txt", "Berichte"):
+        item = find(svc, rec, path)
+        org.trash(rec, item["id"], item["etag"], "marco")
+    assert kept_rows(svc) == 5
+    org.purge(rec, 1, "marco")
+    assert kept_rows(svc) == 4
+    org.empty_trash(rec, "marco")
+    assert kept_rows(svc) == 0
+
+
 def test_restore_follows_a_renamed_or_moved_origin_folder(svc, rec, org, tree):
     item = find(svc, rec, "Berichte/q1.txt")
     view = org.trash(rec, item["id"], item["etag"], "marco")
@@ -204,6 +245,55 @@ def test_an_explicit_folder_with_a_taken_name_is_a_conflict_with_a_suggestion(sv
     assert org.trash_list(rec)["total"] == 1
 
 
+def test_a_restored_folder_never_puts_its_files_below_the_depth_limit(svc, rec, org, tree):
+    deepest = "/".join(["t"] * (files.MAX_DEPTH - 1))              # a folder here fits, a file inside it does not
+    put(rec, "Voll/x.txt", b"x")
+    os.makedirs(os.path.join(rec.root.path, deepest))
+    os.mkdir(os.path.join(rec.root.path, "Blank"))
+    svc.scan(rec)
+    full, blank = find(svc, rec, "Voll"), find(svc, rec, "Blank")
+    first = org.trash(rec, full["id"], full["etag"], "marco")
+    second = org.trash(rec, blank["id"], blank["etag"], "marco")
+    target = find(svc, rec, deepest)["id"]
+    with pytest.raises(LimitError):
+        org.restore(rec, first["nr"], "marco", parent=target)
+    assert org.trash_list(rec)["total"] == 2
+    assert org.restore(rec, second["nr"], "marco", parent=target)["name"] == "Blank"
+    back = org.restore(rec, first["nr"], "marco")
+    assert back["name"] == "Voll" and find(svc, rec, "Voll/x.txt")["size"] == 1
+
+
+@pytest.mark.parametrize("code, error", [(errno.ENOSPC, QuotaError), (errno.EDQUOT, QuotaError), (errno.EIO, OpError)])
+def test_an_index_that_cannot_be_written_is_a_clear_refusal_and_nothing_moves(svc, rec, org, tree, monkeypatch, code,
+                                                                              error):
+    item = find(svc, rec, "a.txt")
+
+    def full(fd, data):
+        raise OSError(code, os.strerror(code))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash.fdtree, "write_all", full)
+        with pytest.raises(error):
+            org.trash(rec, item["id"], item["etag"], "marco")
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha" and index_items(rec) == []
+
+
+def test_a_restore_counts_even_when_the_index_cannot_be_written(svc, rec, org, tree, monkeypatch):
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+
+    def full(app_fd, data):
+        raise QuotaError("not enough free space on the disk")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash, "_write_index", full)
+        back = org.restore(rec, view["nr"], "marco")
+    assert (back["name"], back["id"]) == ("a.txt", item["id"])
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha"
+    assert org.trash_list(rec)["total"] == 0                       # the leftover index line is dropped
+    consistent(svc, rec)
+
+
 def test_restore_of_an_unknown_number_or_a_bad_name_changes_nothing(svc, rec, org, tree):
     item = find(svc, rec, "a.txt")
     view = org.trash(rec, item["id"], item["etag"], "marco")
@@ -254,6 +344,26 @@ def test_an_entry_swapped_in_the_last_instant_is_not_trashed_and_the_index_stays
         org.trash(rec, item["id"], item["etag"], "marco")
     assert Path(target).read_bytes() == b"other file"
     assert index_items(rec) == [] and in_trash(rec) == []
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_an_entry_swapped_in_the_trash_in_the_last_instant_is_not_restored(svc, rec, org, tree, monkeypatch, fallback):
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+    stored = os.path.join(trash_root(rec), in_trash(rec)[0])
+    monkeypatch.setattr(files, "_force_fallback", fallback)
+
+    def hook(stage, _name):
+        if stage == "restore":
+            Path(stored + ".swap").write_bytes(b"other file")
+            os.replace(stored + ".swap", stored)
+
+    monkeypatch.setattr(files, "_race_hook", hook)
+    with pytest.raises(StaleError):
+        org.restore(rec, view["nr"], "marco")
+    assert Path(stored).read_bytes() == b"other file" and len(in_trash(rec)) == 1
+    assert not os.path.exists(os.path.join(rec.root.path, "a.txt"))
+    assert [i["n"] for i in index_items(rec)] == [view["nr"]]
 
 
 def test_a_second_trashing_of_the_same_object_is_refused(svc, rec, org, tree):
@@ -859,7 +969,7 @@ def test_the_trash_module_works_only_relative_to_descriptors():
 
 
 def test_other_modules_keep_their_delete_counts():
-    assert _source(files).count("os.unlink(") == 3 and "rmdir(" not in _source(files)
+    assert _source(files).count("os.unlink(") == 2 and "rmdir(" not in _source(files)
     for module in (fileorganize,):
         text = _source(module)
         assert "unlink(" not in text and "os.remove(" not in text and "rmtree" not in text and "rmdir(" not in text

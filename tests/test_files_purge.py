@@ -3,7 +3,7 @@
 import ast
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -44,7 +44,8 @@ class Clock:
         return self.now
 
     def next_day(self):
-        self.base += DAY
+        # the next calendar day at 05:00, also when the clocks change in between
+        self.base = (datetime.fromtimestamp(self.base) + timedelta(days=1)).timestamp()
         self.now = self.base
 
 

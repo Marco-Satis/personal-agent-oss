@@ -57,6 +57,8 @@ READ_TURN_BYTES = 96 * 1024     # per turn
 READ_TURN_CALLS = 5             # read_text calls per turn
 CARD_MAX_CHARS = 1700           # the remote approval page refuses a summary that makes it longer than 2000
 CARD_NAME_CHARS = 40
+CARD_FOLDER_CHARS = 28          # the folder part in front of a name
+CARD_LABELS_CHARS = 500         # the labels an entry has now, on one card line
 CHANGING = frozenset(("label", "rename", "move", "mkdir", "create_text", "trash", "restore"))
 PLAN_OPS = ("label", "rename", "move", "mkdir", "trash", "restore")
 TEXT_SUFFIXES = (".txt", ".md")
@@ -223,6 +225,14 @@ def _p_steps(value: object, kind: str) -> tuple[Op, ...]:
     targets = [step.f["id"] for step in steps if "id" in step.f]
     if len(set(targets)) != len(targets):
         raise FormError("an entry may appear in a plan only once")
+    numbers = [step.f["nr"] for step in steps if step.kind == "restore"]
+    if len(set(numbers)) != len(numbers):
+        raise FormError("a trash entry may be restored in a plan only once")
+    folders = [(step.f["parent"], files.fold(step.f["name"])) for step in steps if step.kind == "mkdir"]
+    if len(set(folders)) != len(folders):
+        raise FormError("a plan may create a folder only once")
+    if {step.f["id"] for step in steps if step.kind == "trash"} & {step.f.get("parent") for step in steps}:
+        raise FormError("a plan may not use a folder as a target and put it into the trash")
     return tuple(steps)
 
 
@@ -278,8 +288,11 @@ def _shown(name: str) -> str:
     return escape_markup(files.show_name(name))[:200]
 
 
-def _quoted(name: str) -> str:
-    """A name on an approval card: cut, unsafe characters visible, in quotes."""
+def _quoted(name: str, folder: str = "") -> str:
+    """A name on an approval card: cut, unsafe characters visible, in quotes, with the folder it lies in.
+
+    A name holds no "/", so the folder part cannot be faked by a name.
+    """
     cut = files.show_name(name)
     if len(cut) > CARD_NAME_CHARS:
         # cut in the middle: the ending (".exe") must stay visible on the card (audit F-07)
@@ -287,7 +300,33 @@ def _quoted(name: str) -> str:
         ext_len = len(cut) - dot if 0 <= dot and len(cut) - dot <= 12 else 0
         tail = min(max(ext_len + 4, 8), CARD_NAME_CHARS // 2)
         cut = cut[:CARD_NAME_CHARS - 1 - tail] + "…" + cut[-tail:]
-    return json.dumps(cut, ensure_ascii=False)
+    if len(folder) > CARD_FOLDER_CHARS:
+        half = CARD_FOLDER_CHARS // 2
+        folder = folder[:half - 1] + "…" + folder[-half:]
+    return json.dumps(f"{folder}/{cut}" if folder else cut, ensure_ascii=False)
+
+
+def _label(label: object) -> str:
+    """A label for the model: one that looks like a secret is withheld, like a name."""
+    return "[label withheld]" if secret_hit(str(label)) else str(label)
+
+
+def _file_count(count: int | None) -> str:
+    return "with too many files to count" if count is None else f"with {count} file{'' if count == 1 else 's'}"
+
+
+def _undo_note(kinds: list[str]) -> str:
+    """What can still be taken back after a plan stopped, built from the steps that were done."""
+    if not kinds:
+        return "nothing was changed"
+    notes = []
+    if any(kind not in ("trash", "restore") for kind in kinds):
+        notes.append("the finished label, rename, move and folder steps can be undone, the newest first")
+    if "trash" in kinds:
+        notes.append("what went into the trash can be restored from it")
+    if "restore" in kinds:
+        notes.append("a finished restore has no undo")
+    return "; ".join(notes)
 
 
 def _date(ts: object) -> str:
@@ -298,7 +337,7 @@ def _date(ts: object) -> str:
 
 
 def _entry_line(entry: dict) -> str:
-    labels = ",".join(str(label) for label in entry.get("labels", []))
+    labels = ",".join(_label(label) for label in entry.get("labels", []))
     parent = entry.get("parent")
     where = f" parent={parent or 'root'}" if "parent" in entry else ""
     return (f'{entry["id"]} {entry["kind"]} {entry.get("size", 0)} {_date(entry.get("mtime"))} '
@@ -452,49 +491,85 @@ class FilesTool:
     def _entry(self, rec: RootRecord, fid: str) -> dict:
         return self.service.resolve(rec, fid)
 
-    def _folder_name(self, rec: RootRecord, parent: str | None) -> str:
+    def _path(self, parts: tuple[str, ...], for_model: bool) -> str:
+        """Name and folder of an entry in quotes. The model gets no secret-looking name; the person sees it."""
+        shown = ["[name withheld]" if for_model and secret_hit(part) else part for part in parts]
+        return _quoted(shown[-1], "/".join(files.show_name(part) for part in shown[:-1]))
+
+    def _parts(self, rec: RootRecord, fid: str) -> tuple[str, ...]:
+        found = self.service.catalog.row(rec, fid)
+        if found is None:
+            raise NotFound()
+        return found[1]
+
+    def _folder_name(self, rec: RootRecord, parent: str | None, for_model: bool) -> str:
         if parent in ("", None):
             return "the root folder"
         entry = self._entry(rec, parent)
         if entry["kind"] != "dir":
             raise Refused("the target is not a folder")
-        return _quoted(entry["name"])
+        return self._path(self._parts(rec, parent), for_model)
 
-    def _card_line(self, rec: RootRecord, step: Op, trash: list[dict] | None) -> str:
+    def _card_line(self, rec: RootRecord, step: Op, trash: list[dict] | None, for_model: bool) -> str:
         f = step.f
         if step.kind == "restore":
             item = next((e for e in trash or [] if e.get("nr") == f["nr"]), None)
             if item is None:
                 raise NotFound()
-            target = "its old folder" if "parent" not in f else self._folder_name(rec, f["parent"])
-            return f'restore {_quoted(item["name"])} from the trash to {target}'
+            if "parent" in f:
+                target = self._folder_name(rec, f["parent"], for_model)
+            else:
+                origin = self.organizer.origin_folder(rec, f["nr"])
+                target = f"its old folder {self._path(origin, for_model)}" if origin else "the root folder"
+            what = self._path((item["name"],), for_model)
+            if item["kind"] == "dir":
+                what = f'folder {what} {_file_count(item["files"])}'
+            return f"restore {what} from the trash to {target}"
         if step.kind == "mkdir":
-            return f'new folder {_quoted(f["name"])} in {self._folder_name(rec, f["parent"])}'
+            return f'new folder {_quoted(f["name"])} in {self._folder_name(rec, f["parent"], for_model)}'
         if step.kind == "create_text":
-            return (f'new text file {_quoted(f["name"])} in {self._folder_name(rec, f["parent"])}, '
+            return (f'new text file {_quoted(f["name"])} in {self._folder_name(rec, f["parent"], for_model)}, '
                     f'{len(f["content"])} characters: {json.dumps(f["content"], ensure_ascii=False)}')
         entry = self._entry(rec, f["id"])
         if entry["etag"] != f["etag"]:
             raise Precondition("the entry changed", entry["etag"])
-        what = _quoted(entry["name"])
+        parts = self._parts(rec, f["id"])
+        what = self._path(parts, for_model)
+        if entry["kind"] == "dir":
+            what = f"folder {what}"
+            if step.kind in ("move", "trash"):      # the whole tree goes along; a file added later changes the card
+                what += " " + _file_count(self.organizer.count_files(rec, parts))
         if step.kind == "label":
-            return f'labels of {what}: {json.dumps(list(f["labels"]), ensure_ascii=False)}'
+            old, new = entry["labels"], list(f["labels"])
+            if for_model:
+                old, new = [_label(label) for label in old], [_label(label) for label in new]
+            return f"labels of {what}: {self._capped(old)} → {json.dumps(new, ensure_ascii=False)}"
         if step.kind == "rename":
             return f'rename {what} to {_quoted(f["name"])}'
         if step.kind == "move":
-            return f'move {what} into {self._folder_name(rec, f["parent"])}'
+            return f'move {what} into {self._folder_name(rec, f["parent"], for_model)}'
         return f'move {what} into the trash'  # trash
 
-    def prepare(self, rec: RootRecord, op: Op) -> tuple[list[str] | None, str]:
-        """(one card line per change, "") or (None, a fixed reason to deny without asking)."""
+    @staticmethod
+    def _capped(labels: list[str]) -> str:
+        """The labels an entry loses, as many as fit; the ones it gets are never cut."""
+        keep = len(labels)
+        while keep and len(json.dumps(labels[:keep], ensure_ascii=False)) > CARD_LABELS_CHARS:
+            keep -= 1
+        more = f" and {len(labels) - keep} more" if keep < len(labels) else ""
+        return json.dumps(labels[:keep], ensure_ascii=False) + more
+
+    def prepare(self, rec: RootRecord, op: Op, *, for_model: bool = False) -> tuple[list[str] | None, str]:
+        """(one card line per change, "") or (None, a fixed reason to deny without asking).
+
+        The person's card shows every name as it is; `for_model` withholds what looks like a secret.
+        """
         steps = expand(op)
         try:
             trash = self.organizer.trash_list(rec)["entries"] if any(s.kind == "restore" for s in steps) else None
-            return [f"{n}. {self._card_line(rec, step, trash)}" for n, step in enumerate(steps, 1)], ""
-        except FilesError as exc:
+            return [f"{n}. {self._card_line(rec, step, trash, for_model)}" for n, step in enumerate(steps, 1)], ""
+        except (FilesError, Refused, OSError) as exc:
             return None, error_text(exc)
-        except Refused as exc:
-            return None, str(exc)
 
     # --- running one approved request ---
 
@@ -638,7 +713,7 @@ class FilesTool:
     def _do_plan(self, rec: RootRecord, f: dict, turn: FilesTurn, audit_dir: Path | None) -> str:
         steps = f["steps"]
         if not f.get("apply"):
-            lines, problem = self.prepare(rec, Op("plan", f))
+            lines, problem = self.prepare(rec, Op("plan", f), for_model=True)
             if lines is None:
                 raise Refused(problem)
             return _frame("file-plan", f'steps={len(steps)} apply=false',
@@ -647,9 +722,12 @@ class FilesTool:
         for number, step in enumerate(steps, 1):
             try:
                 done.append(f"{number}. {step.kind} done: {self._apply(rec, step, audit_dir)}")
-            except (FilesError, Refused) as exc:
+            except Exception as exc:  # noqa: BLE001 - whatever stops a step, the answer names the finished ones
+                if not isinstance(exc, (FilesError, Refused)):
+                    log.warning("file tool failed: %s", type(exc).__name__)
                 done.append(f"{number}. {step.kind} stopped: {error_text(exc)}")
-                done.append(f"stopped after {number - 1} of {len(steps)} steps; every finished step can be undone")
+                done.append(f"stopped after {number - 1} of {len(steps)} steps; "
+                            + _undo_note([s.kind for s in steps[:number - 1]]))
                 raise Refused("\n".join(done)) from None
         return "\n".join(done) + f"\nall {len(steps)} steps done"
 
