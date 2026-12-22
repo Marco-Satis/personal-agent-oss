@@ -824,6 +824,19 @@ def test_repo_core_skills_are_short_and_self_contained(skill):
     assert "outputs/" in text or skill == "capture-note"  # the writers name what they must not touch
 
 
+def test_repo_core_skills_never_drop_notes_or_count_a_task_twice():
+    """heute.md is written as a whole, and raw/ is only ever marked: both skills must say so."""
+    def body(skill):
+        return " ".join((REPO_CORE / "skills" / skill / "SKILL.md").read_text(encoding="utf-8").split())
+
+    plan, inbox = body("daily-plan"), body("organize-inbox")
+    assert "carry over everything except the date and the old Top 3 list" in plan
+    assert "also when the old date is not today" in plan and 'every open "- [ ]" line' in plan
+    assert "name every line of the old heute.md that is gone" in plan
+    assert 'Skip raw/ lines that carry " → filed:"' in plan
+    assert "4. Copy open tasks" in inbox and "Move open tasks" not in inbox
+
+
 def test_repo_core_is_auto_discovered_and_loaded_first(env, monkeypatch):
     monkeypatch.delenv("PA_CORE_PLUGIN_DIR")
     config = env.config()

@@ -101,14 +101,19 @@ def parse_domain(name: str, text: str) -> tuple[tuple[str, ...], str]:
 
 
 def tail_trim(text: str, limit: int) -> str:
-    """At most limit characters of text: whole lines from the end (newest), marked when cut."""
+    """At most limit characters of text: whole lines from the end (newest), marked when cut.
+
+    A line too long for the limit on its own is skipped; it must not hide all older notes.
+    """
     if limit <= 0 or not text:
         return ""
     if len(text) <= limit:
         return text
     kept: list[str] = []
-    size = len(CUT_MARK) + 1
+    size = empty = len(CUT_MARK) + 1
     for line in reversed(text.splitlines()):
+        if empty + len(line) + 1 > limit:
+            continue
         if size + len(line) + 1 > limit:
             break
         kept.append(line)

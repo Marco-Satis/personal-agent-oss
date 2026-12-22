@@ -132,6 +132,38 @@ def test_capture_refuses_fifo_without_hanging(vault):
         vault.capture("x", now=datetime(2026, 10, 18, 9, 0))
 
 
+def test_capture_starts_a_new_line_after_a_hand_edited_inbox(vault):
+    inbox = write(vault, "raw/inbox-2026-10-18.md", "# Inbox 2026-10-18\n\n- 08:00 buy milk")
+    vault.capture("call the plumber", now=datetime(2026, 10, 18, 9, 0))
+    assert inbox.read_text() == "# Inbox 2026-10-18\n\n- 08:00 buy milk\n- 09:00 call the plumber\n"
+
+
+def test_first_capture_waits_for_a_parallel_first_capture(vault):
+    import fcntl
+    import threading
+
+    inbox = vault.root / "raw" / "inbox-2026-10-18.md"
+    with open(inbox, "ab") as other:  # another process has opened the empty file and holds the lock
+        fcntl.flock(other, fcntl.LOCK_EX)
+        thread = threading.Thread(target=vault.capture, args=("second", datetime(2026, 10, 18, 9, 1)), daemon=True)
+        thread.start()
+        thread.join(0.3)
+        other.write(b"# Inbox 2026-10-18\n\n- 09:00 first\n")
+        other.flush()
+        fcntl.flock(other, fcntl.LOCK_UN)
+    thread.join(10)
+    assert inbox.read_text() == "# Inbox 2026-10-18\n\n- 09:00 first\n- 09:01 second\n"
+
+
+def test_capture_is_saved_without_lock_support(vault, monkeypatch):
+    def refuse(*_args):
+        raise OSError("no locks here")
+
+    monkeypatch.setattr(vault_mod.fcntl, "flock", refuse)
+    vault.capture("kept", now=datetime(2026, 10, 18, 9, 0))
+    assert (vault.root / "raw" / "inbox-2026-10-18.md").read_text().endswith("- 09:00 kept\n")
+
+
 def test_capture_needs_an_existing_vault(tmp_path):
     v = Vault(tmp_path / "missing")
     with pytest.raises(VaultError, match="does not exist"):
@@ -145,6 +177,19 @@ def test_capture_needs_an_existing_vault(tmp_path):
 def test_tokenize_drops_stopwords_and_short_tokens():
     assert tokenize("What is the Plan for my Übersicht, ok? Das ist äußerst gut") == [
         "plan", "übersicht", "äußerst", "gut"]
+
+
+def test_decomposed_umlauts_match_composed_ones(vault):
+    import unicodedata
+
+    composed, decomposed = "Türöffner prüfen", unicodedata.normalize("NFD", "Türöffner prüfen")
+    assert composed != decomposed and tokenize(decomposed) == tokenize(composed)
+    path = write(vault, "wiki/haus.md", decomposed)
+    assert [e.path for e in vault.select_context("Türöffner", 3000, now=NOW)] == ["wiki/haus.md"]
+    assert path.read_text(encoding="utf-8") == decomposed  # the file keeps its form
+    write(vault, "wiki/haus.md", composed)
+    question = unicodedata.normalize("NFD", "Türöffner")
+    assert [e.path for e in vault.select_context(question, 3000, now=NOW)] == ["wiki/haus.md"]
 
 
 def test_prefix_rule():
@@ -212,6 +257,41 @@ def test_long_paragraph_is_cut(vault):
     write(vault, "wiki/long.md", "kettle " + "y" * 5000)
     [excerpt] = vault.select_context("kettle", 3000, now=NOW)
     assert len(excerpt.text) == vault_mod.MAX_EXCERPT_CHARS and excerpt.text.endswith("…")
+
+
+def test_long_list_shows_the_matching_line_and_its_real_range(vault):
+    lines = [f"- item {i:02d} with some padding words to make it longer" for i in range(1, 61)]
+    lines[50] = "- item 51 is about the kettle warranty"
+    write(vault, "wiki/list.md", "## Kitchen\n" + "\n".join(lines))
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert lines[50] in excerpt.text.splitlines() and len(excerpt.text) <= vault_mod.MAX_EXCERPT_CHARS
+    assert excerpt.text.startswith("## Kitchen\n")  # the heading still says what the list is
+    assert excerpt.start_line <= 52 <= excerpt.end_line
+    shown = excerpt.text.splitlines()[1:]
+    assert shown == lines[excerpt.start_line - 2:excerpt.end_line - 1]
+
+
+def test_long_line_is_cut_around_the_match(vault):
+    write(vault, "wiki/line.md", "## Kitchen\n\n" + "filler " * 700 + "the kettle leaks " + "padding " * 700)
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert "kettle leaks" in excerpt.text and excerpt.text.startswith("## Kitchen\n…")
+    assert excerpt.text.endswith("…") and len(excerpt.text) <= vault_mod.MAX_EXCERPT_CHARS
+    write(vault, "wiki/line.md", "filler " * 700 + "the kettle")
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert excerpt.text.endswith("the kettle") and len(excerpt.text) <= vault_mod.MAX_EXCERPT_CHARS
+
+
+def test_a_shortened_or_split_note_keeps_its_source(vault):
+    write(vault, "wiki/line.md", "- 09:00 [via telegram] " + "filler " * 300 + "the kettle leaks")
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert "kettle leaks" in excerpt.text and "[via telegram]" not in excerpt.text
+    assert 'source="telegram"' in render_context("q", [excerpt])
+    rows = "\n".join(f"row {i:03d} with some padding words" for i in range(60))
+    write(vault, "wiki/line.md", f"[via ntfy] intro\n{rows}\nthe kettle leaks\n\nthe toaster is my own note")
+    [excerpt] = vault.select_context("kettle", 3000, now=NOW)
+    assert "[via ntfy]" not in excerpt.text and 'source="ntfy"' in render_context("q", [excerpt])
+    [excerpt] = vault.select_context("toaster", 3000, now=NOW)
+    assert "source=" not in render_context("q", [excerpt])
 
 
 def test_ties_are_ordered_deterministically(vault):
@@ -308,6 +388,14 @@ def test_open_tasks_order_limit_total_and_exclusions(vault):
     tasks, total = vault.open_tasks()
     assert tasks[-1].path == "raw/inbox-2026-10-18.md" and len(tasks[-1].text) == 160
     assert vault.open_tasks(include_raw=False)[1] == 3
+
+
+def test_open_tasks_skip_captures_already_filed_to_the_wiki(vault):
+    write(vault, "raw/inbox-2026-10-18.md", "- [ ] order filters → filed: wiki/boiler.md\n- [ ] call the plumber\n")
+    write(vault, "wiki/boiler.md", "- [ ] order filters\n- [ ] explain what → filed: means\n")
+    tasks, total = vault.open_tasks()
+    assert total == 3
+    assert [t.text for t in tasks] == ["order filters", "explain what → filed: means", "call the plumber"]
 
 
 def test_count_captures_since(vault):
