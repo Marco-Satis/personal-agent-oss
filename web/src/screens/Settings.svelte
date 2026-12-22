@@ -1,7 +1,9 @@
 <script>
+  import { untrack } from 'svelte';
   import { api, ApiError, explain } from '../lib/api.js';
   import { signedOut } from '../lib/session.svelte.js';
   import { GROUP_TEXT, HIDDEN, KEY_TEXT } from '../lib/settingsMeta.js';
+  import { mergeDrafts, savedText, withSaved } from '../lib/settingsDrafts.js';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import Passkeys from '../components/Passkeys.svelte';
 
@@ -25,26 +27,28 @@
       .filter((g) => g.keys.length > 0),
   );
 
-  function adopt(next) {
+  // Unsaved input of the other groups survives; only the keys just saved take the server's value.
+  function adopt(next, saved = []) {
+    drafts = mergeDrafts(data, drafts, next, saved);
     data = next;
-    const fresh = {};
-    for (const g of next.groups) for (const k of g.keys) fresh[k.key] = k.value ?? '';
-    drafts = fresh;
   }
 
-  async function refresh() {
+  // True when the values on the screen are the server's. A failed reload keeps a form that is already there.
+  async function refresh(saved = []) {
     try {
-      adopt(await api('/api/settings'));
+      adopt(await api('/api/settings'), saved);
       load = 'ready';
+      return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) signedOut();
       else if (e instanceof ApiError && e.status === 403) load = 'forbidden';
-      else load = 'error';
+      else if (!data) load = 'error';
+      return false;
     }
   }
 
   $effect(() => {
-    refresh();
+    untrack(() => refresh());
     heading?.focus({ preventScroll: true });
   });
 
@@ -62,11 +66,13 @@
     }
     try {
       const result = await api('/api/settings', { method: 'PUT', body: { revision: data.revision, changes } });
-      void result; // the server says "applies after restart" for every change
-      messages = { ...messages, [group.name]: { kind: 'ok', text: 'Gespeichert. Es gilt ab dem nächsten Start des Assistenten.' } };
-      const keep = messages;
-      await refresh();
-      messages = keep;
+      const saved = Object.keys(changes);
+      let text = savedText(result, saved);
+      if (!(await refresh(saved))) {
+        adopt(withSaved(data, changes, result?.revision), saved);
+        text += ' Die Seite ließ sich danach nicht neu laden, der Wert ist trotzdem gespeichert.';
+      }
+      messages = { ...messages, [group.name]: { kind: 'ok', text } };
     } catch (e) {
       let text;
       if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
@@ -75,8 +81,9 @@
         return;
       }
       if (e instanceof ApiError && e.status === 409) {
-        text = 'Zwischenzeitlich wurde gespeichert. Die Werte sind neu geladen, deine Änderung steht noch aus.';
-        await refresh();
+        text = (await refresh())
+          ? 'Zwischenzeitlich wurde gespeichert. Die übrigen Werte sind neu geladen, deine Änderung steht noch im Feld. Prüfe sie und speichere noch einmal.'
+          : 'Zwischenzeitlich wurde gespeichert, und die neuen Werte ließen sich nicht laden. Deine Änderung steht noch im Feld. Versuche es gleich noch einmal.';
       } else if (e instanceof ApiError && e.status === 400) {
         text = 'Die Werte dieser Gruppe passen nicht. Prüfe Format und Grenzen in den Hinweisen.';
       } else if (e instanceof ApiError && e.status === 403) {
@@ -189,7 +196,7 @@
       {/each}
       <Passkeys />
     </div>
-    <p class="small foot-note">Änderungen wirken beim nächsten Start des Assistenten. Zugangsdaten, Mail-Passwörter und Schlüssel gehören nicht in diese Seite, sie liegen beim Betreiber.</p>
+    <p class="small foot-note">Nach dem Speichern steht bei jeder Gruppe, ob die Änderung sofort oder erst nach einem Neustart gilt. Zugangsdaten, Mail-Passwörter und Schlüssel gehören nicht in diese Seite, sie liegen beim Betreiber.</p>
   {/if}
 </div>
 
