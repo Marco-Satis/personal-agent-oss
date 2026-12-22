@@ -16,18 +16,18 @@ from personal_agent import brief as brief_mod
 from personal_agent.bridge import BridgeConfig, ClaudeSession, TurnResult, build_args
 from personal_agent.brief import (
     BriefScheduler,
-    build_brief,
     collect_brief,
-    discord_chunks,
     load_state,
     polish_brief,
     render_discord,
+    render_markdown,
     run_brief,
     save_state,
-    send_brief,
+    target_chunks,
     validate_polish,
 )
 from personal_agent.config import Config
+from personal_agent.notify import DiscordTarget
 from personal_agent.quota import QuotaGuard
 from personal_agent.remote import DiscordWebhook
 from personal_agent.status import SessionStatus
@@ -102,6 +102,13 @@ def webhook(opener):
     return DiscordWebhook(HOOK, opener=opener)
 
 
+def discord_chunks(text, full_path="outputs/", max_chunks=None):
+    target = DiscordTarget(webhook(Opener()))
+    if max_chunks is not None:
+        target.max_chunks = max_chunks
+    return target_chunks(target, text, full_path)
+
+
 class StubSession:
     def __init__(self, text="", events=(), is_error=False):
         self.text = text
@@ -173,6 +180,11 @@ SINCE = datetime(2026, 10, 18, 6, 0).timestamp()
 # --- deterministic content ----------------------------------------------------------------
 
 
+def build_brief(vault, guard, statuses, now, since, language="en"):
+    """The text run_brief writes to the brief file."""
+    return render_markdown(collect_brief(vault, guard, statuses, now, since, language), language)
+
+
 def test_golden_brief_en_and_de(tmp_path):
     vault = fill_vault(tmp_path / "vault")
     guard = guard_with(WINDOWS)
@@ -222,17 +234,21 @@ def test_discord_chunks_limits_and_truncation():
     assert discord_chunks("a\x07b\u202ec\n\nd") == ["abc\n\nd"]
 
 
-def test_send_brief_payloads_and_first_failure():
+def test_brief_payloads_and_first_failure(tmp_path):
+    config = make_config(tmp_path, brief_discord="full")
+    fill_vault(config.vault_path)
+    (config.vault_path / "wiki" / "long.md").write_text("".join(f"- [ ] task {i} {'y' * 150}\n" for i in range(15)))
+    (config.vault_path / "heute.md").write_text("\n".join("y" * 100 for _ in range(40)))
     opener = Opener()
     sleeps = []
-    text = "\n".join("y" * 100 for _ in range(40))
-    assert send_brief(webhook(opener), text, sleep=sleeps.append)
+    assert run_brief(config, True, False, now=NOW, webhook=webhook(opener), sleep=sleeps.append) == 0
     assert len(opener.payloads) == 3 and sleeps == [0.6, 0.6]
     for payload in opener.payloads:
         assert len(payload["content"]) <= 1900
         assert payload["allowed_mentions"] == {"parse": []} and payload["flags"] == 4
     failing = Opener(fail_at=(2,))
-    assert not send_brief(webhook(failing), text, sleep=lambda s: None)
+    assert run_brief(config, True, False, now=NOW + timedelta(days=1), webhook=webhook(failing),
+                     sleep=lambda s: None) == 1
     assert len(failing.payloads) == 2  # stopped at the first failure
 
 
@@ -845,6 +861,9 @@ def test_a_window_that_ends_after_failed_attempts_is_reported_once(tmp_path):
         results.append(scheduler.tick())
     assert results == ["not_due", "gave_up", "gave_up", "gave_up"]
     assert len(channel.texts) == 1 and "could not be sent today" in channel.texts[0]
+    restarted = BriefScheduler(config, clock=clock, run=lambda now: False,
+                               notifier=Notifier(config, {"telegram": channel}, clock=clock, run_thread=False))
+    assert restarted.tick() == "gave_up" and len(channel.texts) == 1  # noted in brief.json, not only in memory
 
 
 def test_scheduler_skips_after_manual_send(sched):
