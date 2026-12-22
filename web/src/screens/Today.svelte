@@ -59,11 +59,12 @@
   let clock = $state(0);
   const left = (entry) => secondsLeft(entry.expires_in, approvalsAt, clock);
 
-  async function loadToday() {
+  // `background`: nobody asked for it, a live event or an expired approval did (see lib/api.js).
+  async function loadToday(background = false) {
     const own = ++todaySeq;
     now = new Date();
     try {
-      const next = await api('/api/today');
+      const next = await api('/api/today', { background });
       if (own !== todaySeq) return;
       todaySettled = own;
       today = next;
@@ -78,10 +79,10 @@
     }
   }
 
-  async function loadApprovals() {
+  async function loadApprovals(background = false) {
     const own = ++approvalsSeq;
     try {
-      const next = (await api('/api/approvals')).approvals ?? [];
+      const next = (await api('/api/approvals', { background })).approvals ?? [];
       if (own !== approvalsSeq) return;
       approvalsAt = Date.now();
       clock = approvalsAt;
@@ -215,12 +216,12 @@
 
   $effect(() => {
     untrack(() => refresh());
-    const stop = listen(['approval.new', 'approval.resolved', 'reset'], () => { loadToday(); loadApprovals(); }, (s) => { live = s; });
+    const stop = listen(['approval.new', 'approval.resolved', 'reset'], () => { loadToday(true); loadApprovals(true); }, (s) => { live = s; });
     const visible = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange', visible);
     const ticker = setInterval(() => {
       clock = Date.now();
-      if (!document.hidden && approvals?.some((a) => left(a) === 0)) loadApprovals();
+      if (!document.hidden && approvals?.some((a) => left(a) === 0)) loadApprovals(true);
     }, EXPIRY_TICK_MS);
     return () => { clearInterval(ticker); stop(); document.removeEventListener('visibilitychange', visible); };
   });
@@ -404,7 +405,7 @@
         </div>
         {#if approvalsError}
           <p class="error" role="alert">Die Freigaben konnten nicht geladen werden.</p>
-          <button class="linkish" type="button" onclick={loadApprovals}>Noch einmal versuchen</button>
+          <button class="linkish" type="button" onclick={() => loadApprovals()}>Noch einmal versuchen</button>
         {:else if approvals.length}
           <ul>
             {#each approvals as entry (entry.id)}

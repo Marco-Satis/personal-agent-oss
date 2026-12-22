@@ -23,13 +23,15 @@
     stage.focus();
   });
 
-  // A new picture starts unzoomed. The list behind it may load again meanwhile: the same picture keeps its zoom.
+  // A new picture starts unzoomed. The list behind it may load again meanwhile: the same picture keeps its zoom, and
+  // one that had not loaded gets another try.
   let shownId;
   $effect(() => {
     const id = current?.id;
+    failed = false;
     if (id === shownId) return;
     shownId = id;
-    scale = 1; tx = 0; ty = 0; failed = false;
+    scale = 1; tx = 0; ty = 0;
   });
 
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));

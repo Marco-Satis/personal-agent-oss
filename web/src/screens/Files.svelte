@@ -6,7 +6,7 @@
   import { listen } from '../lib/live.js';
   import {
     isImage, sizeText, dateText, daysLeftText, change, undo as undoSeq, restoreFromTrash, problem, suggestion, upload,
-    pause, pauseSeconds, samePages,
+    nextPage, pause, pauseSeconds, samePages,
     MAX_UPLOAD_BYTES, MAX_THUMB_BYTES,
   } from '../lib/files.js';
   import FileCard from '../components/FileCard.svelte';
@@ -28,6 +28,7 @@
 
   let load = $state('loading'); // loading | ready | error | forbidden | off | noroot
   let stale = $state(false); // a reload failed after the view had loaded
+  let viewError = $state(''); // the search, label or folder just chosen did not load: this text stands for the rows
   let live = $state('connecting');
   let root = $state(null);
   let entries = $state([]);
@@ -120,7 +121,15 @@
     trail = out;
   }
 
-  function failed(e, kind) {
+  function clearRows() {
+    entries = [];
+    picked = [];
+    detailId = '';
+    viewerId = '';
+  }
+
+  // `wanted`: the view a list request was for.
+  function failed(e, kind, wanted = '') {
     if (e instanceof ApiError && e.status === 401) { signedOut(); return true; }
     if (kind === 'list') {
       if (e instanceof ApiError && e.status === 403) load = 'forbidden';
@@ -129,25 +138,28 @@
         fail('Diesen Ordner gibt es nicht mehr. Du siehst jetzt den obersten Ordner.');
         location.replace('#/dateien');
       } else if (load !== 'ready' || shownFolder !== folder) { // never show the rows of one folder under another one
-        entries = [];
-        picked = [];
-        detailId = '';
-        viewerId = '';
+        clearRows();
         load = 'error';
+      } else if (wanted !== shownView) { // nor the rows of one search under another one; the search field stays
+        clearRows();
+        nextOffset = null;
+        shownView = '';
+        stale = false;
+        viewError = searching ? 'Die Suche hat gerade nicht geklappt.' : 'Der Ordner konnte nicht geladen werden.';
       }
       else stale = true;
     }
     return false;
   }
 
-  async function loadList(retry = true) {
+  async function loadList(retry = true, background = false) {
     const mine = ++reqSeq;
     const q = appliedQuery.trim();
     const asked = folder;
     const base = q || labelFilter ? `/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}` : `/api/files?parent=${enc(asked)}`;
     const wanted = JSON.stringify([asked, q, labelFilter]);
     try { // the same view again: as far down as "load more" had come, so no row and no selection gets lost
-      const data = await samePages((offset) => api(`${base}&limit=200${offset ? `&offset=${offset}` : ''}`), wanted === shownView ? entries.length : 0);
+      const data = await samePages((offset) => api(`${base}&limit=200${offset ? `&offset=${offset}` : ''}`, { background }), wanted === shownView ? entries.length : 0);
       if (mine !== reqSeq) return;
       settledSeq = mine;
       shownFolder = asked;
@@ -163,11 +175,12 @@
       picked = picked.filter((id) => entries.some((e) => e.id === id));
       load = 'ready';
       stale = false;
+      viewError = '';
     } catch (e) {
       if (mine !== reqSeq) return;
-      if (e instanceof ApiError && e.status === 409 && retry) { setTimeout(() => loadList(false), 300); return; }
-      settledSeq = mine;
-      failed(e, 'list');
+      if (e instanceof ApiError && e.status === 409 && retry) { setTimeout(() => loadList(false, background), 300); return; }
+      if (wanted === shownView) settledSeq = mine;
+      failed(e, 'list', wanted);
     }
   }
 
@@ -177,16 +190,17 @@
     if (nextOffset === null || more || settledSeq !== reqSeq) return;
     more = true;
     const view = reqSeq;
+    const offset = nextOffset;
     const q = appliedQuery.trim();
     try {
       const data = q || labelFilter
-        ? await api(`/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}&limit=200&offset=${nextOffset}`)
-        : await api(`/api/files?parent=${enc(folder)}&limit=200&offset=${nextOffset}`);
+        ? await api(`/api/files/search?q=${enc(q)}&label=${enc(labelFilter)}&limit=200&offset=${offset}`)
+        : await api(`/api/files?parent=${enc(folder)}&limit=200&offset=${offset}`);
       if (view !== reqSeq) return;
       const known = new Set(entries.map((e) => e.id));
       const add = (data.entries || []).filter((e) => !known.has(e.id));
       entries = [...entries, ...add];
-      nextOffset = data.next_offset ?? null;
+      nextOffset = nextPage(offset, data);
       learn(q || labelFilter ? null : folder, add);
     } catch (e) {
       if (view !== reqSeq) return;
@@ -198,9 +212,9 @@
     }
   }
 
-  async function loadTrash() {
+  async function loadTrash(background = false) {
     try {
-      const data = await api('/api/files/trash');
+      const data = await api('/api/files/trash', { background });
       trash = { entries: data.entries || [], total: data.total ?? 0, bytes: data.bytes ?? 0, keep_days: data.keep_days ?? 30 };
       trashLoad = 'ready';
     } catch (e) {
@@ -209,7 +223,7 @@
     }
   }
 
-  const reloadAll = () => Promise.all([loadList(), loadTrash()]);
+  const reloadAll = (background = false) => Promise.all([loadList(true, background), loadTrash(background)]);
 
   // The folder, the search and the tab decide what is shown; the typed search waits a moment for more letters.
   $effect(() => {
@@ -232,14 +246,14 @@
   // A change from elsewhere (another device, the assistant, an upload): load again without touching what is typed
   // or selected. During a change of this screen the events are dropped, because a reload follows it anyway. A running
   // upload sends one event per file: then one reload every few seconds is enough (reads are limited per minute).
-  function scheduleRefresh() {
+  function scheduleRefresh(background) {
     if (working > 0 || (pumping && refreshTimer)) return;
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => { refreshTimer = 0; reloadAll(); }, pumping ? 5000 : 200);
+    refreshTimer = setTimeout(() => { refreshTimer = 0; reloadAll(background); }, pumping ? 5000 : 200);
   }
   $effect(() => {
-    const stop = listen(['files.changed', 'reset'], scheduleRefresh, (s) => { live = s; });
-    const visible = () => { if (!document.hidden) scheduleRefresh(); };
+    const stop = listen(['files.changed', 'reset'], () => scheduleRefresh(true), (s) => { live = s; });
+    const visible = () => { if (!document.hidden) scheduleRefresh(false); };
     document.addEventListener('visibilitychange', visible);
     return () => { stop(); clearTimeout(refreshTimer); document.removeEventListener('visibilitychange', visible); };
   });
@@ -739,7 +753,7 @@
       </div>
 
       <p class="count-line small" role="status">
-        {#if searching}{total} Treffer{:else}{total} {plural(total, 'Eintrag', 'Einträge')}{/if}{#if live === 'off'} · Aktualisierung ausgefallen{/if}
+        {#if viewError}Nicht geladen{:else if searching}{total} Treffer{:else}{total} {plural(total, 'Eintrag', 'Einträge')}{/if}{#if live === 'off'} · Aktualisierung ausgefallen{/if}
       </p>
 
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -771,6 +785,11 @@
           {#if nextOffset !== null}
             <p class="more"><button type="button" class="btn sm" onclick={loadMore} disabled={more}>{more ? 'Wird geladen' : 'Mehr laden'}</button></p>
           {/if}
+        {:else if viewError}
+          <p class="error" role="alert">
+            {viewError}
+            <button class="linkish" type="button" onclick={() => loadList()}>Noch einmal versuchen</button>
+          </p>
         {:else}
           <p class="empty">{searching ? 'Dazu gibt es keine Treffer.' : 'Dieser Ordner ist leer. Zieh Dateien hierher oder wähle „Hochladen“.'}</p>
         {/if}
@@ -809,7 +828,7 @@
         </div>
         <p class="small">Gelöschtes bleibt {trash.keep_days} Tage im Papierkorb und kann bis dahin zurückgeholt werden.</p>
         {#if trashLoad === 'error'}
-          <p class="error" role="alert">Der Papierkorb konnte nicht geladen werden. <button class="linkish" type="button" onclick={loadTrash}>Noch einmal versuchen</button></p>
+          <p class="error" role="alert">Der Papierkorb konnte nicht geladen werden. <button class="linkish" type="button" onclick={() => loadTrash()}>Noch einmal versuchen</button></p>
         {:else if trash.entries.length}
           <ul class="t-list" aria-label="Inhalt des Papierkorbs">
             {#each trash.entries as t (t.nr)}

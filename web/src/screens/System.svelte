@@ -11,9 +11,9 @@
   let stale = $state(false); // a refresh failed after the first load: what is shown may be old
   let heading;
 
-  async function refresh() {
+  async function refresh(background = false) {
     try {
-      sys = await api('/api/system');
+      sys = await api('/api/system', { background });
       load = 'ready';
       stale = false;
     } catch (e) {
@@ -26,7 +26,7 @@
   $effect(() => {
     refresh();
     heading?.focus({ preventScroll: true });
-    const timer = setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+    const timer = setInterval(() => { if (!document.hidden) refresh(true); }, 60000);
     return () => clearInterval(timer);
   });
 
@@ -44,6 +44,9 @@
           agent.state === 'ok' ? `Lebenszeichen ${when(agent.time)}`
             : agent.state === 'stale' ? `kein Lebenszeichen seit ${when(agent.time)}` : 'noch kein Lebenszeichen')
         : null,
+      health?.settings?.state === 'dropped'
+        ? row('Gespeicherte Einstellungen', 'warn', `gelten teilweise nicht: ${(health.settings.dropped ?? []).join(', ')}`)
+        : null,
       row('Freigaben', sys.approvals ? 'ok' : 'off', sys.approvals ? 'bereit' : 'ausgeschaltet'),
       row('Anruf bei Eskalation', sys.phone_escalation ? 'ok' : 'off', sys.phone_escalation ? 'eingeschaltet' : 'ausgeschaltet'),
     ].filter(Boolean);
@@ -54,7 +57,7 @@
     if (!b) return null;
     return b.state === 'ok' ? row('Zuletzt gesichert', 'ok', when(b.time))
       : b.state === 'old' ? row('Zuletzt gesichert', 'warn', `${when(b.time)}, das ist zu lange her`)
-        : b.state === 'bad' ? row('Zuletzt gesichert', 'warn', 'die letzte Sicherung ist beschädigt')
+        : b.state === 'bad' ? row('Zuletzt gesichert', 'warn', 'die letzte Sicherung fehlt, ist beschädigt oder ungeprüft')
           : row('Zuletzt gesichert', 'off', 'noch keine Sicherung');
   });
   const probe = $derived.by(() => {
@@ -91,7 +94,7 @@
     <p class="lead">Hier siehst du, ob alles läuft. Die Seite zeigt nur an. Nur der Schalter bei den Hinweisen betrifft dieses Gerät.</p>
     {#if stale}
       <p class="error" role="alert">Der Zustand konnte nicht aktualisiert werden. Die Anzeige unten ist vielleicht nicht mehr aktuell.</p>
-      <button class="linkish" type="button" onclick={refresh}>Noch einmal laden</button>
+      <button class="linkish" type="button" onclick={() => refresh()}>Noch einmal laden</button>
     {/if}
     <div class="set-grid">
       <section class="card set-card" aria-labelledby="sv-h">

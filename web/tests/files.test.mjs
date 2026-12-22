@@ -2,7 +2,7 @@
 import { test, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/lib/api.js';
-import { pause, pauseSeconds, problem, samePages } from '../src/lib/files.js';
+import { nextPage, pause, pauseSeconds, problem, samePages } from '../src/lib/files.js';
 
 afterEach(() => mock.timers.reset());
 
@@ -42,6 +42,24 @@ test('a folder that got shorter ends the refresh, and no row comes twice', async
     ? { entries: [{ id: 'b' }, { id: 'c' }], total: 3, next_offset: null }
     : { entries: [{ id: 'a' }, { id: 'b' }], total: 3, next_offset: 2 }), 3);
   assert.deepEqual(moved.entries.map((e) => e.id), ['a', 'b', 'c']);
+});
+
+test('a next page that does not lead further ends the refresh', async () => {
+  for (const [stuck, calls] of [[0, 1], [200, 2]]) { // the first page points at itself, or the second one does
+    const asked = [];
+    const page = await samePages(async (offset) => {
+      asked.push(offset);
+      if (asked.length > 5) throw new Error('asked again and again');
+      return { entries: [{ id: `e${offset}` }], total: 430, next_offset: stuck };
+    }, 400);
+    assert.equal(asked.length, calls);
+    assert.equal(page.next_offset, null);
+  }
+});
+
+test('"load more" goes on only to a later page', () => {
+  assert.equal(nextPage(200, { next_offset: 400 }), 400);
+  for (const next_offset of [200, 0, null, undefined]) assert.equal(nextPage(200, { next_offset }), null);
 });
 
 test('only a rate limit makes an upload wait, as long as the server says', () => {

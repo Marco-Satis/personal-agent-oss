@@ -123,6 +123,9 @@
     </p>
   {:else}
     <p class="lead">Hier stellst du ein, wann und wie der Assistent meldet. Geändert wird je Gruppe. Gruppen mit dem Hinweis „Sende-Code“ verlangen eine frische Bestätigung.</p>
+    {#if data.ignored}
+      <p class="status-line warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg><span>Die gespeicherten Werte passen nicht mehr zur Umgebung und gelten nach dem nächsten Start nicht.</span></p>
+    {/if}
     <div class="set-grid">
       {#each groups as group (group.name)}
         {@const text = GROUP_TEXT[group.name] ?? { title: group.name, hint: '' }}

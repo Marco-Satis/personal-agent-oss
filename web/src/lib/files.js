@@ -121,19 +121,23 @@ export function pause(seconds, signal) {
   });
 }
 
+// Where the page after this one starts, or null when it was the last. An offset that does not lead further counts as
+// the end: it would bring the same page again and again.
+export const nextPage = (offset, page) => (page.next_offset > offset ? page.next_offset : null);
+
 // Loads a folder again as far as it was loaded before: `get(offset)` answers one page {entries, next_offset, ...}. Without
 // this a refresh would cut a long list back to its first page.
 export async function samePages(get, loaded) {
   const page = await get(0);
   const entries = [...(page.entries || [])];
   const seen = new Set(entries.map((e) => e.id));
-  let next = page.next_offset ?? null;
+  let next = nextPage(0, page);
   while (entries.length < loaded && next !== null) {
     const more = await get(next);
     for (const e of more.entries || []) {
       if (!seen.has(e.id)) { seen.add(e.id); entries.push(e); }
     }
-    next = more.next_offset ?? null;
+    next = nextPage(next, more);
   }
   return { ...page, entries, next_offset: next };
 }

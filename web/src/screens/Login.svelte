@@ -47,9 +47,10 @@
   // A link opened in a tab that already shows this screen only changes the fragment, so `hashchange` is heard too.
   function openSetup() {
     const found = SETUP.exec(location.hash);
-    if (!found || mode === 'codes') return; // recovery codes are shown once: never replace them
+    if (!found) return;
+    history.replaceState(null, '', location.pathname + location.search); // it lets somebody in: out of the address bar
+    if (mode === 'codes') return; // recovery codes are shown once: never replace them
     setupToken = found[1];
-    history.replaceState(null, '', location.pathname + location.search);
     run(async () => {
       const data = await api('/api/setup/begin', { method: 'POST', body: { token: setupToken } });
       const uri = String(data.otpauth_uri || '');

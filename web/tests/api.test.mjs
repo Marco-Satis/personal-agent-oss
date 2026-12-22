@@ -1,4 +1,5 @@
-// Test of src/lib/api.js: a write refused because of an outdated CSRF token is sent once more with the new one.
+// Test of src/lib/api.js: a write refused because of an outdated CSRF token is sent once more with the new one,
+// and only a request nobody asked for is marked as one.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -11,7 +12,7 @@ beforeEach(() => {
   calls = [];
   answers = {};
   globalThis.fetch = async (path, { method, headers }) => {
-    const call = { path, method, token: headers['X-CSRF-Token'] ?? '' };
+    const call = { path, method, token: headers['X-CSRF-Token'] ?? '', background: headers['X-Background'] ?? '' };
     calls.push(call);
     const [status, body] = answers[path](call);
     return { ok: status < 400, status, json: async () => body };
@@ -79,4 +80,27 @@ test('a write that asks for a fresh code is not sent again', async () => {
   answers = { '/api/focus': () => [403, { error: 'confirm required' }] };
   await assert.rejects(write(api), (e) => e.body.error === 'confirm required');
   assert.equal(calls.length, 1);
+});
+
+test('only an automatic read is marked as background', async () => {
+  const { api } = await fresh();
+  answers = { '/api/system': () => [200, {}] };
+  await api('/api/system');
+  await api('/api/system', { background: false });
+  await api('/api/system', { background: true });
+  assert.deepEqual(calls.map((c) => c.background), ['', '', '1']);
+});
+
+test('a write is something a person does: never marked, not even by mistake', async () => {
+  const { api, setCsrf } = await fresh();
+  setCsrf('old', 'mia');
+  answers = { '/api/focus': onlyNew, '/api/session': sessionOf('mia') };
+  await api('/api/focus', { method: 'POST', body: {}, background: true });
+  assert.deepEqual(calls.map((c) => [c.path, c.background]), [['/api/focus', ''], ['/api/session', ''], ['/api/focus', '']]);
+});
+
+test('an automatic read that finds the session over says so like any other', async () => {
+  const { api } = await fresh();
+  answers = { '/api/system': () => [401, { error: 'unauthorized' }] };
+  await assert.rejects(api('/api/system', { background: true }), (e) => e.status === 401);
 });
