@@ -10,6 +10,7 @@ from test_web_auth import call, fast_scrypt, jar, set_up  # noqa: F401 - fixture
 from personal_agent.web import auth
 from personal_agent.web import events as live
 from personal_agent.web.events import EventHub
+from personal_agent.web.listener import parse_cookies
 
 
 def test_ring_buffer_replays_and_signals_a_gap():
@@ -146,3 +147,28 @@ def test_a_device_stream_gets_no_approval_events(app, monkeypatch):
     finally:
         device_conn.close()
         owner_conn.close()
+
+
+def test_an_event_id_with_odd_digits_is_a_reset_not_an_error():
+    hub = EventHub()
+    for number in ("\u00b2", "\u0663", "1\u00b2"):  # str.isdigit() accepts these, int() refuses some of them
+        assert hub.parse_last_id(f"{hub.boot}-{number}") == -1
+
+
+def test_an_open_live_stream_is_no_activity_for_the_idle_limit(app):
+    server, base, _, _, session = app
+    sessions = server.RequestHandlerClass.web.sessions
+    key = auth._sha256(parse_cookies(session["Cookie"])[auth.SESSION_COOKIE])
+    old = time.time() - auth.SESSION_TOUCH_S - 60
+    sessions.file.update(lambda data: data["sessions"][key].update(seen=old))
+    conn, response = _stream(base, session)  # the browser reconnects this way for as long as a tab is open
+    try:
+        assert response.status == 200
+        _read_until(response, "retry:")
+        assert sessions.file.read()["sessions"][key]["seen"] == old
+    finally:
+        conn.close()
+    assert call(base + "/api/today", headers=session)[0] == 200  # a request of the app still counts
+    assert sessions.file.read()["sessions"][key]["seen"] > old
+    sessions.file.update(lambda data: data["sessions"][key].update(seen=time.time() - auth.SESSION_IDLE_S - 1))
+    assert call(base + "/api/events", headers=session)[0] == 401

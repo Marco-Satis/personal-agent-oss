@@ -13,7 +13,7 @@ Every answer carries the security headers (CSP, nosniff, same-origin referrer an
 microphone only for the app itself, HSTS when the origin is https). At most MAX_THREADS requests run
 at once; the next one gets 503 at once instead of a thread.
 
-Sign-in arrives with L1-3: until then every route that needs a session answers 401.
+A route that needs a session answers 401 without one (`auth.py`).
 """
 
 from __future__ import annotations
@@ -312,7 +312,8 @@ class WebHandler(Handler):
                 self._json(404, {"error": "not found"})
             return
         if route.access in ("session", "confirm"):
-            session = self._session()
+            # the live stream reconnects by itself, so an open tab alone must not keep the idle limit away
+            session = self._session(touch=route.name != "events")
             if session is None:
                 self._json(401, {"error": "unauthorized"})
                 return
@@ -366,9 +367,9 @@ class WebHandler(Handler):
         site = self.headers.get("Sec-Fetch-Site")
         return site is None or site.strip().lower() == "same-origin"
 
-    def _session(self) -> tuple[str, str] | None:
+    def _session(self, touch: bool = True) -> tuple[str, str] | None:
         token = parse_cookies(self.headers.get("Cookie")).get(SESSION_COOKIE)
-        user = self.web.sessions.user(token)
+        user = self.web.sessions.user(token) if touch else self.web.sessions.peek(token)
         if user is None or self.web.accounts.get(user) is None:
             return None
         return token, user  # type: ignore[return-value]

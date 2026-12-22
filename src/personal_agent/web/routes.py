@@ -2,7 +2,7 @@
 
 Every row names who may call it:
   public   no sign-in (sign-in itself, session state, health)
-  session  a signed-in session (sign-in arrives with L1-3; until then the answer is 401)
+  session  a signed-in session, else 401
   confirm  a session plus a fresh second factor (5 min)
   own      the route's existing check: the one-time approval link, the Twilio signature,
            the device token of /chat

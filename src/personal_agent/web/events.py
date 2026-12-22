@@ -41,7 +41,7 @@ class EventHub:
         if not header:
             return self.last_id
         boot, _, number = header.partition("-")
-        return int(number) if boot == self.boot and number.isdigit() and len(number) < 12 else -1
+        return int(number) if boot == self.boot and number.isascii() and number.isdigit() and len(number) < 12 else -1
 
     def publish(self, kind: str, data: dict) -> int:
         with self._changed:
