@@ -32,6 +32,7 @@ Rules:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -40,8 +41,8 @@ from typing import Iterator
 from . import filetrash, fileupload, files
 from .filecatalog import FileService, RootRecord, _public, clean_labels
 from .filejournal import UNDO_WINDOW, UNDOABLE, JournalFile, open_journal
-from .files import (Busy, Conflict, FilesError, InvalidName, NotFound, NotUndoable, OpError, Precondition,
-                    QuotaError, StaleError)
+from .files import (Busy, Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, OpError,
+                    Precondition, QuotaError, StaleError)
 
 log = logging.getLogger(__name__)
 
@@ -370,6 +371,31 @@ class Organizer:
         if row["kind"] != "dir":
             raise filetrash.OriginMissing("the origin folder is gone")
         return pid, parts
+
+    def origin_folder(self, rec: RootRecord, number: int) -> tuple[str, ...]:
+        """Where a restore without a target puts trash entry `number` right now: the folder's parts, () for the root."""
+        with self._exclusive(rec) as journal:
+            item = next((i for i in filetrash.Store(rec.root, journal).items() if i["n"] == number), None)
+            if item is None:
+                raise NotFound()
+            return self._origin(rec, item)[1]
+
+    def count_files(self, rec: RootRecord, parts: tuple[str, ...]) -> int | None:
+        """How many files lie below a folder, counted on the disk; None when there are too many to count."""
+        root_fd = files.open_root(rec.root)
+        above = -1
+        try:
+            above = files._open_dir_parts(root_fd, rec.root, parts[:-1])
+            info = files._lstat_at(above, parts[-1])
+            if info is None:
+                raise NotFound()
+            return filetrash.measure(above, parts[-1], info, rec.root.dev)[1]
+        except LimitError:
+            return None
+        finally:
+            for fd in (above, root_fd):
+                if fd >= 0:
+                    os.close(fd)
 
     def _adopt(self, rec: RootRecord, fid: str) -> None:
         """Read a restored folder tree into the catalog, folder by folder (a recursive scan below one folder

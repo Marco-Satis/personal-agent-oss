@@ -5,14 +5,16 @@ with a real FileService/Organizer in a temp folder. No model, no network, no cos
 """
 
 import ast
+import errno
 import inspect
 import json
+import sqlite3
 import time
 from pathlib import Path
 
 import pytest
 
-from personal_agent import approval, filetool, notify
+from personal_agent import approval, filetool, filetrash, notify
 from personal_agent.approval import ApprovalBroker, Level, classify
 from personal_agent.approval_server import (
     ENV_FILES, FILES_ACTIONS, FILES_TOOL_NAME, SERVER_NAME, ask_broker, ask_broker_files, handle,
@@ -339,6 +341,39 @@ def test_plan_stops_at_the_first_failure(env):
     assert verdict.allow and is_error
     assert "stopped after 1 of 3 steps" in result and "b.txt" not in result.replace("2. rename stopped", "")
     assert env.names() == ["Z.txt", "b.txt", "c.txt", "d.txt"]
+
+
+@pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"),
+                                   sqlite3.OperationalError("disk is full")])
+def test_a_plan_that_breaks_off_names_the_finished_steps(env, monkeypatch, error):
+    env.put("a.txt")
+    env.put("b.txt")
+    a, b = env.entry("a.txt"), env.entry("b.txt")
+
+    def broken(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(env.tool.organizer, "trash", broken)
+    verdict, result, is_error = env.run({"action": "plan", "apply": True, "steps": [
+        {"op": "rename", "id": a["id"], "name": "Z.txt", "etag": a["etag"]},
+        {"op": "trash", "id": b["id"], "etag": b["etag"]}]})
+    assert verdict.allow and is_error and env.names() == ["Z.txt", "b.txt"]
+    assert "1. rename" in result and "2. trash stopped: the change failed" in result
+    assert "stopped after 1 of 2 steps" in result and "No space" not in result
+
+
+def test_a_plan_that_breaks_off_promises_only_what_can_be_undone(env):
+    for name in ("a.txt", "b.txt", "c.txt", "taken.txt"):
+        env.put(name)
+    a, b, c = (env.entry(n) for n in ("a.txt", "b.txt", "c.txt"))
+    number = env.tool.organizer.trash(env.rec, a["id"], a["etag"], "person")["nr"]
+    fails = {"op": "rename", "id": c["id"], "name": "taken.txt", "etag": c["etag"]}
+    _, result, is_error = env.run({"action": "plan", "apply": True, "steps": [
+        {"op": "restore", "nr": number}, {"op": "trash", "id": b["id"], "etag": b["etag"]}, fails]})
+    assert is_error and "stopped after 2 of 3 steps" in result
+    assert "can be restored from it" in result and "restore has no undo" in result and "can be undone" not in result
+    _, result, is_error = env.run({"action": "plan", "apply": True, "steps": [fails]})
+    assert is_error and "stopped after 0 of 1 steps; nothing was changed" in result
 
 
 def test_stale_etag_is_denied_without_asking(env):
@@ -677,6 +712,12 @@ GOOD_ID = f"f_{'a' * 16}"
     {"action": "plan", "steps": [{"op": "trash", "id": GOOD_ID, "etag": "0" * 16, "path": "/x"}]},
     {"action": "plan", "steps": [{"op": "mkdir", "parent": "root", "name": f"n{n}"} for n in range(13)]},
     {"action": "plan", "steps": [{"op": "mkdir", "parent": "root", "name": "a"}], "apply": "yes"},
+    {"action": "plan", "steps": [{"op": "restore", "nr": 1}, {"op": "restore", "nr": 1, "parent": "root"}]},
+    {"action": "plan", "steps": [{"op": "mkdir", "parent": "root", "name": n} for n in ("Neu", "neu")]},
+    {"action": "plan", "steps": [{"op": "trash", "id": GOOD_ID, "etag": "0" * 16},
+                                 {"op": "mkdir", "parent": GOOD_ID, "name": "a"}]},
+    {"action": "plan", "steps": [{"op": "restore", "nr": 1, "parent": GOOD_ID},
+                                 {"op": "trash", "id": GOOD_ID, "etag": "0" * 16}]},
     {"action": "roots", "id": GOOD_ID},
     {"action": ""},
     {"action": None},
@@ -818,6 +859,122 @@ def test_the_card_shows_names_visibly_and_quoted(env):
     summary = env.channel.calls[0].summary
     assert summary.startswith(f'files in "{ROOT_DIR}": 1 change') and '"a.txt"' in summary and '"Neu.txt"' in summary
     assert len(summary) <= filetool.CARD_MAX_CHARS
+
+
+def test_the_card_names_the_folder_of_an_entry(env):
+    env.put("Archiv/2026/a.txt")
+    env.put("Neu/a.txt")
+    cards = []
+    env.channel.answer = False
+    for path in ("Archiv/2026/a.txt", "Neu/a.txt"):
+        entry = env.entry(path)
+        for request in ({"action": "trash"}, {"action": "rename", "name": "b.txt"},
+                        {"action": "move", "parent": "root"}, {"action": "label", "labels": ["x"]}):
+            env.broker.begin_turn()             # a turn ends after a few refusals
+            env.run({**request, "id": entry["id"], "etag": entry["etag"]})
+            cards.append(env.channel.calls[-1].summary)
+            assert f'"{path}"' in cards[-1]
+    assert len(set(cards)) == 8
+    target, entry = env.entry("Archiv/2026"), env.entry("Neu/a.txt")
+    env.broker.begin_turn()
+    env.run({"action": "move", "id": entry["id"], "parent": target["id"], "etag": entry["etag"]})
+    assert 'move "Neu/a.txt" into "Archiv/2026"' in env.channel.calls[-1].summary
+
+
+def test_a_file_moved_after_the_card_was_shown_is_not_trashed(env):
+    env.put("Neu/x.txt")
+    env.put("a.txt")
+    a = env.entry("a.txt")
+    request = {"action": "trash", "id": a["id"], "etag": a["etag"]}
+    assert env.decide(request).allow
+    env.tool.organizer.move(env.rec, a["id"], env.entry("Neu")["id"], a["etag"], "person")
+    assert env.call(request).get("isError") and env.entry("Neu/a.txt")["id"] == a["id"]
+
+
+@pytest.mark.parametrize("change", ["trash", "move"])
+def test_the_card_counts_the_files_of_a_folder_and_a_later_file_voids_it(env, change):
+    for n in range(3):
+        env.put(f"Alt/tief/n{n}.txt")
+    env.put("Ziel/x.txt")
+    folder = env.entry("Alt")
+    request = {"action": change, "id": folder["id"], "etag": folder["etag"]}
+    if change == "move":
+        request["parent"] = env.entry("Ziel")["id"]
+    assert env.decide(request).allow
+    assert 'move folder "Alt" with 3 files into' in env.channel.calls[-1].summary
+    env.put("Alt/tief/late.txt")
+    assert env.call(request).get("isError") and "Alt" in env.names()
+
+
+def test_a_folder_with_too_many_files_says_so_on_the_card(env, monkeypatch):
+    env.put("Alt/a.txt")
+    env.put("Alt/b.txt")
+    folder = env.entry("Alt")
+    monkeypatch.setattr(filetrash, "MAX_TREE_ENTRIES", 1)
+    env.run({"action": "move", "id": folder["id"], "parent": "root", "etag": folder["etag"]})
+    assert 'folder "Alt" with too many files to count' in env.channel.calls[-1].summary
+
+
+def test_a_label_card_shows_what_is_replaced(env):
+    env.put("a.txt")
+    a = env.entry("a.txt")
+    env.tool.organizer.label(env.rec, a["id"], ["wichtig", "steuer"], a["etag"], "person")
+    a = env.entry("a.txt")
+    request = {"action": "label", "id": a["id"], "labels": ["neu"], "etag": a["etag"]}
+    assert env.decide(request).allow
+    summary = env.channel.calls[-1].summary
+    assert "wichtig" in summary and "steuer" in summary and summary.endswith('→ ["neu"]')
+    env.tool.organizer.label(env.rec, a["id"], ["inzwischen"], a["etag"], "person")
+    assert env.call(request).get("isError") and env.entry("a.txt")["labels"] == ["inzwischen"]
+
+
+def test_a_label_card_cuts_only_the_old_labels(env):
+    """The labels to set are what the person approves, so all of them are on the card."""
+    env.put("a.txt")
+    a = env.entry("a.txt")
+    labels = [c * 40 for c in "abcdefghijklmnopqrst"]
+    env.tool.organizer.label(env.rec, a["id"], labels, a["etag"], "person")
+    a = env.entry("a.txt")
+    new = [label[:-1] + "9" for label in labels]
+    verdict, _, is_error = env.run({"action": "label", "id": a["id"], "labels": new, "etag": a["etag"]})
+    summary = env.channel.calls[-1].summary
+    assert verdict.allow and not is_error and " more → [" in summary and labels[0] in summary
+    assert all(label in summary for label in new)
+
+
+def test_the_restore_card_names_the_real_target(env):
+    env.put("Archiv/a.txt")
+    env.put("b.txt")
+    env.channel.answer = False
+    numbers = {}
+    for path in ("Archiv/a.txt", "b.txt"):
+        entry = env.entry(path)
+        numbers[path] = env.tool.organizer.trash(env.rec, entry["id"], entry["etag"], "person")["nr"]
+    env.run({"action": "restore", "nr": numbers["Archiv/a.txt"]})
+    assert 'restore "a.txt" from the trash to its old folder "Archiv"' in env.channel.calls[-1].summary
+    env.run({"action": "restore", "nr": numbers["b.txt"]})
+    assert env.channel.calls[-1].summary.endswith("from the trash to the root folder")
+    asked = len(env.channel.calls)
+    folder = env.entry("Archiv")
+    env.tool.organizer.trash(env.rec, folder["id"], folder["etag"], "person")
+    verdict, _, _ = env.run({"action": "restore", "nr": numbers["Archiv/a.txt"]})
+    assert not verdict.allow and "give a parent" in verdict.message and len(env.channel.calls) == asked
+
+
+def test_a_dry_run_withholds_secret_looking_names_and_labels_the_card_does_not(env):
+    name = "sk-ant-" + "abcdefghijklmnop"
+    env.put(f"{name}/{name}.txt")
+    entry = env.entry(f"{name}/{name}.txt")
+    env.tool.organizer.label(env.rec, entry["id"], [name], entry["etag"], "person")
+    entry = env.entry(f"{name}/{name}.txt")
+    step = {"op": "label", "id": entry["id"], "labels": ["x"], "etag": entry["etag"]}
+    _, result, is_error = env.run({"action": "plan", "steps": [step]})
+    assert not is_error and name not in result
+    assert "[name withheld]" in result and "[label withheld]" in result
+    _, info, _ = env.run({"action": "info", "id": entry["id"]})
+    assert name not in info and "[label withheld]" in info
+    env.run({"action": "plan", "apply": True, "steps": [step]})
+    assert name in env.channel.calls[-1].summary
 
 
 def test_unknown_names_are_not_reflected_in_the_denial(env):
