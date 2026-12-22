@@ -7,6 +7,7 @@ folder, the network or a real account. Process-wide state (monkeypatched switche
 """
 
 import ast
+import errno
 import hashlib
 import inspect
 import json
@@ -242,6 +243,55 @@ def test_an_explicit_folder_with_a_taken_name_is_a_conflict_with_a_suggestion(sv
     with pytest.raises(NotFound):
         org.restore(rec, view["nr"], "marco", parent="f_nonexistent00000")
     assert org.trash_list(rec)["total"] == 1
+
+
+def test_a_restored_folder_never_puts_its_files_below_the_depth_limit(svc, rec, org, tree):
+    deepest = "/".join(["t"] * (files.MAX_DEPTH - 1))              # a folder here fits, a file inside it does not
+    put(rec, "Voll/x.txt", b"x")
+    os.makedirs(os.path.join(rec.root.path, deepest))
+    os.mkdir(os.path.join(rec.root.path, "Blank"))
+    svc.scan(rec)
+    full, blank = find(svc, rec, "Voll"), find(svc, rec, "Blank")
+    first = org.trash(rec, full["id"], full["etag"], "marco")
+    second = org.trash(rec, blank["id"], blank["etag"], "marco")
+    target = find(svc, rec, deepest)["id"]
+    with pytest.raises(LimitError):
+        org.restore(rec, first["nr"], "marco", parent=target)
+    assert org.trash_list(rec)["total"] == 2
+    assert org.restore(rec, second["nr"], "marco", parent=target)["name"] == "Blank"
+    back = org.restore(rec, first["nr"], "marco")
+    assert back["name"] == "Voll" and find(svc, rec, "Voll/x.txt")["size"] == 1
+
+
+@pytest.mark.parametrize("code, error", [(errno.ENOSPC, QuotaError), (errno.EDQUOT, QuotaError), (errno.EIO, OpError)])
+def test_an_index_that_cannot_be_written_is_a_clear_refusal_and_nothing_moves(svc, rec, org, tree, monkeypatch, code,
+                                                                              error):
+    item = find(svc, rec, "a.txt")
+
+    def full(fd, data):
+        raise OSError(code, os.strerror(code))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash.fdtree, "write_all", full)
+        with pytest.raises(error):
+            org.trash(rec, item["id"], item["etag"], "marco")
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha" and index_items(rec) == []
+
+
+def test_a_restore_counts_even_when_the_index_cannot_be_written(svc, rec, org, tree, monkeypatch):
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+
+    def full(app_fd, data):
+        raise QuotaError("not enough free space on the disk")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash, "_write_index", full)
+        back = org.restore(rec, view["nr"], "marco")
+    assert (back["name"], back["id"]) == ("a.txt", item["id"])
+    assert Path(rec.root.path, "a.txt").read_bytes() == b"alpha"
+    assert org.trash_list(rec)["total"] == 0                       # the leftover index line is dropped
+    consistent(svc, rec)
 
 
 def test_restore_of_an_unknown_number_or_a_bad_name_changes_nothing(svc, rec, org, tree):

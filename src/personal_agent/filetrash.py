@@ -22,8 +22,10 @@ Rules the code enforces (not a prompt):
 * Permanent deletion of a folder is iterative (an explicit stack), bounded in depth and count, never
   follows a symlink (a symlink inside is removed as a name, its target is not touched), and refuses
   to cross onto another device. Each unlink/rmdir re-checks the entry (inode and type) right before.
-* An entry whose object was lost from the trash folder is simply gone; an object in the trash folder
-  that the index does not know is left alone (nothing here guesses what it is).
+* An entry whose object was lost from the trash folder is simply gone. An object in a day folder that the
+  index does not know is adopted by `Store.reconcile` and then follows the same 30-day clock, so a file
+  put there by hand can be deleted too; only one that cannot be adopted (odd name, special file, over a
+  limit) is left alone.
 * The module imports no web, network or subprocess code and no `shutil`; the pin test in
   `tests/test_files_trash.py` holds the list of allowed delete sites.
 """
@@ -56,7 +58,7 @@ MAX_ITEMS = 5000                    # entries the trash holds; more is "the tras
 MAX_INDEX_BYTES = 8 * 1024 * 1024
 MAX_TREE_ENTRIES = 20_000           # entries one measure or one deletion looks at
 MAX_TREE_DEPTH = 40
-MAX_PERMANENT_FILES = 20            # more files than this need the send code, which the web layer does not have yet
+MAX_PERMANENT_FILES = 20            # more files than this need the exact number confirmed by the person
 DAY_SECONDS = 86_400
 
 _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -72,7 +74,7 @@ class OriginMissing(FilesError):
 
 
 class TooMany(FilesError):
-    """More files than a permanent delete without the send code may remove."""
+    """More files than one permanent delete removes without the person naming their exact number."""
 
     code = "too_many"
 
@@ -175,7 +177,7 @@ class _Frame:
 
 
 def measure(parent_fd: int, name: str, seen: os.stat_result, dev: int) -> tuple[int, int, int]:
-    """(bytes of regular files, number of non-folder entries, height below the entry) of one object.
+    """(bytes of regular files, number of non-folder entries, levels below the entry, files too) of one object.
 
     Iterative, never follows a link, refuses another device and trees beyond the limits (LimitError).
     """
@@ -200,10 +202,10 @@ def measure(parent_fd: int, name: str, seen: os.stat_result, dev: int) -> tuple[
                 continue
             if info.st_dev != dev:
                 raise LimitError("the folder contains another file system")
+            height = max(height, frame.depth + 1)
             if stat.S_ISDIR(info.st_mode):
                 if frame.depth + 1 > MAX_TREE_DEPTH:
                     raise LimitError("the folder is nested too deep")
-                height = max(height, frame.depth + 1)
                 stack.append(_Frame(_open_dir_checked(frame.fd, child, info, dev), child, frame.fd, info,
                                     frame.depth + 1))
             else:
@@ -319,14 +321,17 @@ def _write_index(app_fd: int, data: dict) -> None:
     payload = json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     if len(payload) > MAX_INDEX_BYTES:
         raise LimitError("the trash is full")
-    fd = _open_regular(app_fd, INDEX_TMP, os.O_RDWR)
     try:
-        os.ftruncate(fd, 0)
-        fdtree.write_all(fd, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.rename(INDEX_TMP, INDEX_FILE, src_dir_fd=app_fd, dst_dir_fd=app_fd)
+        fd = _open_regular(app_fd, INDEX_TMP, os.O_RDWR)
+        try:
+            os.ftruncate(fd, 0)
+            fdtree.write_all(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(INDEX_TMP, INDEX_FILE, src_dir_fd=app_fd, dst_dir_fd=app_fd)
+    except OSError as exc:
+        raise files.write_error(exc) from None
 
 
 def public_item(item: dict, now: float) -> dict:
@@ -358,6 +363,15 @@ class Store:
 
     def _save(self, data: dict) -> None:
         _write_index(self._app, data)
+
+    def _save_after(self, data: dict) -> None:
+        """Save the index when the files already are where they belong: a failure must not turn a finished
+        change into an error (or hide the first error). The next `reconcile` drops the ghost entry."""
+        try:
+            self._save(data)
+        except FilesError as exc:
+            log.warning("the trash index could not be saved (%s); the next look at the trash repairs it",
+                        type(exc).__name__)
 
     def _trash_fd(self, *, create: bool) -> int:
         return _open_sub(self._app, TRASH_DIR, self.root, create=create)
@@ -493,7 +507,7 @@ class Store:
                         log.warning("trash check failed and the entry could not be put back")
                     raise StaleError("the entry changed while it was moved")
             except BaseException:
-                self._save(data)                 # the index never lists something that did not move
+                self._save_after(data)           # the index never lists something that did not move
                 raise
             return item
         finally:
@@ -555,7 +569,7 @@ class Store:
                 except OSError:
                     log.warning("restore check failed and the entry could not be put back")
                 raise StaleError("the entry changed while it was moved")
-            self._save({"next": data["next"], "items": [i for i in data["items"] if i["n"] != number]})
+            self._save_after({"next": data["next"], "items": [i for i in data["items"] if i["n"] != number]})
             self._prune_days(trash_fd, {item["day"]})
             return item, after, name
         finally:
