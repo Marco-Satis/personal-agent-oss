@@ -214,3 +214,18 @@ test('after the grace time a new screen starts a clean stream', async () => {
   last().opened();
   assert.deepEqual(events, []); // fresh start: the screen loads on its own, no extra reload
 });
+
+test('a stream that ended for good is reported once per try, a short interruption is not', async () => {
+  const { listen, setLostHandler } = await fresh();
+  let asked = 0;
+  setLostHandler(() => { asked += 1; });
+  listen(['reset'], () => {});
+  last().opened();
+  last().failTemporarily();
+  assert.equal(asked, 0);
+  last().failForGood();
+  assert.equal(asked, 1);
+  mock.timers.tick(2000);
+  last().failForGood();
+  assert.equal(asked, 2);
+});

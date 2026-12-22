@@ -13,6 +13,11 @@ let lost = false; // the stream was gone for good since the last time it was on
 let failures = 0;
 let retryTimer = null;
 let closeTimer = null;
+let onLost = null; // called each time the server ends the stream for good: the session may be over
+
+export function setLostHandler(fn) {
+  onLost = fn;
+}
 
 function setState(next) {
   state = next;
@@ -59,6 +64,7 @@ function open() {
     // Nobody listens any more (last screen left during the pause): no new stream for nobody.
     retryTimer = setTimeout(() => { retryTimer = null; if (subs.size > 0) open(); }, RETRY_MS[Math.min(failures, RETRY_MS.length - 1)]);
     failures += 1;
+    onLost?.();
   };
   for (const sub of subs) for (const kind of sub.kinds) attach(kind);
 }

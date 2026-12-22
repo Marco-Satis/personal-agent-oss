@@ -1,6 +1,7 @@
 <script>
+  import { untrack } from 'svelte';
   import { api, explain, ApiError } from '../lib/api.js';
-  import { signedIn } from '../lib/session.svelte.js';
+  import { session, signedIn } from '../lib/session.svelte.js';
   import { fromB64, toB64 } from '../lib/b64.js';
 
   // Sign-in as the server offers it (routes.py): passkey; password then authenticator code (or a recovery code);
@@ -22,8 +23,9 @@
   const hasPasskeys = typeof window !== 'undefined' && 'PublicKeyCredential' in window && !!navigator.credentials;
 
   // Each step replaces the form that had the focus: put the focus on the new heading so keyboard and screen reader
-  // users land on the new step (not on the first screen, where nothing was replaced yet).
-  let landed = false;
+  // users land on the new step. The first screen gets it only when it replaced the app (signed out or session over);
+  // on a freshly opened page nothing was replaced yet.
+  let landed = session.before;
   function landing(node) {
     if (landed) node.focus();
     landed = true;
@@ -42,9 +44,10 @@
   }
 
   // The setup link carries its token in the fragment, which never reaches the server or its logs.
-  $effect(() => {
+  // A link opened in a tab that already shows this screen only changes the fragment, so `hashchange` is heard too.
+  function openSetup() {
     const found = SETUP.exec(location.hash);
-    if (!found) return;
+    if (!found || mode === 'codes') return; // recovery codes are shown once: never replace them
     setupToken = found[1];
     history.replaceState(null, '', location.pathname + location.search);
     run(async () => {
@@ -52,10 +55,16 @@
       const uri = String(data.otpauth_uri || '');
       // Only a real otpauth link becomes a link; anything else is dropped (the key as text stays).
       setup = { user: String(data.user || ''), secret: String(data.totp_secret || ''), uri: /^otpauth:\/\/totp\/[^\s"'<>]+$/.test(uri) ? uri : '' };
+      code = '';
       mode = 'setup';
     }, (e) => (e instanceof ApiError && e.status === 401
       ? 'Der Einrichtungslink ist ungültig oder abgelaufen. Lass dir vom Betreiber einen neuen geben.'
       : explain(e)));
+  }
+  $effect(() => {
+    untrack(openSetup);
+    addEventListener('hashchange', openSetup);
+    return () => removeEventListener('hashchange', openSetup);
   });
 
   function passwordStep(event) {
