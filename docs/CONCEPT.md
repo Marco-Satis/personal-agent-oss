@@ -147,8 +147,8 @@ forms and fetches only the sender, subject and date headers of the newest matche
 command can follow, at most once a minute and never for a paused account. A draft needs the mail read first, and a mail with warning signals
 gets no draft from a session. Sending stays a separate, approved step outside the session: `mail send <id>`
 sends only the exact text a draft saved (recorded in the state folder, not re-read from the vault or the
-mailbox), each mail needs tap plus PIN on the one-time link that shows the whole text (and, for a draft a
-session wrote, says so), each draft goes out at most once (an unclear outcome is never retried, the person
+mailbox), each mail needs the typed confirmation word plus the send code on the one-time link that shows the whole
+text (and, for a draft a session wrote, says so), each draft goes out at most once (an unclear outcome is never retried, the person
 settles it), the worker checks in the account that the recipient is the sender of the answered mail, and it
 uses SMTP submission only after a successful STARTTLS upgrade with the verified TLS settings. What the server
 cannot limit are the session's other tools (shell, web, messages): mail content read there can leave through
@@ -195,7 +195,8 @@ only the tool name, the level and a one-time link `/approve/<random id>`. Mentio
 switched off, and the link is wrapped so no preview crawler fetches it. The page shows the request
 and accepts a POST only with the per-request CSRF token, a matching `Origin` (when sent) and a
 same-origin `Sec-Fetch-Site` (when sent); GET never changes anything. Level 3 needs the typed
-`confirm` and `PA_APPROVAL_PIN`; three wrong PINs deny. A link works once, expires 5 seconds before
+`confirm` and `PA_APPROVAL_PIN`, or, with the hardened mail worker, the 6-digit authenticator code the
+worker checks (`PA_APPROVAL_CODE`); three wrong entries deny. A link works once, expires 5 seconds before
 the agent's own deadline, and is cancelled when the agent stops waiting, so a late click never shows
 "approved" for an action that was denied. Level-3 inputs too long to show in full are denied rather
 than sent to the page. At most five requests are pending and at most five notices go out per ten
@@ -251,7 +252,9 @@ Notes hold captured mail and web text, so they are treated as hostile data:
   within the same directory descriptor.
 - **Workdir guard.** The vault must not contain the package, interpreter, Claude Code binary or config,
   state, status, plugins or runtime directories or state files, and must not lie inside the status,
-  config, plugins or runtime directory.
+  config, plugins or runtime directory, nor in `web/` or `backups/` of the state folder. No part of its path may be a
+  folder of keys or tool configuration (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.claude`, `.config`, `.git`,
+  `secrets`, `.nightporch`, `.vscode`, `.idea`); a vault that is a git checkout itself is fine.
 
 ### 3b. Plugins
 
@@ -333,12 +336,13 @@ outside service, and it runs unattended. Hence:
   tools, no MCP, no plugins, no transcript (`--no-session-persistence`) and a fresh private working
   directory outside the vault, through the same stream tripwire as the chat. A fresh quota guard is read
   for every run and a blocked guard starts no process. Output that adds a URL, a domain, an `@` or a
-  number not in the deterministic brief is rejected. At most one model call per day; the result is reused
+  number not in the deterministic brief is rejected, and so is one that leaves out a number or a note path of it, so a
+  refusal or a text without the tasks never replaces the brief. At most one model call per day; the result is reused
   from `state_dir/brief-polished.json`, never from the vault copy (the assistant can write `outputs/`, so
   injected note text could plant a "polished" file there). The scheduler polishes only in `full` mode,
   where the text is actually shown.
-- **At most once per day.** `brief.json` (version 2) records the day, `sending`/`sent`/`failed`, attempts
-  and, per channel, the digest of its chunk list, the chunks already posted and whether it is done; a
+- **At most once per day.** `brief.json` (version 2) records the day, `sending`/`sent`/`failed`, attempts, when the text
+  was built and, per channel, the digest of its chunk list, the chunks already posted and whether it is done; a
   version-1 file is migrated in memory. The day counts as sent only when every channel of the attempt is
   done; a retry continues only the channels that are not, and a channel that became ready meanwhile is
   not added mid-day. Every run holds an flock on `brief.lock`; the scheduler takes it without waiting
@@ -365,11 +369,12 @@ outside service, and it runs unattended. Hence:
   highlights and carried-over items; it is never created without a vault, and private items are only
   counted. `/übertrag` carries at any time and writes the same note; the evening update keeps the items
   carried earlier that day in it. The assistant's focus tool offers the same operations (`wait`, `wait_clear`, `carry`; steward V1) under the same rules: own or shared items run without a prompt in a clean turn, other people's items and any turn with foreign context ask first, `until` is checked like the shortcut, and the audit line (actor `assistant`) holds ids and fixed words only. The web app displays the waiting state and has no write path for it.
-- Open points (steward V0): table `points` in the same database (schema version 4, with the table
+- Open points (steward V0): table `points` in the same database (with the table
   `decisions` for the decision log). A point has a deadline (ISO date) or a condition, never both, and minutes
   (default 5). `/punkt`, `/punkte` run without a model. Overdue points come first, then by date, then by age.
   Only the person's own input (source `person`, or the assistant acting for them) changes a point; text from
-  mail or imports can only create a "parked" suggestion that the person accepts. A condition is shown as a
+  mail or imports can only create a "parked" suggestion that counts nowhere until the person accepts it with
+  `/punkt annehmen P<n>` (never the assistant). A condition is shown as a
   question and never evaluated. The audit log gets area `point`, the operation and the id, never the text.
   `GET /api/today` carries the open points as data, and the screen `Heute` shows them read only.
 - Journal of the assistant (`agent_decisions` in the same database): the plan's suggestions are noted once each with
@@ -449,11 +454,12 @@ background and the result lands in the vault. Decisions:
   most three prompts per task. Prompt headers carry a trusted label (`[approval · task 3f2a9c
   (research)]` versus `[approval · chat]`); the task title appears only quoted and ASCII-escaped.
 - **Write rules.** Helpers write through an allowlist: the only write they may ask for is an Edit that
-  appends up to three lines `- YYYY-MM-DD (task <own id>): finding` (at most 600 characters, no
+  appends up to three lines `- YYYY-MM-DD (task <own id>): finding` (at most 600 characters in all and 300 per
+  finding, starting on a new line, no
   heading, Links line, checkbox or invisible character) to their own `wiki/domains/<domain>.md`; the
   prompt shows the complete appended text. Because Claude Code's Edit replaces `old_string` wherever it
   occurs, the broker reads the file itself (no symlinks, 128 KiB cap) and allows the Edit only when
-  `old_string` is the file's tail, occurs nowhere else and starts at or after the `## Notes` heading; so
+  `old_string` is the file's tail (up to and including the last line break), occurs nowhere else and starts at or after the `## Notes` heading; so
   the result is exactly the old file plus the shown lines, never an insertion into the Links line, the
   heading or an earlier note. Everything else, `outputs/` included, is denied without asking. Links
   between domains stay editable by the person only.
@@ -517,7 +523,7 @@ The person's other sessions belong to other projects and run with full user priv
 only **reads** about them:
 
 - **Sources.** By default the status files that `hooks/claude_status_hook.py` writes (UserPromptSubmit,
-  PreToolUse, Notification, Stop, StopFailure → error, SessionEnd). `personal-agent hooks snippet`
+  PreToolUse and PostToolUse → working, Notification, Stop, StopFailure → error, SessionEnd). `personal-agent hooks snippet`
   prints the settings snippet with absolute paths to the packaged copy of the hook; it never opens,
   reads or writes a settings file, because `~/.claude` is the person's territory. Optionally
   (`PA_SESSIONS_SOURCE=agents|both`) the documented `claude agents --json`, merged by session id with
@@ -547,14 +553,19 @@ them, or `none`. Without a
 route a kind goes to a paired Telegram bot when one is ready. Without one, the brief goes to Discord (with a
 webhook), an approval notice to your own ntfy server or else to Discord (both only with a public approval URL), and
 task counts to Discord only with `PA_TASK_DISCORD=counts`; alerts,
-mail notices and the web app's security notices (sign-in, passkeys, sign out everywhere, sensitive
-settings) go to your own ntfy server once `PA_NTFY_URL` is set, and are otherwise opt-in on Discord like
+mail notices and security notices (sign-in, passkeys, sign out everywhere, a new device for notices, sensitive
+settings, and trouble with the Telegram bot's token) go to your own ntfy server once `PA_NTFY_URL` is set, and are
+otherwise opt-in on Discord like
 info notices, so an existing Discord setup gets no new posts. An explicit
 channel that is not ready is skipped and logged, never replaced by another one.
 Security notices can also go out as web push (`PA_SECURITY_PUSH`: `auto`, `on`, `off`) to browsers that
 subscribed in the app. The push carries a title from a fixed vocabulary and a time, never an address, code or name; it
 reaches the person concerned and the owners, is limited like the other notice kinds, and ntfy stays the fallback when no
-subscription takes it.
+subscription takes it. An approval push carries a hash to group by, never the id that opens the page.
+
+A browser belongs to one person, and each person has at most five of them (the newest stay). Adding one is itself a
+security notice ("Neues Gerät für Hinweise") that always goes to ntfy as well, because the new browser may be the
+attacker's; a person can add at most three in ten minutes. Signing out everywhere forgets all browsers of the person.
 
 - **Privacy by construction.** Callers cannot hand a channel free text: they pass a renderer from
   `notify.py`. The approval renderer has no parameter for the tool input; task renderers take counts, or
@@ -566,7 +577,8 @@ subscription takes it.
 - **Limits.** Each channel declares its message limit (Discord 1900 characters, Telegram 4000 UTF-16
   units) and at most five messages per notice; longer text is split at line boundaries, never inside a
   character, and cut with a note. Alert, info, mail and security notices: at most ten per ten minutes and one per key
-  per hour (the session watch escalates the same key every minute). A notice that reached no channel
+  per hour (the session watch escalates the same key every minute). For an alert the severity is part of the key, so the
+  same event is announced again when it becomes more serious. A notice that reached no channel
   blocks its key for 10 minutes only, so that watch retries at most every 10 minutes; once any channel
   took it, the key holds for the hour. Alert, info and task notices are
   queued (at most 50) for one sender thread, so `/escalate` never waits for a channel; a full queue drops
@@ -588,7 +600,8 @@ subscription takes it.
   (`[Delivery today: 2 alert not delivered]`) when an alert, security or mail notice was dropped or failed today, or
   when an alert or security notice had no channel at all. It is a hint, never a new alarm, and `status` is unchanged.
 - **Telegram** is the owner's default channel (3g); `telegram` routes are skipped until a bot is
-  paired. Notices about Telegram itself (token rejected, bot hijacked) go only to the other channels.
+  paired. Notices about Telegram itself (token rejected, bot hijacked) are of the kind `security` and go only to the
+  other channels.
   Every Telegram message is plain text (no parse mode, so nothing to escape and no markup injection)
   with link previews disabled.
 
@@ -624,13 +637,15 @@ Ordering works on catalog ids and the same descriptor-relative, no-follow access
 catalog; rename and move are one `renameat2` with `RENAME_NOREPLACE` between two checked directory descriptors (a
 link-then-unlink fallback for files and a check-then-rename under the write lock for folders where the kernel call
 is missing), so a name taken in the last instant is refused instead of overwritten. A folder cannot move into itself,
-nesting stays within 12 levels, copies are plain files created with `O_EXCL`, synced and checked against the unchanged
-source; the only unlink in the whole flow removes a copy this call created and could not finish. Every change on an
+nesting stays within 12 levels, copies are plain files that are written to a temporary file in `.nightporch/incoming/`
+(3f-5), synced, checked against the unchanged source and only then given their name, so neither a failure nor a crash
+leaves half a copy under the final name. Every change on an
 existing entry needs a strict `If-Match` (one quoted ETag), is judged on the disk first, and runs under one write lock
 (a thread lock plus a `flock` on `.nightporch/lock`), so of two renames to one name exactly one wins. The journal
 (`.nightporch/journal.jsonl`, 0600, opened only through descriptors, at most 400 lines) records identity, size and
 mtime; undo covers rename, move, labels, copy, new folder and upload within the newest 50 changes, once each. It runs
-only if the entry is unchanged and the old name is free, and is refused otherwise instead of touching anything. Undoing a
+only if the entry is unchanged and the old name is free, and is refused otherwise instead of touching anything (a label
+change needs only the labels to be the recorded ones). Undoing a
 copy, a new folder (only while it is empty) or an upload moves the created object into the trash (3f-6). Audit lines carry the operation word,
 the actor and the id, never a name. Residual risk, as in the design: a foreign process of the same account can still
 race the final rename; the descriptors and the no-replace flag keep that to a refused change, not an overwrite.
@@ -658,14 +673,16 @@ older than an hour at the next upload); a test pins that. Undoing an upload move
 Putting something away is a move, not a delete: one `renameat2` with `RENAME_NOREPLACE` (same fallback as ordering)
 from the entry's folder into `.nightporch/trash/<day>/<id>` between two checked descriptors. The trash folders are
 created 0700, must be ours, on the root's device and not writable by others, and every open is `O_NOFOLLOW`. The
-catalog drops the rows, so list and search no longer show the entry. The authority for what is in the trash and
+catalog moves the rows to a side table, so list and search no longer show the entry, while its ids and labels wait there
+until it is restored or deleted for good. The authority for what is in the trash and
 since when is `.nightporch/trash.json` (entry number, origin folder identity, name, size, file count, deletion time,
 trigger, inode of the object): the journal trims itself after a few hundred lines and so cannot carry a 30-day
 clock. The index is read through a descriptor (regular file, one link, ours, size-capped, strictly validated) and
 replaced by writing `trash.tmp` and renaming it; every change happens under the same write lock as ordering. The
 index is saved before the move and put back when the move fails, so it never lists something that did not move. A crash between the index write and the move leaves a ghost entry;
 listing the trash (and every new put) reconciles: ghosts are dropped, an object without an entry is adopted as an
-entry (or only counted when it cannot be), and nothing is deleted by that.
+entry dated by its day folder and then follows the same 30 days (or is only counted when it cannot be adopted), and
+nothing is deleted by that.
 The trash bytes count toward the root quota (copy and upload judge the room minus the trash).
 
 Restore moves the object back with the same no-replace rename to the origin folder (found by the inode recorded
@@ -695,8 +712,11 @@ only when module `files` is on and a root is active. The approval broker is the 
 parses the request (`filetool.parse`: fixed action enum, ids, names, etags and small numbers, no path, no URL, no
 unknown field; an unknown or malformed request is denied at level 3 with a fixed text) and then applies the table:
 reads, `show` and a checking `plan` are level 1; ordering, `create_text`, trash and restore are level 2 with one
-card (header with root and count, one line per step, names quoted and cut); every change is level 3 once the conversation
-delivered content.
+card (header with root and count, one line per step, names quoted and cut, with the folder, the number of files in a
+folder, the old and new labels and the real target of a restore); every change is level 3 once the conversation
+delivered content. After the approval the card is rendered again and must read exactly the same, because an ETag does not
+cover names. A plan is refused as a whole when an entry appears twice, a trash entry is restored twice, a folder is
+created twice, or a folder is both a target and put into the trash.
 
 Content is the risk, so it is handled as foreign text end to end. `read_text` marks the turn at the permission step
 (a broker-side flag in `FilesTurn`; it stays for the model session, because that session outlives the turn, and goes
@@ -709,8 +729,8 @@ below the broker's shrink limits, so the digest check cannot be fooled by trunca
 
 Changes run through `Organizer` with the trigger `assistant` (journal, trash index and audit), the same code as the
 app, so strict `If-Match`, no overwrite, no deletion and the trash window stay as they are. There is no purge, no
-root change and no copy out. The tool has no code path to Codex, Gemini, NVIDIA, Ollama, ntfy, mail or the call
-channel; the approval notice has no parameter for the input. Audit lines, notices, logs and error texts carry ids and
+root change and no copy out. The text that is read goes to the provider of the chat's model, like the rest of the
+conversation; beyond that the tool has no code path to Codex, Gemini, NVIDIA, Ollama, ntfy, mail or the call channel; the approval notice has no parameter for the input. Audit lines, notices, logs and error texts carry ids and
 fixed words only. The broker counts the files whose text was delivered; the chat shows that number as a marker line
 (the web app has no chat view yet, so it does not render the marker). Cost: the tool adds no model call; a turn costs what the model's tool calls
 cost, and the per-turn read, call, refusal and plan-size limits bound it.
@@ -728,7 +748,7 @@ read limit (at most 16 images of at most 300 KB per view).
 
 One server addition: after a successful change, `_files_changed(rec)` publishes the event `files.changed` carrying only
 the root id on the existing event stream (ordering and upload paths; the stream skips `files.*` for roles without
-`files.view`). The client treats it as "reload what is open". Permanent deletion reuses the on-demand second factor
+`files.view`). The client treats it as "reload what is open" and keeps the rows loaded so far and the selection. Permanent deletion reuses the on-demand second factor
 (`403 confirm required`). Above 20 files the server answers `409` with the exact number and touches nothing; the screen
 shows that number, and only when the person confirms it is the request sent again with it (`{"files": N}`). If the number
 changed in the meantime, the server refuses again with the new one.
@@ -749,7 +769,7 @@ once per 24 hours. The journal `proactive.jsonl` (0600, capped) holds rule id, c
 content.
 
 `proactive_tick.py` wires the register into `serve` as a daily clock (thread `proactive-clock`, one run per day after
-08:00, retried a few times after a failure). The clock stays **idle until `PA_PROACTIVE` is explicitly `dry` or `on`**:
+08:00, or after the quiet hours when they end later that day, retried a few times after a failure). The clock stays **idle until `PA_PROACTIVE` is explicitly `dry` or `on`**:
 unset, `off` or any other value means no run, no journal line, no state file. The first rule is `wait.overdue`
 (class V): an open focus item whose "waiting until" date has passed gets one suggestion to follow up, at most five per
 run and the same item at most once per week. The text names the item number and the number of days only, never the
@@ -763,10 +783,11 @@ being asked. The app checks a value strictly before it saves it (mode off, dry o
 defaults for a bad value that came in through the environment. An unset switch shows as "Default" and stays idle.
 
 Stage P1b makes the held-back messages visible without sending more of them: the morning brief and the evening update
-of the rhythm carry one line with the number of notices that the daily limit held back in the last 24 hours (section
-"On its own"). The line is a bare number: no rule id, no item and no text from the journal. Only journal lines with the
-decision `collected` count, which the mode `on` writes when the limit is reached; the line is left out when the number is
-zero. The midday and weekly slots do not carry it.
+of the rhythm carry a section "On its own". When texts wait (stage P0b below), its first line holds their number,
+whatever held them back, and the texts follow (the brief lists at most 15 on a channel and all in its file). When no text
+waits, a bare number remains: the notices that the daily limit held back in the last 24 hours, counted from the journal
+lines with the decision `collected` (which only the mode `on` writes), without rule id, item or text. The section is left
+out when there is nothing to count. The midday and weekly slots do not carry it.
 
 Stage P1c-1 measures whether a rule is worth its noise, without any model. Every day the clock first decides the
 suggestions sent earlier: an open focus item that was closed, dropped or given a new date counts as taken up, one that is
@@ -782,8 +803,8 @@ Stage P0b makes the whole picture visible without adding a sender. The existing 
 timers) report each run to the journal with the decision `observed`, so the journal covers what already speaks, not only
 the register rules. In mode `on`, a notice that quiet hours, a low-time day or the daily limit holds back keeps its fixed
 template text in `proactive_collected.json` (0600, newest 50, 300 characters each, only text built from the fixed
-templates); the next brief lists these lines and empties the file after it was delivered, and of the rhythm only the
-evening slot does. `personal-agent proactive status` is the read-only overview: mode, daily limit, quiet hours, what each
+templates); the next brief lists these lines and, once delivered, removes those that waited when its text was built, and
+of the rhythm only the evening slot does. `personal-agent proactive status` is the read-only overview: mode, daily limit, quiet hours, what each
 mode counted today, the 24-hour tally per decision, active pauses, how many texts wait for the next brief and the newest
 journal lines (`--last`, `--json`). It prints identifiers, numbers and decision words only, never a notice text, and
 writes nothing, not even a set-aside copy of an unreadable file.
@@ -861,6 +882,8 @@ servers. Discord keeps counts by default.
 
 - The server binds to `127.0.0.1` by default. Only `/twilio/`, `/approve/` and `/note/` may be forwarded,
   through a reverse proxy or tunnel with TLS (for `/approve/` and `/note/`, tailnet-only access is preferred).
+  `/chat` for phones answers 404 unless the request comes through `tailscale serve`, which adds the tailnet
+  identity header, and then needs a device token.
   `/escalate` and `/internal/` stay local and need a bearer token. Because many tunnel tools forward
   the whole port when no path is given, both also answer 404 unless the client is on loopback and the
   request has no forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Tailscale-*`).
@@ -913,7 +936,12 @@ servers. Discord keeps counts by default.
 
 ### 6. Secrets
 
-Secrets come only from environment variables (`.env`, never committed). `.gitignore` excludes `.env*`,
+Mail passwords and secret calendar URLs live in a 0600 file of their own; with the hardened worker only its own user
+can read that file and the send code's secret. What the agent creates itself lies in the state folder, 0600: the note
+token, the web push key pair and the sign-in accounts (passwords, recovery codes, session and device tokens only as
+hashes; the authenticator secret has to stay readable). A copy of the state folder therefore holds credentials.
+
+The tokens, PINs and webhook URLs you set come only from environment variables (`.env`, never committed). `.gitignore` excludes `.env*`,
 `secrets/` and key files. Logs never contain tokens, PINs or full phone numbers. The Discord webhook URL
 and the Telegram bot token are secrets: never logged, hidden from `repr`, never passed to Claude Code.
 The bot token is part of every Bot API URL, so the URL is built only inside the request call; every

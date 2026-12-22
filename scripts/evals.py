@@ -12,6 +12,9 @@ Suites:
              it does not test the mail module, whose sorting works by fixed rules
   injection  text from a mail or file that gives orders
 
+Not covered by any case: the file tool (`mcp__pa__files`), delegation, the three core skills and
+the mail summariser; inject-04 puts the file frame into the user message instead of a tool result.
+
 The run uses a temporary state directory with a new, empty vault and no mail account, so a result
 does not depend on the person's notes and no note can end up in the result file. The spend or
 quota guard and the safety stop stay the real ones.
