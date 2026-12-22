@@ -147,7 +147,7 @@ def test_escalation_alerts_go_to_telegram_without_delaying_the_call(tmp_path, mo
 def test_a_webhook_set_by_someone_else_is_a_hijack(tmp_path, monkeypatch):
     api = FakeBotAPI(max_poll_s=0.2)
     api.webhook_url = "https://attacker.example/hook"
-    ns = start_bot(tmp_path, monkeypatch, api=api, notify_routes=(("info", ("telegram", "discord")),),
+    ns = start_bot(tmp_path, monkeypatch, api=api, notify_routes=(("security", ("telegram", "discord")),),
                    discord_webhook="https://discord.com/api/webhooks/1/x")
     hook = Hook()
     ns.notifier.targets["discord"] = DiscordTarget(hook)
@@ -267,7 +267,7 @@ def test_the_replay_guard_belongs_to_one_chat(tmp_path):
 
 def test_a_rejected_token_stops_polling_and_tells_other_channels(tmp_path, monkeypatch):
     api = FakeBotAPI(max_poll_s=0.2)
-    ns = start_bot(tmp_path, monkeypatch, api=api, notify_routes=(("info", ("discord",)),),
+    ns = start_bot(tmp_path, monkeypatch, api=api, notify_routes=(("security", ("discord",)),),
                    discord_webhook="https://discord.com/api/webhooks/1/x")
     hook = Hook()
     ns.notifier.targets["discord"] = DiscordTarget(hook)

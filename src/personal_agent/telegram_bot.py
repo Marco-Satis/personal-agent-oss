@@ -903,7 +903,7 @@ class TelegramService:
         if self.client.rejected and not self._rejected_told:
             self._rejected_told = True
             log.error("telegram: the bot token was rejected; Telegram is off until serve restarts")
-            self.notifier.send("info", info_notice("telegram_rejected", self.config.language), exclude=("telegram",))
+            self.notifier.send("security", info_notice("telegram_rejected", self.config.language), exclude=("telegram",))
         if gen is not None:
             if (owner is None or owner != gen.owner or self.client.rejected or self.hijacked
                     or not gen.thread.is_alive()):
@@ -940,7 +940,7 @@ class TelegramService:
         if self.inbox is not None:
             self.inbox.deny_telegram()
         # Never deleteWebhook: that would hide the compromise.
-        self.notifier.send("info", info_notice("telegram_hijack", self.config.language), exclude=("telegram",))
+        self.notifier.send("security", info_notice("telegram_hijack", self.config.language), exclude=("telegram",))
 
     def _on_conflict(self, count: int) -> None:
         if self._webhook_set() or count >= CONFLICTS_FOR_HIJACK:

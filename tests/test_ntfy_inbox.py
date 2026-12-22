@@ -103,6 +103,22 @@ def test_the_agent_never_answers_its_own_messages(setup):
     assert [m["message"] for m in agent_posts] == ["Morning brief: 3 tasks", "answer to what is on today?"]
 
 
+def test_a_turn_that_breaks_gets_a_fixed_answer_and_the_next_one_works(setup, caplog):
+    s = setup
+    good, s.runtime.turn = s.runtime.turn, lambda text: (_ for _ in ()).throw(RuntimeError("private detail"))
+    s.topic.add("what is on today?")
+    s.inbox.poll_once()
+    drain(s.inbox)
+    answer = s.topic.messages[-1]
+    assert NTFY_OWN_TAG in answer["tags"] and "RuntimeError" in answer["message"]
+    assert "private detail" not in answer["message"] and "private detail" not in caplog.text
+    s.runtime.turn = good
+    s.topic.add("and tomorrow?")
+    s.inbox.poll_once()
+    drain(s.inbox)
+    assert s.topic.messages[-1]["message"] == "answer to and tomorrow?"
+
+
 def test_own_messages_are_recognised_by_tag_or_by_remembered_id(setup):
     own = OwnMessages()
     own.add("abc")

@@ -277,12 +277,15 @@ class NtfyInbox:
             return True
         try:
             result = runtime.turn(text)
+            reply = "\n".join(reply_lines(result, runtime.parts.config_dir, prefix="", local_paths=False))
         except BridgeError as exc:
-            self.reply(self.texts["error"].format(reason=type(exc).__name__))
-            return True
+            reply = self.texts["error"].format(reason=type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 - the message is used up: the sender must hear that it failed
+            log.warning("ntfy turn failed: %s", type(exc).__name__)
+            reply = self.texts["error"].format(reason=type(exc).__name__)
         finally:
             self._last_turn = self.monotonic()
-        self.reply("\n".join(reply_lines(result, runtime.parts.config_dir, prefix="", local_paths=False)))
+        self.reply(reply)
         return True
 
     def _has_login(self) -> bool:

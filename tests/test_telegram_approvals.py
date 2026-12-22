@@ -50,8 +50,9 @@ def press(api, prompt, index, message_id=None, user=OWNER, chat=OWNER):
 
 
 def with_mid(bot, prompt):
-    """The message id the fake returned for the prompt."""
+    """The message id the fake returned for the prompt, once the inbox knows it: a press before is refused."""
     prompt["_mid"] = prompt["_message_id"]
+    assert wait_until(lambda: any(e.message_id == prompt["_mid"] for e in list(bot.inbox._entries.values())))
     return prompt
 
 
