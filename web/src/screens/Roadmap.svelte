@@ -125,7 +125,7 @@
     {/if}
 
     <section class="card rm-open" aria-labelledby="rm-open-h">
-      <h2 id="rm-open-h">Offene Punkte für Marco <span class="num rm-count">{open.length}</span></h2>
+      <h2 id="rm-open-h">Offene Punkte für dich <span class="num rm-count">{open.length}</span></h2>
       {#if open.length}
         <ul class="rm-mb">
           {#each open as m, k (k)}

@@ -1,7 +1,7 @@
 // How the settings the server lists are shown. The server decides WHAT can be changed (GET /api/settings, the fixed
 // list of design gate G2); this file only gives a key a German label, a hint and a kind of input. A key the server
 // adds later still shows up (with its key as label and a plain text field), so nothing here widens the list.
-// Telegram is gone as a channel (Marco 24.11.2026): those keys are not offered, they stay as the server has them.
+// Telegram is gone as a channel: those keys are not offered, they stay as the server has them.
 export const HIDDEN = new Set(['PA_BRIEF_TELEGRAM', 'PA_MAIL_TELEGRAM', 'PA_TELEGRAM_MAX_TURNS_PER_HOUR']);
 
 export const GROUP_TEXT = {
