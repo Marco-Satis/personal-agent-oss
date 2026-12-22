@@ -1839,9 +1839,9 @@ class FocusService:
         """
         t, person = self.t, self.person
         day = self.store.day_of()
-        if not carried:
-            # carried earlier today ("/übertrag"): the evening note still lists what waits for tomorrow
-            carried = self.waiting_for_tomorrow()
+        # the note is rewritten each time: it also keeps what was carried earlier today
+        known = {i.id for i in carried}
+        carried = carried + [i for i in self.waiting_for_tomorrow() if i.id not in known]
         done = self.store.done_since(person, self._midnight())
         highlights, _good = self.store.review(person)
         lines = [f"# {t['note_title'].format(day=day)}", "", f"## {t['note_done']}"]

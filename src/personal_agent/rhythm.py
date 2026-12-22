@@ -172,8 +172,10 @@ def focus_evening_lines(config: "Config", now: float) -> list[str]:
             return []
         service = FocusService(FocusStore(config.state_dir, clock=lambda: now), Person(OWNER_ID), config.language)
         lines = service.evening_lines()
-        # A retry of an update whose delivery failed finds nothing left to carry: it still names what was moved.
-        carried = service.carry_over() or service.waiting_for_tomorrow()
+        # Name everything that waits for tomorrow, not only what this run moved: a retry of a failed update, or an
+        # item added after "/übertrag", must not hide the items carried earlier today.
+        service.carry_over()
+        carried = service.waiting_for_tomorrow()
         if carried:
             lines.insert(len(lines) - 1, service.t["carried"].format(items=service._items_text(carried)))
         plan = service.plan_evening_line()   # steward V3: tomorrow's block; never raises

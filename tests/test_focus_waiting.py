@@ -336,6 +336,26 @@ def test_the_evening_note_keeps_what_the_carry_command_moved_earlier(tmp_path):
     assert "- #1 Angebot" in vault.read_output("tag-2026-12-15.md").split("## Auf morgen übertragen")[1]
 
 
+def test_an_item_added_after_the_carry_does_not_hide_what_was_moved_before(tmp_path):
+    from personal_agent.focus import OWNER_ID
+    from personal_agent.rhythm import focus_evening_lines
+
+    config, vault, store, service = _carry_setup(tmp_path)
+
+    def noted():
+        return vault.read_output("tag-2026-12-15.md").split("## Auf morgen übertragen")[1]
+
+    service.command(parse_focus_command("/übertrag"))
+    store.add(Person(OWNER_ID), "Steuer", "focus")
+    service.command(parse_focus_command("/übertrag"))          # moves only the new one, the note keeps both
+    assert "- #1 Angebot" in noted() and "- #3 Steuer" in noted()
+    store.complete(Person(OWNER_ID), 3)
+    store.add(Person(OWNER_ID), "Anruf", "focus")
+    lines = focus_evening_lines(config, T0 + 60)
+    assert "Auf morgen übertragen: #1 Angebot; #2 Geheim; #4 Anruf" in lines
+    assert "- #1 Angebot" in noted() and "- #4 Anruf" in noted()
+
+
 def test_a_failing_day_note_never_fails_the_carry_command(tmp_path):
     config, vault, store, service = _carry_setup(tmp_path)
 
