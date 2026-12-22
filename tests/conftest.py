@@ -1,8 +1,21 @@
 """Shared test setup."""
 
+import os
+
 import pytest
 
 from personal_agent import watch
+
+
+@pytest.fixture(autouse=True)
+def no_settings_of_the_host(monkeypatch):
+    """The settings of an instance on this machine (PA_*) must not reach a test; it sets what it needs itself.
+
+    PA_E2E* stays: these variables switch and steer the browser tests from outside.
+    """
+    for name in list(os.environ):
+        if name.startswith("PA_") and not name.startswith("PA_E2E"):
+            monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)

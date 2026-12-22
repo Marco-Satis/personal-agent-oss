@@ -432,3 +432,232 @@ def test_cli_probe(tmp_path, monkeypatch, capsys):
     newest.write_bytes(b"\x1f\x8b broken")
     assert main(["backup", "probe", "--archive", str(newest)]) == 1
     assert "probe FAILED" in capsys.readouterr().out and read_probe(state / "backups")["ok"] is False
+
+
+# --- the archive itself is damaged ---------------------------------------------------------------------
+
+def test_flipped_bits_never_pass_the_check_and_never_escape_as_an_exception(tmp_path):
+    import gzip
+
+    from personal_agent.backup import restore_backup
+
+    state = tmp_path / "state"
+    _state_with_db(state)
+    (state / "big.bin").write_bytes(os.urandom(40_000) + b"text " * 8_000)
+    archive = create_backup(state, tmp_path / "none", now=NOW).path
+    good = archive.read_bytes()
+    plain = gzip.decompress(good)
+    for offset in range(10, len(good), max(1, len(good) // 60)):  # behind the gzip header, whose time and OS are not checked
+        damaged = bytearray(good)
+        damaged[offset] ^= 0x10
+        archive.write_bytes(bytes(damaged))
+        if verify_backup(archive).ok:  # a few bits of the compressed form carry no data (padding at its end)
+            assert gzip.decompress(bytes(damaged)) == plain, offset
+    damaged = bytearray(good)
+    damaged[len(good) // 2] ^= 0x10
+    archive.write_bytes(bytes(damaged))
+    assert not probe_backup(archive, now=NOW).ok
+    with pytest.raises(BackupError, match="did not pass the check"):
+        restore_backup(archive, tmp_path / "restored")
+    assert not (tmp_path / "restored").exists()
+
+
+def test_a_wrong_checksum_or_a_cut_end_fails_the_check(tmp_path):
+    state = tmp_path / "state"
+    fill(state)
+    archive = create_backup(state, tmp_path / "none", now=NOW).path
+    good = archive.read_bytes()
+    archive.write_bytes(good[:-8] + bytes([good[-8] ^ 1]) + good[-7:])  # only the CRC32 of the stream
+    assert not verify_backup(archive).ok
+    archive.write_bytes(good[:-4])
+    assert not verify_backup(archive).ok
+
+
+def test_a_damaged_header_in_the_middle_is_not_taken_for_the_end(tmp_path):
+    import gzip
+
+    archive = tmp_path / "cut.tar.gz"
+    _archive(archive, [("state/a", "file"), ("state/b", "file"), ("state/c", "file")])
+    raw = bytearray(gzip.decompress(archive.read_bytes()))
+    raw[1024] ^= 0xFF  # first byte of the header of state/b; the gzip stream around it is valid
+    archive.write_bytes(gzip.compress(bytes(raw)))
+    check = verify_backup(archive)
+    assert not check.ok and check.problems == ("the archive breaks off before its end",)
+
+
+# --- what is packed: databases, the user's files, the login ----------------------------------------------
+
+def _database(path, journal="delete"):
+    conn = sqlite3.connect(path)
+    conn.execute(f"pragma journal_mode={journal}")
+    conn.execute("create table t (x)")
+    conn.execute("insert into t values (7)")
+    conn.commit()
+    return conn
+
+
+def _rows(path):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute("select x from t").fetchall()
+    finally:
+        conn.close()
+
+
+def test_the_file_catalog_is_copied_through_sqlite_and_probed(tmp_path):
+    from personal_agent.backup import extract_backup
+    from personal_agent.filecatalog import CATALOG_FILE
+
+    state = tmp_path / "state"
+    fill(state)
+    conn = _database(state / CATALOG_FILE, "wal")
+    try:  # the row is still in the -wal file: a plain copy of the main file would lose it
+        assert (state / (CATALOG_FILE + "-wal")).stat().st_size
+        result = create_backup(state, tmp_path / "none", now=NOW)
+    finally:
+        conn.close()
+    assert [n for n in names(result.path) if CATALOG_FILE in n] == ["state/" + CATALOG_FILE]
+    probe = probe_backup(result.path, now=NOW)
+    assert probe.ok and probe.databases == 1
+    extract_backup(result.path, tmp_path / "back")
+    assert _rows(tmp_path / "back" / "state" / CATALOG_FILE) == [(7,)]
+
+
+def test_a_file_in_the_vault_that_only_looks_like_a_database_does_not_stop_the_backup(tmp_path):
+    from personal_agent.backup import extract_backup
+
+    state, vault = tmp_path / "state", tmp_path / "vault"
+    fill(state, vault)
+    (vault / "Thumbs.db").write_bytes(b"\xd0\xcf\x11\xe0 not sqlite")
+    (vault / "empty.sqlite").write_bytes(b"")
+    _database(vault / "real.sqlite").close()
+    result = create_backup(state, vault, now=NOW)
+    assert result.ok
+    probe = probe_backup(result.path, now=NOW)
+    assert probe.ok and probe.databases == 1
+    extract_backup(result.path, tmp_path / "back")
+    assert (tmp_path / "back" / "vault" / "Thumbs.db").read_bytes() == b"\xd0\xcf\x11\xe0 not sqlite"
+    assert _rows(tmp_path / "back" / "vault" / "real.sqlite") == [(7,)]
+
+
+def test_a_damaged_database_counts_as_missing_in_the_vault_and_stops_the_run_in_the_state(tmp_path):
+    state, vault = tmp_path / "state", tmp_path / "vault"
+    fill(state, vault)
+    (vault / "broken.db").write_bytes(b"SQLite format 3\0" + b"\xff" * 200)
+    result = create_backup(state, vault, now=NOW)
+    assert not result.ok and result.unreadable == 1 and "vault/heute.md" in names(result.path)
+    (state / "focus.db").write_bytes(b"not a database at all, but the agent's own")
+    with pytest.raises(BackupError, match="focus.db"):
+        create_backup(state, vault, now=NOW + 1)
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_the_vault_is_packed_completely_whatever_its_files_are_called(tmp_path, inside):
+    state = tmp_path / "state"
+    fill(state)
+    vault = state / "vault" if inside else tmp_path / "vault"
+    for folder in ("run", "backups", "notes"):
+        (vault / folder).mkdir(parents=True)
+        (vault / folder / "a.md").write_text("mine")
+    (vault / "poetry.lock").write_text("mine")
+    (vault / "notes" / "draft.tmp").write_text("mine")
+    prefix = "state/vault/" if inside else "vault/"
+    packed = names(create_backup(state, vault, now=NOW).path)
+    for name in ("run/a.md", "backups/a.md", "notes/a.md", "poetry.lock", "notes/draft.tmp"):
+        assert prefix + name in packed
+    assert not [n for n in packed if n.startswith(("state/run", "state/backups")) or n in ("state/mail.lock", "state/x.json.tmp")]
+
+
+def test_the_login_in_the_state_folder_stays_out_even_with_another_config_dir(tmp_path):
+    state = tmp_path / "state"
+    fill(state)
+    (state / "other-config").mkdir()
+    (state / "other-config" / ".credentials.json").write_text("secret-login")  # pragma: allowlist secret
+    result = create_backup(state, tmp_path / "none", claude_config_dir=state / "other-config", now=NOW)
+    assert not [n for n in names(result.path) if "config" in n]
+    assert probe_backup(result.path, now=NOW).ok
+
+
+# --- the target folder, two runs, leftovers ---------------------------------------------------------------
+
+def test_a_target_that_holds_the_state_or_the_vault_is_refused_and_left_as_it_was(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    state, vault = home / "data" / "state", home / "notes" / "vault"
+    (home / "notes").mkdir(parents=True)
+    fill(state, vault)
+    for folder in (home, state, home / "notes", vault):
+        os.chmod(folder, 0o755)
+        with pytest.raises(BackupError, match="must not be or contain"):
+            create_backup(state, vault, dest=folder, now=NOW)
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o755
+        assert list_backups(folder) == [] and not (folder / "created.json").exists()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PA_STATE_DIR", str(state))
+    monkeypatch.setenv("PA_VAULT_DIR", str(vault))
+    assert main(["backup", "--dir", str(home), "create"]) == 1
+    assert "must not be or contain" in capsys.readouterr().err
+    assert stat.S_IMODE(home.stat().st_mode) == 0o755
+
+
+def test_a_second_run_waits_until_the_first_is_done(tmp_path):
+    import threading
+
+    from personal_agent.statefiles import file_lock
+
+    state = tmp_path / "state"
+    fill(state)
+    target = state / "backups"
+    target.mkdir(mode=0o700)
+    done = []
+    other = threading.Thread(target=lambda: done.append(create_backup(state, tmp_path / "none", now=NOW)))
+    with file_lock(target / ".create"):
+        other.start()
+        other.join(0.5)
+        assert not done and not list(target.glob("*pa-backup-*"))  # nothing begun yet
+    other.join(30)
+    assert done and done[0].ok
+
+
+def test_an_unfinished_archive_of_a_dead_run_is_removed(tmp_path):
+    state = tmp_path / "state"
+    fill(state)
+    target = state / "backups"
+    target.mkdir(mode=0o700)
+    dead, fresh, foreign = (target / n for n in (".pa-backup-20261101-040000.tar.gz.tmp",
+                                                  ".pa-backup-20261114-085900.tar.gz.tmp", ".pa-backup-mine.tar.gz.tmp"))
+    for path in (dead, fresh, foreign):
+        path.write_bytes(b"half")
+    old = time.time() - 2 * 3600
+    os.utime(dead, (old, old))
+    os.utime(foreign, (old, old))
+    assert create_backup(state, tmp_path / "none", now=NOW).ok
+    assert not dead.exists() and fresh.exists() and foreign.exists()
+
+
+def test_probe_reads_a_database_whose_name_would_break_a_uri(tmp_path):
+    state, vault = tmp_path / "state", tmp_path / "vault"
+    fill(state, vault)
+    for name in ("Plan #1.db", "why?.db", "50%20.sqlite"):
+        _database(vault / name, "wal").close()
+    result = create_backup(state, vault, now=NOW)
+    probe = probe_backup(result.path, now=NOW)
+    assert probe.ok, probe.problems
+    assert probe.databases == 3
+
+
+def test_restore_says_so_when_only_the_vault_step_fails(tmp_path, monkeypatch):
+    from personal_agent.backup import restore_backup
+
+    archive, work = _separate(tmp_path)
+    real = os.replace
+
+    def replace(src, dst, **kw):
+        if Path(src).name == "vault":
+            raise OSError("no")
+        return real(src, dst, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(BackupError, match="the state folder is restored, but the vault could not be put in place"):
+        restore_backup(archive, work / "state", work / "vault")
+    assert (work / "state" / "wiki" / "note.md").read_text() == "hello"
+    assert sorted(p.name for p in work.iterdir()) == ["state"]  # no vault, no scratch folder
