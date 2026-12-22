@@ -97,7 +97,7 @@ def test_after_a_dead_process_the_total_is_counted_from_zero(tmp_path):
     assert "spend today $0.32" in g.describe()
 
 
-@pytest.mark.parametrize("value", [None, "1.0", float("nan"), float("inf"), -1.0, True])
+@pytest.mark.parametrize("value", [None, "1.0", float("nan"), float("inf"), -1.0, True, pytest.param(10 ** 400, id="huge")])
 def test_invalid_costs_are_ignored(tmp_path, value):
     g = guard(tmp_path)
     g.record_cost(Session(), value)
@@ -154,7 +154,7 @@ def test_a_corrupt_ledger_refuses_until_it_is_moved_away(tmp_path):
 
 
 @pytest.mark.parametrize("key", ["day_usd", "month_usd"])
-@pytest.mark.parametrize("value", ["2.90", None, -1, True, float("nan")])
+@pytest.mark.parametrize("value", ["2.90", None, -1, True, float("nan"), pytest.param(10 ** 400, id="huge")])
 def test_a_ledger_with_an_invalid_amount_refuses_like_an_unreadable_one(tmp_path, key, value):
     g = guard(tmp_path)
     g.record_cost(Session(), 1.0)
