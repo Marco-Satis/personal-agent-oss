@@ -37,7 +37,7 @@ TEXT = {
         "sessions_head": "{count} sessions reported.",
         "session_line": "{project} is {state} since {age} minutes. {summary}",
         "more_sessions": "And {count} more.",
-        "acknowledged": "Acknowledged. I will not call about this again today.",
+        "acknowledged": "Acknowledged. I will not call about this again for the next 24 hours.",
         "not_understood": "Sorry, I did not get that.",
         "goodbye": "Goodbye.",
         "states": {"waiting": "waiting for input", "working": "working", "idle": "idle", "error": "in error"},
@@ -53,7 +53,7 @@ TEXT = {
         "sessions_head": "{count} Sessions haben sich gemeldet.",
         "session_line": "{project} ist seit {age} Minuten {state}. {summary}",
         "more_sessions": "Und {count} weitere.",
-        "acknowledged": "Bestätigt. Deswegen rufe ich heute nicht mehr an.",
+        "acknowledged": "Bestätigt. Deswegen rufe ich in den nächsten 24 Stunden nicht mehr an.",
         "not_understood": "Das habe ich nicht verstanden.",
         "goodbye": "Auf Wiederhören.",
         "states": {"waiting": "wartend", "working": "beschäftigt", "idle": "untätig", "error": "im Fehlerzustand"},
@@ -69,6 +69,9 @@ KEYWORDS = {
 # whole words only: "ok" in "Dokument" or "ende" in "senden" must not acknowledge an alert (Tiefen-Audit T-27)
 KEYWORD_PATTERNS = {command: re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keywords) + r")\b")
                     for command, keywords in KEYWORDS.items()}
+# "nicht erledigt" or "not okay" must not acknowledge an alert either: a negation anywhere in the sentence wins
+NEGATION = re.compile(r"\b(?:nicht|nichts|nein|nie|niemals|kein\w*|not|no|nope|never|cannot|\w+n['’]t|dont|cant|isnt)\b")
+SENTENCES = re.compile(r"[.!?;\n]+")
 DIGIT_COMMANDS = {"1": "status", "2": "repeat", "3": "ack", "9": "bye"}
 
 
@@ -121,13 +124,22 @@ class Call:
 
     def _handle_pin(self, digits: str | None) -> Turn:
         entered = (digits or "").strip().rstrip("#")
-        if entered and hmac.compare_digest(entered.encode(), self.pin.encode()):
+        if not entered:  # silence is no wrong PIN; it is bounded on its own
+            return self._silent(self.t["greeting"], expect="pin")
+        if hmac.compare_digest(entered.encode(), self.pin.encode()):
             self.state = "menu"
+            self.silent_turns = 0
             return self._turn(self._alert(), self.t["menu"], expect="command")
         self.pin_attempts += 1
         if self.pin_attempts >= MAX_PIN_ATTEMPTS:
             return self._turn(self.t["pin_locked"], expect=None)
         return self._turn(self.t["pin_wrong"], expect="pin")
+
+    def _silent(self, prompt: str, expect: str) -> Turn:
+        self.silent_turns += 1
+        if self.silent_turns > MAX_SILENT_TURNS:
+            return self._turn(self.t["goodbye"], expect=None)
+        return self._turn(prompt, expect=expect)
 
     def _parse_command(self, digits: str | None, speech: str | None) -> str | None:
         if digits:
@@ -135,16 +147,16 @@ class Call:
         if speech:
             words = speech.lower()
             for command, pattern in KEYWORD_PATTERNS.items():
-                if pattern.search(words):
+                if command == "ack":
+                    if any(pattern.search(s) and not NEGATION.search(s) for s in SENTENCES.split(words)):
+                        return command
+                elif pattern.search(words):
                     return command
         return None
 
     def _handle_command(self, digits: str | None, speech: str | None) -> Turn:
         if not digits and not speech:
-            self.silent_turns += 1
-            if self.silent_turns > MAX_SILENT_TURNS:
-                return self._turn(self.t["goodbye"], expect=None)
-            return self._turn(self.t["menu"], expect="command")
+            return self._silent(self.t["menu"], expect="command")
         self.silent_turns = 0
         command = self._parse_command(digits, speech)
         if command == "status":

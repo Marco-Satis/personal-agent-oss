@@ -91,6 +91,60 @@ def test_silence_ends_call_after_limit():
     assert call.handle().expect is None
 
 
+def test_silence_at_the_pin_is_no_wrong_pin():
+    call = make_call()
+    greeting = call.start().say
+    for _ in range(2):
+        turn = call.handle(digits="")
+        assert turn.expect == "pin" and turn.say == greeting
+    assert call.pin_attempts == 0
+    assert call.handle(digits=PIN).expect == "command"
+    assert call.handle().expect == "command"  # the menu counts its own silence
+    call = make_call()
+    call.start()
+    for _ in range(3):
+        turn = call.handle()
+    assert turn.expect is None and turn.say == (call.t["goodbye"],)  # still bounded
+    assert call.handle(digits=PIN).expect is None
+
+
+def test_silence_does_not_reset_the_pin_counter():
+    call = make_call()
+    call.start()
+    call.handle(digits="1")
+    call.handle()
+    call.handle(digits="2")
+    assert call.handle(digits="3").say == (call.t["pin_locked"],)
+
+
+@pytest.mark.parametrize("language, speech", [
+    ("de", "nicht erledigt"), ("de", "Das ist noch nicht bestätigt."), ("de", "nein, okay ist das nicht"),
+    ("de", "Keinesfalls ok"), ("en", "not okay"), ("en", "Don't acknowledge"), ("en", "no, that is not OK."),
+    ("en", "it isn’t ok"), ("en", "never okay"),
+])
+def test_a_negated_word_does_not_acknowledge(language, speech):
+    acks = []
+    call = make_call(acks=acks, language=language)
+    call.start()
+    call.handle(digits=PIN)
+    turn = call.handle(speech=speech)
+    assert acks == []
+    assert turn.expect == "command" and turn.say[-1] == call.t["menu"]
+
+
+@pytest.mark.parametrize("language, speech", [
+    ("de", "Erledigt."), ("de", "Nein danke. Ist bestätigt."), ("en", "Okay, thanks"), ("en", "acknowledge the note"),
+])
+def test_a_plain_word_still_acknowledges(language, speech):
+    acks = []
+    call = make_call(acks=acks, language=language)
+    call.start()
+    call.handle(digits=PIN)
+    turn = call.handle(speech=speech)
+    assert acks == ["backup-failed"] and turn.expect is None
+    assert "24" in turn.say[0]  # the window is a sliding day, not "today"
+
+
 def test_german_texts():
     call = make_call(language="de")
     assert "PIN" in call.start().say[0]
@@ -125,6 +179,40 @@ def test_status_skips_old_broken_and_unknown(tmp_path):
     (tmp_path / "broken.json").write_text("{nope")
     (tmp_path / "weird.json").write_text(json.dumps({"state": "hacking", "updated_at": now}))
     assert read_statuses(tmp_path, 60) == []
+
+
+@pytest.mark.parametrize("raw", [
+    "[" * 8000,  # nested too deeply for the parser
+    '{"state": "waiting", "updated_at": NaN}',
+    '{"state": "waiting", "updated_at": Infinity}',
+    '{"state": "waiting", "updated_at": 1' + "0" * 400 + "}",
+    '{"state": "waiting", "updated_at": true}',
+])
+def test_one_broken_status_file_does_not_hide_the_others(tmp_path, raw):
+    now = time.time()
+    (tmp_path / "bad.json").write_text(raw)
+    (tmp_path / "good.json").write_text(json.dumps(
+        {"state": "waiting", "project": "shop", "since": now - 600, "updated_at": now}))
+    statuses = read_statuses(tmp_path, 60)
+    assert [(s.project, s.age_minutes(now)) for s in statuses] == [("shop", 10)]
+
+
+@pytest.mark.parametrize("since", ["NaN", "-Infinity", "-1" + "0" * 400])
+def test_an_unusable_since_falls_back_to_the_last_update(tmp_path, since):
+    now = time.time()
+    (tmp_path / "s.json").write_text('{"state": "idle", "updated_at": %r, "since": %s}' % (now, since))
+    (status,) = read_statuses(tmp_path, 60)
+    assert status.since == now and status.age_minutes(now) == 0
+
+
+def test_a_name_of_invisible_characters_reads_unknown(tmp_path):
+    filler = "\u3164\u115f"
+    assert clean_text(filler) == "" and clean_text(f"sh{filler}op") == "shop"
+    (tmp_path / "s.json").write_text(json.dumps({"state": "idle", "project": filler, "updated_at": time.time()}))
+    (status,) = read_statuses(tmp_path, 60)
+    assert status.project == "unknown"
+    event = Event.from_dict({"key": "a", "severity": "info", "summary": filler, "source": filler})
+    assert event.summary == "a" and event.source == "unknown"
 
 
 def test_clean_text_keeps_umlauts():
@@ -173,6 +261,18 @@ def test_acknowledged_key_is_silent(tmp_path):
     p = policy(tmp_path)
     p.acknowledge("a", now=1_000_000.0)
     assert not p.decide(ev("a"), now=1_000_100.0).call
+
+
+def test_expired_acknowledgements_leave_the_state_file(tmp_path):
+    t = 1_000_000.0
+    p = policy(tmp_path)
+    p.acknowledge("old", now=t)
+    p.acknowledge("recent", now=t + 20 * 3600)
+    p.acknowledge("new", now=t + 25 * 3600)
+    saved = json.loads((tmp_path / "state.json").read_text())
+    assert set(saved["acknowledged"]) == {"recent", "new"}
+    assert not p.decide(ev("recent"), now=t + 26 * 3600).call
+    assert p.decide(ev("old"), now=t + 26 * 3600).call
 
 
 def test_quiet_hours():
