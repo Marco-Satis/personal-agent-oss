@@ -115,8 +115,8 @@ CONTEXT_HINT = "this request may come from note text or a plugin skill"
 SCOPE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 # Helper-written data: reading it marks the main turn, and the main session never writes task results.
 HELPER_DATA_PARTS = (("outputs", "tasks"), ("wiki", "domains"))
-# Captured outside text (raw/, and eingang/ where a vault uses that name): reading it marks the main turn too
-# (T-05, Marco 15.12.2026), because a note planted there is the likeliest carrier of injected instructions.
+# Captured outside text (raw/, and eingang/ where a vault uses that name): reading it marks the main turn too,
+# because a note planted there is the likeliest carrier of injected instructions.
 CAPTURE_DATA_PARTS = tuple((name,) for name in CAPTURE_DIRS)
 TASK_RESULT_PARTS = ("outputs", "tasks")
 MAX_DOMAIN_APPEND_CHARS = 600
@@ -363,7 +363,8 @@ def domain_append_problem(tool_input: dict, task_id: str | None) -> tuple[str | 
     if len(appended) > MAX_DOMAIN_APPEND_CHARS:
         return f"a domain note may add at most {MAX_DOMAIN_APPEND_CHARS} characters", appended
     if not old.endswith("\n") and not appended.startswith("\n"):
-        return "a domain note must start on a new line", appended
+        return ("a domain note must start on a new line: let old_string end with the final line break of the file, "
+                "or begin the added text with one"), appended
     if strip_invisible(appended, keep="\n") != appended or "\r" in appended:
         return "a domain note must not contain control or invisible characters", appended
     lines = appended.strip("\n").split("\n")
@@ -1603,7 +1604,7 @@ class ApprovalBroker:
 
     def _decide_focus(self, scope: ApprovalScope, announced: dict, tool_use_id: str | None,
                       deadline: float, rid: str) -> tuple[Verdict, Level | None, str]:
-        """The permission request for the focus tool (Marco 17.11.2026: the assistant adds and
+        """The permission request for the focus tool (the assistant adds and
         removes items like the person does).
 
         Reading and changes to the person's own or the shared lists run without a prompt; a
@@ -1672,7 +1673,7 @@ class ApprovalBroker:
 
     def _decide_files(self, scope: ApprovalScope, announced: dict, tool_use_id: str | None,
                       deadline: float, rid: str) -> tuple[Verdict, Level | None, str]:
-        """The permission request for the file tool (MB627, table 3.7).
+        """The permission request for the file tool.
 
         Level 1 (no prompt): roots, list, info, search, show, read_text, a plan that only checks.
         Level 2: label, rename, move, mkdir, create_text, trash, restore, an applying plan (one card).

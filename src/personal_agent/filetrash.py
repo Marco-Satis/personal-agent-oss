@@ -1,4 +1,4 @@
-"""Trash of the file root (package D5 of the file management, design MB622): the one place that deletes user data.
+"""Trash of the file root (package D5 of the file management): the one place that deletes user data.
 
 Putting something "into the trash" is a rename into `<root>/.nightporch/trash/<YYYY-MM-DD>/<name>`
 (same file system, never overwriting). Permanent deletion of the person's files exists only here, only
@@ -43,6 +43,7 @@ import time
 from typing import Iterable
 
 from . import audit, fdtree, files
+from .filecatalog import Catalog
 from .filejournal import JournalFile, _open_regular, open_journal
 from .files import (Conflict, FilesError, InvalidName, LimitError, NotFound, NotUndoable, OpError, Root,
                     RootError, StaleError)
@@ -549,6 +550,10 @@ class Store:
             if (here.st_dev, here.st_ino) != expect or not files._usable(here, self.root):
                 raise StaleError("the entry changed")
             is_dir = stat.S_ISDIR(here.st_mode)
+            if is_dir:                      # an older index line can lack the level of the files: look at the folder
+                height = measure(day_fd, item["id"], here, self.root.dev)[2]
+                if len(parent_parts) + 1 + height > files.MAX_DEPTH:
+                    raise LimitError("folders are nested too deep")
             dst = files._open_dir_parts(root_fd, self.root, parent_parts)
             names = files._names(dst)
             files._guard_free(dst, name, names, is_dir=is_dir)
@@ -645,7 +650,7 @@ class Store:
                     pass
 
 
-# --- automatic clean-up (run by `filepurge.TrashScheduler`; permanent only when Marco switched it on) --
+# --- automatic clean-up (run by `filepurge.TrashScheduler`; permanent only when `PA_FILES_PURGE` is on) --
 
 
 _UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
@@ -679,16 +684,32 @@ def scan_expired(root: Root, *, now: float | None = None) -> dict:
             "batch_numbers": [i["n"] for i in batch], "soon_numbers": [i["n"] for i in soon]}
 
 
+def _forget_rows(store: Store, root_id: str, state_dir) -> None:
+    """Drop the catalog rows (names, labels) kept for entries the trash no longer holds.
+
+    Rows only, never a file, and only while the catalog still belongs to this very root. The caller holds the
+    journal's lock, so no entry can come or go meanwhile. A busy catalog keeps its rows until the next look.
+    """
+    try:
+        catalog = Catalog(state_dir)
+        rec = catalog.get_root()
+        if rec is not None and (rec.root, rec.root_id) == (store.root, root_id):
+            catalog.prune_trashed(rec, [i["n"] for i in store.items()])
+    except FilesError:
+        log.warning("the catalog could not drop the rows of deleted trash entries")
+
+
 def purge_expired(root: Root, root_id: str, state_dir, *, only: Iterable[int],
                   now: float | None = None) -> int:
     """Permanently remove trash entries deleted more than TRASH_DAYS days ago; returns how many went.
 
     A pure function of the registered root: no schedule, no thread (the scheduler lives in
     `filepurge`). It does nothing when the root check fails (device or inode differ), touches only
-    index entries below `.nightporch/trash/`, at most PURGE_BATCH per run, oldest first, and writes one
-    audit line with the count and the root id (never a name) when it removed something. `only` is
-    required (review B14): it names the entries that may go, the ones the scheduler announced the day
-    before, so nothing dies without a warning and no caller can ask for "everything that is due".
+    index entries below `.nightporch/trash/`, at most PURGE_BATCH per run, oldest first, drops the
+    catalog rows kept for them, and writes one audit line with the count and the root id (never a name)
+    when it removed something. `only` is required: it names the entries that may go, the ones the
+    scheduler announced the day before, so nothing dies without a warning and no caller can ask for
+    "everything that is due".
     """
     moment = time.time() if now is None else now
     limit = moment - TRASH_DAYS * DAY_SECONDS
@@ -706,6 +727,7 @@ def purge_expired(root: Root, root_id: str, state_dir, *, only: Iterable[int],
                     journal.append({"op": "purge", "actor": "system", "person": "system", "count": removed})
                 except (OSError, FilesError):
                     log.warning("the trash clean-up could not write its journal line")
+                _forget_rows(store, root_id, state_dir)
     except RootError:
         log.warning("the trash clean-up did not run: the root is not usable")
         return 0

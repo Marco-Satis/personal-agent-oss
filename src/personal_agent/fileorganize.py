@@ -1,4 +1,4 @@
-"""Ordering the file root (package D3 of the file management, design MB622).
+"""Ordering the file root (package D3 of the file management).
 
 Labels, rename, move, new folder, copy, a journal of these changes and "undo" for the reversible
 ones. Everything here works on catalog ids; paths never come from a request, they are rebuilt from
@@ -313,9 +313,13 @@ class Organizer:
         item = filetrash.Store(rec.root, journal).put(
             parts, (row["dev"], row["ino"]),
             {"id": row["id"], "parent": row["parent"], "by": by, "person": person, "only_empty": only_empty}, now)
-        try:
-            self.catalog.stash(rec, row["id"], item["n"], rows)
-        except FilesError:
+        for _ in range(2):                       # a second try, as in `_follow`: only here are ids and labels saved
+            try:
+                self.catalog.stash(rec, row["id"], item["n"], rows)
+                break
+            except FilesError:
+                continue
+        else:
             log.warning("the catalog could not follow a change; the next scan repairs it")
             self._sync(rec, row["parent"])
         return filetrash.public_item(item, now) | {"origin": row["id"]}
@@ -454,7 +458,7 @@ class Organizer:
         """Delete one trash entry for good.
 
         More than `max_files` files in it is TooMany (nothing touched) unless the caller names exactly that
-        number (`confirmed_files`, F-04): the person saw "N files will be gone" and says N. A different
+        number (`confirmed_files`): the person saw "N files will be gone" and says N. A different
         number (the entry changed meanwhile) is TooMany again with the current one.
         """
         if not isinstance(number, int) or isinstance(number, bool):
@@ -477,7 +481,7 @@ class Organizer:
     def empty_trash(self, rec: RootRecord, person: str, *, max_files: int = filetrash.MAX_PERMANENT_FILES,
                     confirmed_files: object = None) -> dict:
         """Delete everything in the trash for good. More than `max_files` files in total is TooMany unless
-        the caller names exactly that total (`confirmed_files`, F-04); a changed total is TooMany again."""
+        the caller names exactly that total (`confirmed_files`); a changed total is TooMany again."""
         with self._exclusive(rec) as journal:
             store = filetrash.Store(rec.root, journal)
             items = store.items()
