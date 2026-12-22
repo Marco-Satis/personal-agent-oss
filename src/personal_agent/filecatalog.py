@@ -274,6 +274,13 @@ class Catalog:
             "UNION SELECT f.id FROM files f JOIN sub ON f.parent = sub.id) "
             "DELETE FROM files WHERE id IN (SELECT id FROM sub)", (root_id, *args))
 
+    def _keep(self, conn: sqlite3.Connection, root_id: str, fid: str, gen: int) -> None:
+        """Count everything below a folder as seen in this scan."""
+        conn.execute(
+            "WITH RECURSIVE sub(id) AS (SELECT id FROM files WHERE root=? AND parent=? "
+            "UNION SELECT f.id FROM files f JOIN sub ON f.parent = sub.id) "
+            "UPDATE files SET seen=? WHERE id IN (SELECT id FROM sub)", (root_id, fid, gen))
+
     def _upsert(self, conn: sqlite3.Connection, root_id: str, parent: str, entry: files.Entry, gen: int) -> str:
         # free the name: a different inode at the same place means the old entry is gone
         self._drop(conn, root_id, "parent=? AND name=? AND NOT (dev=? AND ino=?)",
@@ -307,8 +314,9 @@ class Catalog:
         of it would need a two-phase scan; until then a search rescan can make other writers wait (audit F-15).
 
         A complete full scan removes rows that were not seen. A folder refresh removes the missing
-        children of that folder. A partial scan removes nothing; a folder that is there but could not be
-        read makes the scan partial. RootError when the root changed.
+        children of that folder. A scan cut short removes nothing. A folder that is there but could not be
+        read makes the scan partial too, but only the rows below it are kept: one that stays locked for good
+        must not keep deleted files elsewhere in the catalog. RootError when the root changed.
         """
         deadline = self.clock() + self.budget_s
         count, complete, limited = 0, True, ""
@@ -331,11 +339,12 @@ class Catalog:
                         entries, truncated = files.read_dir(rec.root, parts, rec.key)
                     except files.Unreadable:  # still there: its rows (ids, labels) must survive this scan
                         complete, limited = False, limited or "unreadable"
+                        self._keep(conn, rec.root_id, pid, gen)
                         continue
                     except NotFound:
                         continue  # vanished or locked: its rows go in the final sweep
                     if truncated:
-                        complete, limited = False, limited or "dir"
+                        complete, limited = False, "dir"  # more than "unreadable": rows may be missing here
                     done = True
                     for entry in entries:
                         if count >= self.max_entries:
@@ -350,7 +359,7 @@ class Catalog:
                             queue.append((entry.parts, fid))
                     if done and not truncated and not recursive:
                         self._drop(conn, rec.root_id, "parent=? AND seen<?", (pid, gen))
-                if recursive and complete:
+                if recursive and limited in ("", "unreadable"):
                     self._drop(conn, rec.root_id, "seen<?", (gen,))
                 if recursive and not parent:
                     self._set_meta(conn, "scan_complete", "1" if complete else "0")

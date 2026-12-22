@@ -607,7 +607,7 @@ class Store:
                 days.add(item["day"])
                 removed += 1
             if removed:
-                self._save({"next": data["next"], "items": keep})
+                self._save_after({"next": data["next"], "items": keep})
         finally:
             for fd in day_fds.values():
                 if fd >= 0:

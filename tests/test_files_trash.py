@@ -294,6 +294,20 @@ def test_a_restore_counts_even_when_the_index_cannot_be_written(svc, rec, org, t
     consistent(svc, rec)
 
 
+def test_a_permanent_delete_counts_even_when_the_index_cannot_be_written(svc, rec, org, tree, monkeypatch):
+    item = find(svc, rec, "a.txt")
+    view = org.trash(rec, item["id"], item["etag"], "marco")
+
+    def full(app_fd, data):
+        raise QuotaError("not enough free space on the disk")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(filetrash, "_write_index", full)
+        out = org.purge(rec, view["nr"], "marco")
+    assert out["removed"] == 1 and out["journaled"] is True        # the file is gone, so the journal says so
+    assert in_trash(rec) == [] and org.trash_list(rec)["total"] == 0
+
+
 def test_restore_of_an_unknown_number_or_a_bad_name_changes_nothing(svc, rec, org, tree):
     item = find(svc, rec, "a.txt")
     view = org.trash(rec, item["id"], item["etag"], "marco")

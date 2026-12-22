@@ -586,7 +586,6 @@ class Organizer:
             raise NotUndoable("the old folder is gone") from None
         if parent.kind != "dir" or [parent.dev, parent.ino] != [int(x) for x in target["old_parent"]]:
             raise NotUndoable("the old folder is not the same any more")
-        height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
         parent_id = "" if not old_parent_parts else self.catalog.id_by_inode(rec, parent.dev, parent.ino)
         if parent_id is None:  # the folder is there, only its row is missing: read the tree once and ask again
             try:
@@ -597,6 +596,7 @@ class Organizer:
         if parent_id is None:  # decided before the rename, so no entry moves without a catalog row to follow
             self._sync(rec, row["parent"])
             raise StaleError("the old folder is not in the catalog")
+        height = self.catalog.subtree_height(rec, fid) if row["kind"] == "dir" else 0
         rows = self.catalog.subtree_rows(rec, fid)
         try:
             files.rename_entry(rec.root, parts, old_parent_parts, old[-1], (dev, ino),
