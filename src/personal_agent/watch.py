@@ -37,6 +37,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import threading
@@ -47,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
 
-from . import __version__
+from . import __version__, agent_decisions
 from .notify_stats import NotifyStats, loss_counts
 from .statefiles import aside_files, read_private_json, remove_private, write_private_json
 
@@ -82,7 +83,7 @@ _ASIDE_SHOWN = 4  # names in the text; more are counted
 _ITEMS_MAX = 40  # names per finding that watch.json remembers
 _ASIDE_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")  # the state files' own names; anything else shows as "?"
 ORDER = ("health", "web", "alive", "ticks", "login", "disk", "aside", "settings", "backup", "probe", "brief", "rhythm",
-         "metrics")
+         "metrics", "journal")
 # the thread of serve that does each daily job (server.py); the check only expects a job whose thread runs
 _JOB_THREADS = {"brief": "morning-brief", "midday": "rhythm", "evening": "rhythm", "weekly": "rhythm"}
 
@@ -111,6 +112,8 @@ TEXTS = {
         "brief": "last brief is {age} old",
         "rhythm": "rhythm updates stopped: {items}",
         "metrics": "daily metrics line is {age} old",
+        "journal": "{n} own actions of the assistant were begun and never closed",
+        "journal_bad": "the assistant's decision journal cannot be read",
         "slot_midday": "midday", "slot_evening": "evening", "slot_weekly": "weekly",
         "hint": "Delivery today: {items}",
         "hint_lost": "{n} {kind} not delivered",
@@ -120,6 +123,7 @@ TEXTS = {
         "label_ticks": "background jobs", "label_login": "Claude login", "label_disk": "disk space",
         "label_aside": "set-aside state files", "label_settings": "saved settings", "label_backup": "backup age",
         "label_probe": "restore test", "label_brief": "brief", "label_rhythm": "rhythm updates", "label_metrics": "metrics line",
+        "label_journal": "decision journal",
     },
     "de": {
         "trouble": "Personal Agent braucht einen Blick: {items}",
@@ -145,6 +149,8 @@ TEXTS = {
         "brief": "letzter Brief ist {age} alt",
         "rhythm": "Rhythmus-Meldungen sind ausgeblieben: {items}",
         "metrics": "Tageszeile der Messwerte ist {age} alt",
+        "journal": "Eigene Aktionen des Assistenten begonnen, aber nie abgeschlossen: {n}",
+        "journal_bad": "Entscheidungsjournal des Assistenten ist nicht lesbar",
         "slot_midday": "Mittag", "slot_evening": "Abend", "slot_weekly": "Woche",
         "hint": "Zustellung heute: {items}",
         "hint_lost": "{n} {kind} nicht zugestellt",
@@ -155,6 +161,7 @@ TEXTS = {
         "label_aside": "beiseitegelegte Zustandsdateien", "label_settings": "gespeicherte Einstellungen",
         "label_backup": "Alter der Sicherung",
         "label_probe": "Wiederherstellungsprobe", "label_brief": "Brief", "label_rhythm": "Rhythmus-Meldungen", "label_metrics": "Messwerte-Zeile",
+        "label_journal": "Entscheidungsjournal",
     },
 }
 
@@ -302,6 +309,7 @@ def findings(config: "Config", *, now: float, fetch: Callable[[str], bool] = htt
         elif now - probe["time"] > PROBE_MAX_DAYS * 86400:  # the weekly probe stopped running (audit F11)
             found.append(Finding("probe", t["probe_old"].format(days=int((now - probe["time"]) // 86400))))
     found.extend(_job_findings(config, alive, now, t))
+    found.extend(_journal_findings(config, now, t))
     return found
 
 
@@ -446,6 +454,20 @@ def _aside_findings(config: "Config", now: float, t: dict) -> list[Finding]:
     unique = sorted(set(names))
     return [Finding("aside", t["aside"].format(items=_shown(unique), age=_tick_age(max(0.0, now - latest), t)),
                     tuple(unique))]
+
+
+def _journal_findings(config: "Config", now: float, t: dict) -> list[Finding]:
+    """An action the assistant wrote down before it started and never closed (agent_decisions.py)."""
+    from .focus import DB_FILE
+
+    try:
+        stuck = agent_decisions.stuck(Path(config.state_dir) / DB_FILE, now)
+    except sqlite3.Error as exc:
+        if "locked" in str(exc) or "busy" in str(exc):  # someone is writing right now: the next round looks again
+            log.info("watch: decision journal busy, skipped this round")
+            return []
+        return [Finding("journal", t["journal_bad"])]
+    return [Finding("journal", t["journal"].format(n=stuck))] if stuck else []
 
 
 def _shown(names: "list[str] | tuple[str, ...]") -> str:

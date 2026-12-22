@@ -45,7 +45,7 @@ def test_a_version_3_database_gets_the_new_tables_without_losing_data(tmp_path):
     conn.commit()
     conn.close()
     store = FocusStore(tmp_path, clock=lambda: T0)
-    assert store.schema_version() == len(MIGRATIONS) == 5  # 5: owner and visibility of a decision (V4)
+    assert store.schema_version() == len(MIGRATIONS) == 6  # 5: owner and visibility of a decision (V4)
     old = store.items(A, "focus")[0]
     assert (old.text, old.waiting_for) == ("old", "Müller")
     assert store.review(A, "2026-12-01") == ([], [])
@@ -268,3 +268,51 @@ def test_counts_are_real_when_a_list_is_longer_than_it_is_shown(store, svc):
 def test_the_last_date_is_the_deadline(text, expected):
     cmd = parse_focus_command(text)
     assert (cmd.kind, (cmd.arg, cmd.until, cmd.condition, cmd.minutes)) == ("point_add", expected)
+
+
+# --- taking "done" and "dropped" back: the person only -------------------------------------------------------
+
+
+def test_reopen_brings_a_done_or_dropped_point_back(store, svc):
+    run(svc, "/punkt Rechnung zahlen bis 20.12. 10 min")
+    for take_away in ("/punkt erledigt P1", "/punkt verwerfen P1"):
+        run(svc, take_away)
+        assert store.points(A) == []
+        text, err = run(svc, "/punkt wieder P1")
+        assert not err and text == "P1 wieder offen: P1 Rechnung zahlen · bis 20.12. · 10 min"
+        assert [(p.id, p.status, p.done_at) for p in store.points(A)] == [(1, "open", None)]
+    assert "P1 is open" in run(svc, "/punkt wieder P1")[0]
+
+
+def test_reopen_word_at_the_start_of_a_text_stays_a_point_text(store, svc):
+    run(svc, "/punkt wieder anrufen")
+    assert [p.text for p in store.points(A)] == ["wieder anrufen"]
+    assert parse_focus_command("/punkt wieder").kind == "point_usage"
+
+
+def test_a_dropped_suggestion_from_outside_returns_as_a_suggestion(store, svc):
+    store.add_point(A, "Rechnung zahlen", source="mail")
+    run(svc, "/punkt verwerfen P1")
+    text, _ = run(svc, "/punkt wieder P1")
+    assert text.startswith("P1 ist wieder ein Vorschlag") and store.points(A) == []
+    run(svc, "/punkt annehmen P1")
+    run(svc, "/punkt erledigt P1")
+    run(svc, "/punkt wieder P1")  # accepted before, so it is open again without a second acceptance
+    assert [p.status for p in store.points(A)] == ["open"]
+
+
+@pytest.mark.parametrize("source", ["agent", "mail", "import"])
+def test_only_the_person_reopens_a_point(store, svc, source):
+    store.add_point(A, "eins")
+    store.drop_point(A, 1)
+    run(svc, "/punkt wieder P1", source=source)
+    with pytest.raises(FocusError, match="only the person"):
+        store.reopen_point(A, 1, source)
+    assert store.points(A) == [] and tool_command({"op": "reopen", "item_id": 1})[0] is None
+
+
+def test_reopen_does_not_touch_the_point_of_someone_else(store):
+    store.add_point(B, "nicht deins", private=True)
+    store.drop_point(B, 1)
+    with pytest.raises(FocusError, match="no point P1"):
+        store.reopen_point(A, 1)

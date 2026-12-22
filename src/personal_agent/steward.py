@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Sequence
 
+from .agent_decisions import Draft
 from .textsafe import FORCE_PREFIX, strip_invisible
 from .vault import escape_markup
 
@@ -194,6 +195,30 @@ class Proposal:
     suggested: str | None   # ISO date, None when nothing fits within the horizon
     reason: str             # capacity (not enough time before the deadline), overdue, too_big (never fits a day),
                             # no_time (the working plan has no free minutes at all)
+
+
+_JOURNAL_REASONS = {
+    "capacity": "The free time before the deadline is not enough.",
+    "overdue": "The deadline has passed.",
+    "too_big": "The estimate is larger than any single working day.",
+}
+
+
+def journal_draft(proposal: Proposal) -> Draft:
+    """A shown suggestion for the journal: numbers, dates and fixed sentences, never the text of the point."""
+    point = proposal.point
+    due = proposal.due or "none"
+    minutes = f"{point.minutes} min" if point.minutes else "no estimate"
+    return Draft(
+        topic=f"point {point.id}",
+        chosen=(f"move the deadline to {proposal.suggested}" if proposal.suggested
+                else f"no day fits within {HORIZON_DAYS} days"),
+        alternatives=("keep the deadline",),
+        reason=_JOURNAL_REASONS[proposal.reason],
+        area="point_due",
+        basis=({"ref": f"point:{point.id}", "excerpt": f"due {due}, {minutes}"},),
+        private=point.visibility == "private",
+        dedupe_key=f"point_due:{point.id}:{proposal.reason}:{due}:{proposal.suggested or 'none'}")
 
 
 @dataclass(frozen=True)

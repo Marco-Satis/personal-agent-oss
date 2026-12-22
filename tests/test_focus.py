@@ -194,6 +194,8 @@ def test_text_is_cleaned_and_capped(store):
     ("/erledigt 7", FocusCommand("done", item_id=7)),
     ("/done #7", FocusCommand("done", item_id=7)),
     ("/verwerfen 3", FocusCommand("drop", item_id=3)),
+    ("/wieder 3", FocusCommand("reopen", item_id=3)),
+    ("/wieder", FocusCommand("usage")),
     ("/erledigt", FocusCommand("usage")),
     ("/erledigt alles", FocusCommand("usage")),
     ("/fokus gemeinsam privat x", FocusCommand("usage")),
@@ -524,3 +526,51 @@ def test_an_unwritable_audit_log_never_fails_the_change(store, tmp_path):
     assert not err and text == "added #1 to Focus"
     assert [i.text for i in store.items(A, "focus")] == ["still saved"]
     assert elsewhere.read_text() == ""
+
+
+# --- taking "done" and "dropped" back: the person only -------------------------------------------------------
+
+
+def test_reopen_takes_done_and_dropped_back(store, tmp_path):
+    anna = FocusService(store, A, "de")
+    anna.command(parse_focus_command("/später Bank anrufen"))
+    for take_away in ("/erledigt 1", "/verwerfen 1"):
+        assert not anna.command(parse_focus_command(take_away))[1]
+        text, err = anna.command(parse_focus_command("/wieder 1"))
+        assert not err and text == "#1 wieder offen: Bank anrufen"
+        item = store.items(A, "later")[0]
+        assert (item.id, item.status, item.done_at) == (1, "open", None)
+    text, _ = anna.command(parse_focus_command("/wieder 1"))
+    assert "already open" in text
+    assert [line[0] for line in _change_lines(tmp_path)].count("reopen") == 2
+
+
+def test_reopen_keeps_the_focus_limit(store):
+    anna = FocusService(store, A, "en")
+    for n in range(MAX_FOCUS):
+        anna.command(parse_focus_command(f"/fokus Aufgabe {n}"))
+    anna.command(parse_focus_command("/verwerfen 1"))
+    anna.command(parse_focus_command("/fokus Ersatz"))
+    text, _ = anna.command(parse_focus_command("/wieder 1"))
+    assert "focus list is full" in text
+    assert len(store.items(A, "focus")) == MAX_FOCUS
+
+
+def test_reopen_does_not_reveal_a_private_item_of_someone_else(store):
+    FocusService(store, B, "en").command(parse_focus_command("/später privat Geschenk"))
+    store.drop(B, 1)
+    text, _ = FocusService(store, A, "en").command(parse_focus_command("/wieder 1"))
+    assert "Geschenk" not in text and store.items(B, "later") == []
+
+
+@pytest.mark.parametrize("source", ["agent", "mail", "import"])
+def test_only_the_person_reopens_an_item(store, source):
+    from personal_agent.focus import tool_command
+
+    anna = FocusService(store, A, "en")
+    anna.command(parse_focus_command("/später Bank anrufen"))
+    anna.command(parse_focus_command("/verwerfen 1"))
+    text, _ = anna.command(FocusCommand("reopen", item_id=1), source=source)
+    assert TEXTS["en"]["person_only"] in text
+    assert store.items(A, "later") == []
+    assert tool_command({"op": "reopen", "item_id": 1})[0] is None
