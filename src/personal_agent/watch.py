@@ -468,8 +468,10 @@ def _active_jobs(config: "Config", alive: dict | None, now: float) -> dict[str, 
     A setting saved in the app reaches `serve` only with its next start, so a job counts once its thread is in
     alive.json. The time is kept in run/jobs.json: a job that was off for a while starts with a fresh limit instead
     of the age of its old mark. 0 means "no such record": the job was on before the check began to keep them, or the
-    record could not be written, and then the mark alone decides. Without thread marks (an older build, or the first
-    minute after a start) nothing is known about the threads: every switched-on job is expected, nothing is recorded.
+    record could not be written, and then the mark alone decides. In the first minute after a start alive.json has
+    no or only some thread marks: a job on record stays expected with its time, a job that is not waits for its
+    thread. Without thread marks nothing is recorded, and without a record either (an older build) every
+    switched-on job is expected.
     """
     on = [job for job, value in (("brief", config.brief_time), ("midday", config.rhythm_midday),
                                  ("evening", config.rhythm_evening), ("weekly", config.rhythm_weekly)) if value]
@@ -480,8 +482,8 @@ def _active_jobs(config: "Config", alive: dict | None, now: float) -> dict[str, 
     known = {job: _stamp(at) or 0.0 for job, at in since.items() if job in _JOB_THREADS}
     ticks = alive.get("ticks") if alive is not None else None
     if not isinstance(ticks, dict) or not ticks:
-        return {job: known.get(job, 0.0) for job in on}
-    running = [job for job in on if _JOB_THREADS[job] in ticks]
+        return {job: known.get(job, 0.0) for job in on if saved is None or job in known}
+    running = [job for job in on if job in known or _JOB_THREADS[job] in ticks]
     active = {job: known.get(job, 0.0 if saved is None else round(now)) for job in running}
     if (saved is None or active != known) and not write_private_json(
             run, JOBS_FILE, {"version": VERSION, "since": active}, prefix=".jobs-"):

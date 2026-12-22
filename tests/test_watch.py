@@ -844,3 +844,23 @@ def test_a_job_that_stopped_before_the_record_existed_is_still_named(tmp_path):
     mark_brief(config, NOW - 40 * 3600)
     ticked(config, {"morning-brief": (10, 30)})
     assert keys(config) == ["brief"] and keys(config) == ["brief"]
+
+
+def test_the_first_minute_after_a_start_neither_alarms_nor_resets_a_job(tmp_path):
+    off, on = make_config(tmp_path), make_config(tmp_path, brief_time=(7, 45), rhythm_midday=(12, 0))
+    healthy(tmp_path, off)
+    mark_brief(on, NOW - 40 * 3600)
+    mark_rhythm(on, midday=NOW - 10 * 86400)
+    ticked(off, {"trash-clock": (10, 30)})
+    assert keys(off) == []
+    watch._TICKS.clear()  # serve starts again with both jobs; its first sign of life comes before any thread mark
+    assert beat(on.state_dir, now=NOW) and "ticks" not in read_alive(on.state_dir)
+    assert keys(on) == []  # just switched on: the old marks do not count
+    ticked(on, {"morning-brief": (10, 30), "rhythm": (10, 30)})
+    assert keys(on) == []
+    later = NOW + 40 * 3600
+    create_backup(on.state_dir, tmp_path / "no-vault", now=later - 3600)
+    for ticks in ({}, {"rhythm": (10, 30)}, {"morning-brief": (10, 30), "rhythm": (10, 30)}):
+        watch._TICKS.clear()  # another start: the threads come up one after the other
+        ticked(on, ticks, now=later)
+        assert keys(on, now=later) == ["brief", "rhythm"]  # the running trouble does not end, no new limit starts
