@@ -1608,8 +1608,8 @@ class ApprovalBroker:
         Reading and changes to the person's own or the shared lists run without a prompt; a
         change to another person's list, or any change in a turn that carries note or skill
         context (possibly injected text), asks the person first. Nothing is deleted: ``drop``
-        only sets the status to ``dropped`` (there is no reopen yet, so the person has to add
-        the item again), and every change goes to the audit log.
+        only sets the status to ``dropped`` (only the person takes that back, with ``/wieder
+        <n>``), and every change goes to the audit log.
         """
         from .focus import tool_command
 

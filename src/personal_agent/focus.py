@@ -7,8 +7,9 @@ shopping list and a joy island. The rules live here, in code, not in a prompt:
 1. At most MAX_FOCUS open focus items per list (person or "shared"); a fourth goes to "later".
 2. A private item is visible and editable for its owner only, whatever their role.
 3. Done items stay (status "done" with a time), so the evening review can show them;
-   "drop" only sets the status "dropped": the row stays, nothing is ever deleted here, but there is no
-   command to take a drop back yet (a dropped item is added again by hand). A focus item can carry
+   "drop" only sets the status "dropped": the row stays, nothing is ever deleted here. The person takes
+   "done" and "dropped" back with "/wieder <n>" (a point: "/punkt wieder P<n>"); the assistant has no
+   such operation. A focus item can carry
    "waiting for <who or what> [until <date>]": it stays on the list and still counts to the three.
    The evening carry-over moves open focus items that stand for today or earlier to the next day
    (field "day"); nothing is deleted or dropped by it.
@@ -416,6 +417,16 @@ class FocusStore:
             conn.execute("UPDATE items SET status = 'dropped', done_at = ? WHERE id = ?", (self.clock(), item_id))
         return self._change(person, item_id, apply)
 
+    def reopen(self, person: Person, item_id: int) -> Item:
+        """Take "done" or "dropped" back: the item is open again in its list, on the focus list only with room."""
+        def apply(conn: sqlite3.Connection, item: Item) -> None:
+            if item.status == "open":
+                raise FocusError(f"#{item_id} is already open")
+            if item.list == "focus" and self._open_focus(conn, item.owner) >= MAX_FOCUS:
+                raise FocusError(f"focus list is full ({MAX_FOCUS}); finish or move one first")
+            conn.execute("UPDATE items SET status = 'open', done_at = NULL WHERE id = ?", (item_id,))
+        return self._change(person, item_id, apply)
+
     def move(self, person: Person, item_id: int, list_name: str, owner: str | None = None) -> Item:
         """Move an open item to another list (and owner). Into a full focus list: refused."""
         if list_name not in LISTS:
@@ -561,6 +572,20 @@ class FocusStore:
             if point.status not in ("open", "parked"):
                 raise FocusError(f"P{point_id} is {point.status}")
             conn.execute("UPDATE points SET status = 'dropped', done_at = ? WHERE id = ?", (self.clock(), point_id))
+        return self._change_point(person, point_id, source, apply)
+
+    def reopen_point(self, person: Person, point_id: int, source: str = "person") -> Point:
+        """Take "done" or "dropped" back. A dropped suggestion from outside is a suggestion again, not an open point."""
+        if source != "person":
+            raise FocusError("only the person reopens a point")
+
+        def apply(conn: sqlite3.Connection, point: Point) -> None:
+            if point.status not in ("done", "dropped"):
+                raise FocusError(f"P{point_id} is {point.status}")
+            # Only an open point can be done, so a done one was accepted before; a dropped one may never have been.
+            parked = point.status == "dropped" and point.source in FOREIGN_SOURCES
+            conn.execute("UPDATE points SET status = ?, done_at = NULL WHERE id = ?",
+                         ("parked" if parked else "open", point_id))
         return self._change_point(person, point_id, source, apply)
 
     def accept_point(self, person: Person, point_id: int, source: str = "person") -> Point:
@@ -941,6 +966,7 @@ _DECISION_FORWARD = re.compile(r"[eE]#?(\d{1,9})\s+(?:an|to)\s+(\S.*)", re.S)
 YES_WORDS = ("ja", "yes")
 DONE_WORDS = ("erledigt", "done")
 DROP_WORDS = ("verwerfen", "drop")
+REOPEN_WORDS = ("wieder", "reopen")
 SHARED_WORDS = ("gemeinsam", "shared")
 PRIVATE_WORDS = ("privat", "private")
 _ID = re.compile(r"#?(\d{1,9})")
@@ -948,7 +974,8 @@ _WORD_TO_LIST = {word: name for name, words in LIST_WORDS.items() for word in wo
 
 
 def _parse_point(rest: str) -> FocusCommand:
-    """"/punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min]", "/punkt erledigt|verwerfen|annehmen <n>".
+    """"/punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min]", "/punkt erledigt|verwerfen|annehmen <n>",
+    "/punkt wieder P<n>".
 
     The deadline is the last "bis <date>" at the end, so "bis" and "wenn" may also occur in the text; the
     minutes may stand before or after it.
@@ -958,6 +985,12 @@ def _parse_point(rest: str) -> FocusCommand:
         if head.lower() in words:
             match = _POINT_ID.fullmatch(tail.strip())
             return FocusCommand(kind, item_id=int(match.group(1))) if match else FocusCommand("point_usage")
+    if head.lower() in REOPEN_WORDS:  # "/punkt wieder P<n>"; "/punkt wieder anrufen" is a point text
+        found = _POINT_ID.fullmatch(tail.strip())
+        if not tail.strip():
+            return FocusCommand("point_usage")
+        if found:
+            return FocusCommand("point_reopen", item_id=int(found.group(1)))
     if head.lower() in DUE_WORDS:  # "/punkt frist P<n> <date>"; other text starting with the word is a point text
         found = _POINT_DUE.fullmatch(tail.strip())
         if not tail.strip():
@@ -1104,11 +1137,12 @@ def parse_focus_command(text: str) -> FocusCommand | None:
             return FocusCommand("wait_usage")
         return FocusCommand("wait", arg=parts[0].strip(), item_id=item_id,
                             until=parts[1].strip() if len(parts) == 2 else "")
-    if word in DONE_WORDS or word in DROP_WORDS:
+    if word in DONE_WORDS or word in DROP_WORDS or word in REOPEN_WORDS:
         match = _ID.fullmatch(rest)
         if not match:
             return FocusCommand("usage")
-        return FocusCommand("done" if word in DONE_WORDS else "drop", item_id=int(match.group(1)))
+        kind = "done" if word in DONE_WORDS else "drop" if word in DROP_WORDS else "reopen"
+        return FocusCommand(kind, item_id=int(match.group(1)))
     list_name = _WORD_TO_LIST.get(word)
     if list_name is None:
         return None
@@ -1205,8 +1239,9 @@ TEXTS = {
         "you": "you", "shared": "shared", "empty": "(empty)", "added": "added #{id} to {list}",
         "full": "focus list full ({max}): #{id} went to Later",
         "done": "#{id} done: {text}", "dropped": "#{id} dropped: {text}", "moved": "#{id} moved to {list}",
+        "reopened": "#{id} open again: {text}",
         "usage": "usage: /fokus [gemeinsam|privat] <text> · /fokus #<n> [gemeinsam] · /erledigt <n> · "
-                 "/verwerfen <n> · /inbox|/später|/einkauf|/freude [privat] [<text>] · /rückblick [<highlight>] · "
+                 "/verwerfen <n> · /wieder <n> · /inbox|/später|/einkauf|/freude [privat] [<text>] · /rückblick [<highlight>] · "
                  "/guter tag basics|paar|allein|sport|balance|beruf",
         "good_usage": "usage: /guter tag <points> (basics, paar, allein, sport, balance, beruf)",
         "review": "Review {day}", "highlights": "Highlights", "good_day": "Good day",
@@ -1230,11 +1265,13 @@ TEXTS = {
         "note_title": "Day note {day}", "note_done": "Done", "note_highlights": "Highlights",
         "note_carried": "Carried to tomorrow", "note_private": "(+{n} private, not listed)",
         "point_usage": "usage: /punkt [privat] <text> [bis <date>|wenn <condition>] [<n> min] · "
-                       "/punkt erledigt|verwerfen|annehmen <n> · /punkt frist P<n> <date> · /punkte · /zeit · "
+                       "/punkt erledigt|verwerfen|annehmen|wieder P<n> · /punkt frist P<n> <date> · /punkte · /zeit · "
                        "/entscheiden · /entscheidungen",
         "points_title": "Open points", "points_empty": "(no open points)",
         "points_parked": "Suggestions from outside, not accepted yet ({n}) · /punkt annehmen P<n> or /punkt verwerfen P<n>",
         "point_accepted": "P{id} accepted",
+        "point_reopened": "P{id} open again",
+        "point_reparked": "P{id} is a suggestion again; it counts after /punkt annehmen P{id}",
         "point_added": "P{id} added", "point_done": "P{id} done: {text}", "point_dropped": "P{id} dropped: {text}",
         "point_until": "until {date}", "point_when": "when {condition}", "point_min": "{n} min",
         "brief_points": "Open points ({n}): {items}", "brief_points_more": "+{n} more",
@@ -1278,8 +1315,9 @@ TEXTS = {
         "you": "du", "shared": "gemeinsam", "empty": "(leer)", "added": "#{id} in {list} eingetragen",
         "full": "Fokusliste voll ({max}): #{id} liegt unter Später",
         "done": "#{id} erledigt: {text}", "dropped": "#{id} verworfen: {text}", "moved": "#{id} nach {list} verschoben",
+        "reopened": "#{id} wieder offen: {text}",
         "usage": "So geht es: /fokus [gemeinsam|privat] <Text> · /fokus #<n> [gemeinsam] · /erledigt <n> · "
-                 "/verwerfen <n> · /inbox|/später|/einkauf|/freude [privat] [<Text>] · /rückblick [<Highlight>] · "
+                 "/verwerfen <n> · /wieder <n> · /inbox|/später|/einkauf|/freude [privat] [<Text>] · /rückblick [<Highlight>] · "
                  "/guter tag basics|paar|allein|sport|balance|beruf",
         "good_usage": "So geht es: /guter tag <Punkte> (basics, paar, allein, sport, balance, beruf)",
         "review": "Rückblick {day}", "highlights": "Highlights", "good_day": "Guter Tag",
@@ -1304,12 +1342,14 @@ TEXTS = {
         "note_title": "Tagesnotiz {day}", "note_done": "Erledigt", "note_highlights": "Highlights",
         "note_carried": "Auf morgen übertragen", "note_private": "(+{n} privat, nicht aufgeführt)",
         "point_usage": "So geht es: /punkt [privat] <Text> [bis <Datum>|wenn <Bedingung>] [<n> min] · "
-                       "/punkt erledigt|verwerfen|annehmen <n> · /punkt frist P<n> <Datum> · /punkte · /zeit · "
+                       "/punkt erledigt|verwerfen|annehmen|wieder P<n> · /punkt frist P<n> <Datum> · /punkte · /zeit · "
                        "/entscheiden · /entscheidungen",
         "points_title": "Offene Punkte", "points_empty": "(keine offenen Punkte)",
         "points_parked": "Vorschläge von außen, noch nicht angenommen ({n}) · /punkt annehmen P<n> oder "
                          "/punkt verwerfen P<n>",
         "point_accepted": "P{id} angenommen",
+        "point_reopened": "P{id} wieder offen",
+        "point_reparked": "P{id} ist wieder ein Vorschlag, er gilt erst mit /punkt annehmen P{id}",
         "point_added": "P{id} eingetragen", "point_done": "P{id} erledigt: {text}",
         "point_dropped": "P{id} verworfen: {text}",
         "point_until": "bis {date}", "point_when": "wenn {condition}", "point_min": "{n} min",
@@ -1462,6 +1502,10 @@ class FocusService:
         if cmd.kind == "drop":
             item = store.drop(person, cmd.item_id)
             return t["dropped"].format(id=item.id, text=item.text), f"item:{item.id}"
+        if cmd.kind == "reopen":
+            self._person_only(source)  # taking something back is the person's own act
+            item = store.reopen(person, cmd.item_id)
+            return t["reopened"].format(id=item.id, text=item.text), f"item:{item.id}"
         if cmd.kind == "move":
             item = store.move(person, cmd.item_id, cmd.list, SHARED if cmd.shared else None)
             return t["moved"].format(id=item.id, list=t[item.list]), f"item:{item.id}"
@@ -1499,6 +1543,11 @@ class FocusService:
         if cmd.kind == "point_done":
             point = store.complete_point(person, cmd.item_id, src)
             return t["point_done"].format(id=point.id, text=point.text), f"point:{point.id}"
+        if cmd.kind == "point_reopen":
+            self._person_only(source)
+            point = store.reopen_point(person, cmd.item_id, "person")
+            key = "point_reparked" if point.status == "parked" else "point_reopened"
+            return t[key].format(id=point.id) + ": " + self._point_text(point), f"point:{point.id}"
         point = store.drop_point(person, cmd.item_id, src)
         return t["point_dropped"].format(id=point.id, text=point.text), f"point:{point.id}"
 
