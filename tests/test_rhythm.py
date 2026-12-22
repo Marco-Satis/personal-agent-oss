@@ -348,3 +348,46 @@ def test_evening_slot_carries_the_plan_once_per_day(env):
     _steward_points(sched.config, clock.now, ("Angebot", dict(due="2026-12-17", minutes=10)))
     assert sched.tick() == ["evening"] and sched.tick() == []
     assert notifier.sent[0][1].count("Morgen (") == 1
+
+
+# --- a slot shortly before midnight, a broken state file ---------------------------------------------------
+
+def test_an_evening_update_before_midnight_keeps_its_retries_and_its_own_day(env):
+    from personal_agent.focus import OWNER_ID, FocusStore, Person
+    from personal_agent.rhythm import RETRY_AFTER_S
+
+    clock = Clock(ts(29, 23, 45))
+    sched, notifier = make(env, clock, PA_RHYTHM_EVENING="23:45", PA_LANGUAGE="de")
+    state_dir = Path(Config.from_env().state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    store = FocusStore(state_dir, clock=lambda: clock.now)
+    store.add(Person(OWNER_ID), "Angebot", "focus")
+    notifier.results = [False, False, True]
+    assert sched.tick() == []
+    clock.now += RETRY_AFTER_S
+    assert sched.tick() == []
+    clock.now = ts(30, 0, 5) + RETRY_AFTER_S                     # the next try falls after midnight
+    assert sched.tick() == ["evening"] and len(notifier.sent) == 3
+    assert "Auf morgen übertragen: #1 Angebot" in notifier.sent[-1][1]
+    assert [i.day for i in store.items(Person(OWNER_ID), "focus")] == ["2026-10-30"]   # carried once, not twice
+    clock.now += 60
+    assert sched.tick() == []
+
+
+def test_a_weekly_review_before_midnight_is_sent_after_midnight(env):
+    clock = Clock(ts(31, 0, 10))   # Saturday, the slot was Friday 23:50
+    sched, notifier = make(env, clock, PA_RHYTHM_WEEKLY="fri 23:50")
+    assert sched.tick() == ["weekly"] and notifier.sent[0][1].startswith("Weekly review, week 44")
+    assert sched.tick() == []
+
+
+@pytest.mark.parametrize("sent", [[1], "x", {"midday": "2026-10-29"}, {"midday": None, "evening": 3}])
+def test_a_state_file_of_the_wrong_shape_does_not_stop_the_updates(env, sent):
+    clock = Clock(ts(29, 12, 30))
+    sched, notifier = make(env, clock, PA_RHYTHM_MIDDAY="12:30")
+    state_dir = Path(Config.from_env().state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "rhythm.json").write_text(json.dumps({"version": 1, "sent": sent}))
+    assert sched.tick() == ["midday"]
+    clock.now += 60
+    assert sched.tick() == [] and len(notifier.sent) == 1

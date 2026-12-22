@@ -85,6 +85,14 @@ def test_requests_have_the_right_shape(api):
     assert all(path.startswith("/bot<token>/") for path in api.paths)
 
 
+def test_the_fake_shows_a_message_only_with_its_id(api, monkeypatch):
+    """Tests press buttons with the id of a call they see: a call without one made them fail under load."""
+    answer, seen = api._m_sendMessage, []
+    monkeypatch.setattr(api, "_m_sendMessage", lambda body: seen.append(dict(api.calls[-1][1])) or answer(body))
+    client, clock = client_for(api)
+    assert client.send_message(4242, "x", deadline=clock() + 30) == seen[0]["_message_id"]
+
+
 def test_429_cooldown_and_deadline(api):
     client, clock = client_for(api)
     api.fail("sendMessage", 429, retry_after=3)

@@ -245,6 +245,17 @@ def test_journal_byte_cap(tmp_path, monkeypatch):
     assert path.stat().st_size <= 2000 + 200
 
 
+def test_a_torn_last_journal_line_does_not_swallow_the_next_entry(tmp_path):
+    decision = proactive.Decision("r", "M", "sent", "ok", "k")
+    proactive.append_journal(tmp_path, NOON, decision)
+    path = tmp_path / proactive.JOURNAL_FILE
+    with path.open("a") as handle:
+        handle.write('{"t": 17')               # the process died in the middle of a line
+    proactive.append_journal(tmp_path, NOON, decision)
+    assert [e["decision"] for e in proactive.read_journal(tmp_path)] == ["sent", "sent"]
+    assert path.read_text().endswith("}\n") and "\n\n" not in path.read_text()
+
+
 def test_files_are_private_and_state_is_atomic(tmp_path):
     registry = _registry()
     _eval(tmp_path, registry)
@@ -271,6 +282,12 @@ def test_settings_layers_environment_beats_file(tmp_path):
     bad = proactive.load_config(tmp_path, {"PA_PROACTIVE": "maybe", "PA_PROACTIVE_DAILY_LIMIT": "-1",
                                            "PA_PROACTIVE_QUIET": "9-9"})
     assert (bad.mode, bad.daily_limit, bad.quiet) == ("dry", 5, (23, 7))
+
+
+@pytest.mark.parametrize("digits", ["²", "٣", "３"])
+def test_a_daily_limit_in_other_digits_falls_back_to_the_default(tmp_path, digits):
+    assert proactive.value_is_valid("PA_PROACTIVE_DAILY_LIMIT", digits) is False
+    assert proactive.load_config(tmp_path, {"PA_PROACTIVE_DAILY_LIMIT": digits}).daily_limit == 5
 
 
 def test_settings_file_layer_is_read_and_environment_wins(tmp_path, monkeypatch):

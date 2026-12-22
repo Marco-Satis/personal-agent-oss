@@ -172,7 +172,10 @@ def focus_evening_lines(config: "Config", now: float) -> list[str]:
             return []
         service = FocusService(FocusStore(config.state_dir, clock=lambda: now), Person(OWNER_ID), config.language)
         lines = service.evening_lines()
-        carried = service.carry_over()
+        # Name everything that waits for tomorrow, not only what this run moved: a retry of a failed update, or an
+        # item added after "/übertrag", must not hide the items carried earlier today.
+        service.carry_over()
+        carried = service.waiting_for_tomorrow()
         if carried:
             lines.insert(len(lines) - 1, service.t["carried"].format(items=service._items_text(carried)))
         plan = service.plan_evening_line()   # steward V3: tomorrow's block; never raises
@@ -222,7 +225,8 @@ class RhythmScheduler:
 
     def _state(self) -> dict:
         data = read_private_json(self.config.state_dir, STATE_FILE, 16 * 1024, STATE_VERSION) or {}
-        sent = dict(data.get("sent") or {})
+        raw = data.get("sent")
+        sent = {slot: entry for slot, entry in raw.items() if isinstance(entry, dict)} if isinstance(raw, dict) else {}
         sent.update(self._marked)
         return {"version": STATE_VERSION, "sent": sent}
 
@@ -247,28 +251,27 @@ class RhythmScheduler:
         return start
 
     def due(self) -> list[tuple[str, str, float]]:
-        """(slot, key, scheduled) for every slot that is due now and not yet sent."""
+        """(slot, key, scheduled) for every slot that is due now and not yet sent.
+
+        A slot shortly before midnight keeps its hour of grace after midnight, so yesterday's slots count too.
+        """
         now = self.clock()
         today = datetime.fromtimestamp(now).date()
         state = self._state()
-        out: list[tuple[str, str, float]] = []
-        for slot, hm in (("midday", self.config.rhythm_midday), ("evening", self.config.rhythm_evening)):
-            if hm is None:
-                continue
-            at = datetime(today.year, today.month, today.day, hm[0], hm[1]).timestamp()
-            key = f"{slot}:{today.isoformat()}"
-            if (at <= now < at + GRACE_S and state["sent"].get(slot, {}).get("key") != key
-                    and not self._waiting(slot, key, now)):
-                out.append((slot, key, at))
-        weekly = self.config.rhythm_weekly
-        if weekly is not None and today.weekday() == weekly[0]:
-            at = datetime(today.year, today.month, today.day, weekly[1], weekly[2]).timestamp()
-            year, week, _ = today.isocalendar()
-            key = f"weekly:{year}-W{week:02d}"
-            if (at <= now < at + GRACE_S and state["sent"].get("weekly", {}).get("key") != key
-                    and not self._waiting("weekly", key, now)):
-                out.append(("weekly", key, at))
-        return out
+        found: list[tuple[str, str, float]] = []
+        for day in (today - timedelta(days=1), today):
+            for slot, hm in (("midday", self.config.rhythm_midday), ("evening", self.config.rhythm_evening)):
+                if hm is not None:
+                    at = datetime(day.year, day.month, day.day, hm[0], hm[1]).timestamp()
+                    found.append((slot, f"{slot}:{day.isoformat()}", at))
+            weekly = self.config.rhythm_weekly
+            if weekly is not None and day.weekday() == weekly[0]:
+                at = datetime(day.year, day.month, day.day, weekly[1], weekly[2]).timestamp()
+                year, week, _ = day.isocalendar()
+                found.append(("weekly", f"weekly:{year}-W{week:02d}", at))
+        return [(slot, key, at) for slot, key, at in found
+                if at <= now < at + GRACE_S and state["sent"].get(slot, {}).get("key") != key
+                and not self._waiting(slot, key, now)]
 
     def _waiting(self, slot: str, key: str, now: float) -> bool:
         """True while a failed update waits for its next try."""
@@ -291,7 +294,7 @@ class RhythmScheduler:
         t = TEXTS.get(language, TEXTS["en"])
         for slot, key, at in self.due():
             now = self.clock()
-            today = datetime.fromtimestamp(now).date()
+            today = datetime.fromtimestamp(at).date()   # the slot's own day: a retry may run after midnight
             state = self._state()
             snap = self._snapshot(self.config, now)
             if slot == "weekly":
@@ -304,7 +307,8 @@ class RhythmScheduler:
                 title = f"{t[slot]} {datetime.fromtimestamp(at).strftime('%H:%M')}"
                 lines = update_lines(snap, since, datetime.fromtimestamp(since).strftime("%H:%M"), language)
                 if slot == "evening":
-                    lines += focus_evening_lines(self.config, now)
+                    day_end = datetime.combine(today + timedelta(days=1), datetime.min.time()).timestamp() - 1
+                    lines += focus_evening_lines(self.config, min(now, day_end))
                     if snap.proactive:
                         lines.extend(snap.proactive.split("\n"))
             # Marked before sending: a crash mid-send must not repeat the message on restart.

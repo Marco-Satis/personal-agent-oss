@@ -279,9 +279,10 @@ def test_the_evening_update_carries_over_and_writes_the_day_note(tmp_path):
                     "## Auf morgen übertragen\n- #2 Steuer ⏳ wartet auf Amt bis 10.12. ⚠ überfällig\n"
                     "- (+1 privat, nicht aufgeführt)\n")
     assert "Geheim" not in note
-    # a repeat of the evening carries nothing new and still gives the lines; the note is rewritten, not duplicated
+    # a repeat (its delivery failed) carries nothing again and still names what was moved
     again = focus_evening_lines(config, T0 + 30)
-    assert not any(l.startswith("Auf morgen") for l in again)
+    assert again[2] == lines[2] and {i.day for i in store.items(me, "focus")} == {"2026-12-16"}
+    assert vault.read_output("tag-2026-12-15.md") == note
 
 
 def test_the_day_note_is_only_written_into_an_existing_vault(tmp_path):
@@ -335,6 +336,26 @@ def test_the_evening_note_keeps_what_the_carry_command_moved_earlier(tmp_path):
     assert "- #1 Angebot" in vault.read_output("tag-2026-12-15.md").split("## Auf morgen übertragen")[1]
 
 
+def test_an_item_added_after_the_carry_does_not_hide_what_was_moved_before(tmp_path):
+    from personal_agent.focus import OWNER_ID
+    from personal_agent.rhythm import focus_evening_lines
+
+    config, vault, store, service = _carry_setup(tmp_path)
+
+    def noted():
+        return vault.read_output("tag-2026-12-15.md").split("## Auf morgen übertragen")[1]
+
+    service.command(parse_focus_command("/übertrag"))
+    store.add(Person(OWNER_ID), "Steuer", "focus")
+    service.command(parse_focus_command("/übertrag"))          # moves only the new one, the note keeps both
+    assert "- #1 Angebot" in noted() and "- #3 Steuer" in noted()
+    store.complete(Person(OWNER_ID), 3)
+    store.add(Person(OWNER_ID), "Anruf", "focus")
+    lines = focus_evening_lines(config, T0 + 60)
+    assert "Auf morgen übertragen: #1 Angebot; #2 Geheim; #4 Anruf" in lines
+    assert "- #1 Angebot" in noted() and "- #4 Anruf" in noted()
+
+
 def test_a_failing_day_note_never_fails_the_carry_command(tmp_path):
     config, vault, store, service = _carry_setup(tmp_path)
 
@@ -344,3 +365,14 @@ def test_a_failing_day_note_never_fails_the_carry_command(tmp_path):
     service.after_carry = boom
     reply, _ = service.command(parse_focus_command("/übertrag"))
     assert reply.startswith("Auf morgen übertragen")
+
+
+@pytest.mark.parametrize("raw,today,expected", [
+    ("28.12.", date(2027, 1, 5), "2026-12-28"),    # a week ago: overdue, not eleven months ahead
+    ("05.01.", date(2026, 12, 28), "2027-01-05"),
+    ("29.02.", date(2026, 12, 15), "2028-02-29"),  # the next one that exists
+    ("29.02.", date(2028, 3, 1), "2028-02-29"),
+    ("29.02.", date(2097, 1, 1), "2104-02-29"),    # 2100 is no leap year
+])
+def test_a_date_without_a_year_takes_the_nearest_fitting_one(raw, today, expected):
+    assert parse_until(raw, today) == expected

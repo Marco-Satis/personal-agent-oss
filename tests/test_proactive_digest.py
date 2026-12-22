@@ -154,6 +154,23 @@ def test_every_renderer_shows_the_line_only_when_there_is_one(tmp_path):
         assert "Von sich aus" not in without and "Tageslimit" not in without
 
 
+def test_every_held_back_notice_keeps_its_own_line_on_a_channel(tmp_path):
+    texts = [f"- notice {i} " + "x" * 80 for i in range(12)]
+    data = _data(tmp_path, "\n".join(["Zurückgehalten: 12 Hinweise", *texts]))
+    for render in (render_discord, render_plain):
+        for mode in ("counts", "full"):
+            assert set(texts) <= set(render(data, "de", mode, "").splitlines())
+
+
+def test_a_long_block_says_how_many_notices_it_leaves_out(tmp_path):
+    data = _data(tmp_path, "\n".join(["Zurückgehalten: 20 Hinweise", *(f"- notice {i}" for i in range(20))]))
+    for render in (render_discord, render_plain):
+        for mode in ("counts", "full"):
+            text = render(data, "de", mode, "")
+            assert "- notice 14\n+5 weitere\n" in text and "notice 15" not in text
+    assert "- notice 19" in render_markdown(data, "de")       # the file holds all of them
+
+
 def test_the_english_heading(tmp_path):
     data = _data(tmp_path, "Held back by the daily limit: 2 notices")
     assert "## On its own" in render_markdown(data, "en")

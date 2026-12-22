@@ -48,7 +48,7 @@ def _snapshot(directory):
 
 def test_an_empty_state_gives_the_defaults(tmp_path):
     summary = proactive.status_summary(tmp_path, NOW)
-    assert summary == {"mode": "dry", "daily_limit": 5, "quiet": "23-07", "sent_today": {"dry": 0, "on": 0},
+    assert summary == {"mode": "idle (PA_PROACTIVE not set)", "daily_limit": 5, "quiet": "23-07", "sent_today": {"dry": 0, "on": 0},
                        "last_24h": {}, "journal_lines": 0, "paused": [], "held_back_waiting": 0, "newest": []}
 
 
@@ -62,6 +62,14 @@ def test_the_environment_sets_the_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("PA_PROACTIVE_DAILY_LIMIT", "7")
     summary = proactive.status_summary(tmp_path, NOW)
     assert (summary["mode"], summary["daily_limit"]) == ("on", 7)
+
+
+@pytest.mark.parametrize("value,mode", [
+    ("dry", "dry"), ("OFF", "off"), ("on", "on"), ("", "idle (PA_PROACTIVE not set)"),
+    ("yes", "idle (PA_PROACTIVE is not off, dry or on)")])
+def test_the_mode_says_what_the_clock_does(tmp_path, monkeypatch, value, mode):
+    monkeypatch.setenv("PA_PROACTIVE", value)
+    assert proactive.status_summary(tmp_path, NOW)["mode"] == mode
 
 
 def test_the_tally_counts_only_the_last_24_hours(tmp_path):
@@ -140,7 +148,7 @@ def test_the_command_prints_the_overview(tmp_path, capsys):
     _journal(tmp_path, datetime.now().astimezone() - timedelta(hours=1), "collected", "daily_limit", key="z9")
     assert _run(tmp_path) == 0
     out = capsys.readouterr().out
-    assert "mode: dry  daily limit: 5  quiet hours: 23-07" in out
+    assert "mode: idle (PA_PROACTIVE not set)  daily limit: 5  quiet hours: 23-07" in out
     assert "counted today: dry 0, on 0" in out
     assert "last 24 h: collected 1" in out
     assert "held back for the next brief: 0" in out
@@ -157,7 +165,7 @@ def test_the_json_output_is_the_summary(tmp_path, capsys):
     _journal(tmp_path, datetime.now().astimezone() - timedelta(minutes=5))
     assert _run(tmp_path, "--json", "--last", "3") == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["mode"] == "dry" and data["journal_lines"] == 1 and len(data["newest"]) == 1
+    assert data["mode"] == "idle (PA_PROACTIVE not set)" and data["journal_lines"] == 1 and len(data["newest"]) == 1
 
 
 def test_no_file_is_created_or_changed_by_the_command(tmp_path, capsys):

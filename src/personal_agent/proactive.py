@@ -275,7 +275,7 @@ def value_is_valid(key: str, value: str) -> bool:
     if key == "PA_PROACTIVE":
         return text in MODES
     if key == "PA_PROACTIVE_DAILY_LIMIT":
-        return text.isdigit() and int(text) <= MAX_DAILY_LIMIT
+        return text.isascii() and text.isdecimal() and int(text) <= MAX_DAILY_LIMIT
     if key == "PA_PROACTIVE_QUIET":
         if text in ("off", "none", "-"):
             return True
@@ -285,6 +285,21 @@ def value_is_valid(key: str, value: str) -> bool:
         start, end = int(match.group(1)), int(match.group(2))
         return start <= 23 and end <= 23 and start != end
     return True
+
+
+def clock_state(state_dir: Path | str, environ: Mapping[str, str] | None = None) -> str:
+    """What the proactive clock does with the current settings, for the status view: "off", "dry", "on" or "idle (…)".
+
+    Only an explicit value starts the clock (`proactive_tick.active_mode`). Without one `load_config` still falls
+    back to dry for the journal of the existing timers, but no run happens and nothing is measured.
+    """
+    from . import settings
+
+    merged = settings.merged_environ(Path(state_dir), os.environ if environ is None else environ)
+    value = (merged.get("PA_PROACTIVE") or "").strip().lower()
+    if value in MODES:
+        return value
+    return "idle (PA_PROACTIVE is not off, dry or on)" if value else "idle (PA_PROACTIVE not set)"
 
 
 def load_config(state_dir: Path | str, environ: Mapping[str, str] | None = None) -> ProactiveConfig:
@@ -298,7 +313,7 @@ def load_config(state_dir: Path | str, environ: Mapping[str, str] | None = None)
         mode = DEFAULT_MODE
     limit = DEFAULT_DAILY_LIMIT
     raw_limit = (merged.get("PA_PROACTIVE_DAILY_LIMIT") or "").strip()
-    if raw_limit.isdigit() and 0 <= int(raw_limit) <= MAX_DAILY_LIMIT:
+    if raw_limit.isascii() and raw_limit.isdecimal() and int(raw_limit) <= MAX_DAILY_LIMIT:
         limit = int(raw_limit)
     return ProactiveConfig(mode, limit, _parse_quiet(merged.get("PA_PROACTIVE_QUIET")))
 
@@ -314,6 +329,11 @@ def in_quiet_hours(now: datetime, quiet: tuple[int, int] | None) -> bool:
     return start <= hour < end if start < end else (hour >= start or hour < end)
 
 
+def quiet_hours_end_later_today(now: datetime, quiet: tuple[int, int] | None) -> bool:
+    """True when `now` lies in the quiet hours and they are over before midnight."""
+    return quiet is not None and in_quiet_hours(now, quiet) and now.hour < quiet[1]
+
+
 def is_low_time_day(state_dir: Path | str, day: date) -> bool:
     """True when the working plan (availability.json, read only) gives `day` no minutes or the type "wenig"."""
     plan, _hint = availability.load(state_dir)
@@ -321,7 +341,16 @@ def is_low_time_day(state_dir: Path | str, day: date) -> bool:
 
 
 def _empty_bucket() -> dict:
-    return {"sent": 0, "last": {}}
+    """sent: count of the day; last: when each message went out; held: when its text was last collected instead."""
+    return {"sent": 0, "last": {}, "held": {}}
+
+
+def _times(raw: object) -> dict[str, float]:
+    """The {message key: time} entries of a stored table; anything else in it is dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
 # State of a directory whose last write failed (C4-04). It is newer than the file, so the daily limit and the repeat
@@ -341,21 +370,20 @@ def _load_state(directory: Path, day: str) -> dict:
         bucket = data["modes"].get(mode)
         if not isinstance(bucket, dict) or not isinstance(bucket.get("last"), dict):
             continue
-        last = {k: v for k, v in bucket["last"].items()
-                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
         sent = bucket.get("sent")
         same_day = data.get("day") == day and isinstance(sent, int) and not isinstance(sent, bool) and sent >= 0
-        state["modes"][mode] = {"sent": sent if same_day else 0, "last": last}
+        state["modes"][mode] = {"sent": sent if same_day else 0, "last": _times(bucket["last"]),
+                                "held": _times(bucket.get("held"))}
     return state
 
 
 def _save_state(directory: Path, state: dict, now_ts: float) -> None:
     for bucket in state["modes"].values():
-        last = bucket["last"]
-        # an entry older than the longest sensible window is dead weight; keep the newest MAX_KEYS
-        live = {k: v for k, v in last.items() if now_ts - v < 7 * DAY_SECONDS}
-        newest = sorted(live.items(), key=lambda item: item[1], reverse=True)[:MAX_KEYS]
-        bucket["last"] = dict(newest)
+        for table in ("last", "held"):
+            # an entry older than the longest sensible window is dead weight; keep the newest MAX_KEYS
+            live = {k: v for k, v in bucket[table].items() if now_ts - v < 7 * DAY_SECONDS}
+            newest = sorted(live.items(), key=lambda item: item[1], reverse=True)[:MAX_KEYS]
+            bucket[table] = dict(newest)
     saved = persist_or_warn(directory, STATE_FILE, state, prefix=".proactive-",
                             what="proactive throttle state is lost: daily limit and repeat gaps restart after a "
                                  "restart")
@@ -363,6 +391,18 @@ def _save_state(directory: Path, state: dict, now_ts: float) -> None:
         _UNSAVED.pop(str(directory), None)
     else:
         _UNSAVED[str(directory)] = copy.deepcopy(state)
+
+
+def recently_told(state_dir: Path | str, rule: Rule, mode: str, now: datetime) -> set[str]:
+    """The keys of `rule` that went out or were collected for a brief in `mode` within its repeat window (read only)."""
+    directory, prefix = Path(state_dir), f"{rule.id}:"
+    data = _UNSAVED.get(str(directory)) or read_private_json(directory, STATE_FILE, MAX_STATE_BYTES, 1) or {}
+    modes = data.get("modes")
+    bucket = modes.get(mode) if isinstance(modes, dict) else None
+    if not isinstance(bucket, dict):
+        return set()
+    return {k[len(prefix):] for table in ("last", "held") for k, at in _times(bucket.get(table)).items()
+            if k.startswith(prefix) and now.timestamp() - at < rule.throttle.window_s}
 
 
 # --- journal --------------------------------------------------------------------------------------------
@@ -380,9 +420,11 @@ def append_journal(state_dir: Path | str, now: datetime, decision: Decision) -> 
     tmp: str | None = None
     try:
         with file_lock(path):
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            size = os.fstat(fd).st_size
+            torn = size > 0 and os.pread(fd, 1, size - 1) != b"\n"   # a line cut off by a crash or a full disk
             with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+                f.write(("\n" if torn else "") + line + "\n")
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
             if len(lines) <= JOURNAL_MAX_LINES and path.stat().st_size <= JOURNAL_MAX_BYTES:
                 return
@@ -527,11 +569,20 @@ def collect_text(state_dir: Path | str, now_ts: float, rule_id: str, key: str, r
         return False
 
 
-def collected_lines(state_dir: Path | str, now: datetime, window_s: int = DIGEST_WINDOW_S) -> list[str]:
-    """The held-back texts of the window before `now`, oldest first, each as "- text". Never raises."""
+def is_collected(state_dir: Path | str, rule_id: str, key: str) -> bool:
+    """True while the text of this rule and key waits for the next brief or evening update (read only)."""
+    items = _load_collected(Path(state_dir), set_aside=False)
+    return any(i["rule"] == rule_id and i["key"] == key for i in items)
+
+
+def collected_lines(state_dir: Path | str, now: datetime, window_s: int | None = None) -> list[str]:
+    """The held-back texts that wait up to `now`, oldest first, each as "- text". Never raises.
+
+    Without a window every waiting text counts, however old: `clear_collected` drops them all after the listing.
+    """
     try:
         until = now.timestamp()
-        since = until - window_s
+        since = -math.inf if window_s is None else until - window_s
         items = _load_collected(Path(state_dir))
         return [f"- {i['text']}" for i in items if since <= i["t"] <= until]
     except Exception as exc:  # noqa: BLE001 - a brief never fails because of this
@@ -553,20 +604,21 @@ def clear_collected(state_dir: Path | str, upto_ts: float) -> None:
 
 
 DIGEST_LISTED_TEXTS = {
-    "en": "Held back: {n} notices the agent would have sent on its own (last 24 hours)",
-    "de": "Zurückgehalten: {n} Hinweise, die der Agent von sich aus gesendet hätte (letzte 24 Stunden)",
+    "en": "Held back: {n} notices the agent would have sent on its own",
+    "de": "Zurückgehalten: {n} Hinweise, die der Agent von sich aus gesendet hätte",
 }
 
 
 def held_back_summary(state_dir: Path | str, now: datetime, language: str = "en") -> str:
-    """Brief and evening block: the count line of the digest and, below it, the held-back texts. "" if none."""
-    count = digest_line(state_dir, now, language)
+    """Brief and evening block: the held-back texts under a line with their number. "" if none.
+
+    The number is that of the texts listed below it, whatever held them back. Only without a text (its file is gone,
+    or an earlier update listed it) the count line of the journal stands alone.
+    """
     lines = collected_lines(state_dir, now)
-    if not count and not lines:
-        return ""
-    if not count:
-        count = DIGEST_LISTED_TEXTS.get(language, DIGEST_LISTED_TEXTS["en"]).format(n=len(lines))
-    return "\n".join([count, *lines])
+    if not lines:
+        return digest_line(state_dir, now, language)
+    return "\n".join([DIGEST_LISTED_TEXTS.get(language, DIGEST_LISTED_TEXTS["en"]).format(n=len(lines)), *lines])
 
 
 # --- pause (P1c) ------------------------------------------------------------------------------------------
@@ -622,8 +674,9 @@ def status_summary(state_dir: Path | str, now: datetime, config: ProactiveConfig
                    last: int = 20) -> dict:
     """The read-only overview behind `personal-agent proactive status`.
 
-    Settings, the 24-hour tally of decisions, what each mode counted today, the active pauses, how many held-back
-    texts wait for the next brief and the newest `last` journal lines. Identifiers, numbers and decision words only:
+    Settings ("mode" says "idle" when no switch is set: the clock does not run then), the 24-hour tally of decisions,
+    what each mode counted today, the active pauses, how many held-back texts wait for the next brief and the newest
+    `last` journal lines. Identifiers, numbers and decision words only:
     the journal holds no content and no notice text is read out here. Writes nothing and sets nothing aside; an
     unreadable file gives an empty part, never an exception.
     """
@@ -659,7 +712,7 @@ def status_summary(state_dir: Path | str, now: datetime, config: ProactiveConfig
         waiting = len(_load_collected(directory, set_aside=False))
     except Exception:  # noqa: BLE001 - a status view never fails because of one unusable file
         waiting = 0
-    return {"mode": cfg.mode, "daily_limit": cfg.daily_limit,
+    return {"mode": cfg.mode if config is not None else clock_state(directory), "daily_limit": cfg.daily_limit,
             "quiet": None if cfg.quiet is None else f"{cfg.quiet[0]:02d}-{cfg.quiet[1]:02d}",
             "sent_today": _state_sent_today(directory, now.date().isoformat()),
             "last_24h": tally, "journal_lines": len(journal), "paused": pauses, "held_back_waiting": waiting,
@@ -693,6 +746,23 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
     if config.mode == MODE_OFF:
         return done("suppressed", "mode_off", journal=False)
     dry = config.mode != MODE_ON
+    message_key = f"{rule.id}:{key}"
+
+    def hold_back(reason: str) -> Decision:
+        """Quiet hours or a low-time day: keep the text for the next brief, once per repeat window of the rule."""
+        if not dry:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            now_ts = now.timestamp()
+            with file_lock(directory / STATE_FILE):
+                state = _load_state(directory, now.date().isoformat())
+                bucket = state["modes"][MODE_ON]
+                seen = [table[message_key] for table in (bucket["last"], bucket["held"]) if message_key in table]
+                if not seen or now_ts - max(seen) >= rule.throttle.window_s:
+                    if collect_text(directory, now_ts, rule.id, key, reason, text):
+                        bucket["held"][message_key] = now_ts
+                        _save_state(directory, state, now_ts)
+        return done("dry" if dry else "suppressed", reason)
+
     if not rule.enabled:
         return done("dry" if dry else "suppressed", "rule_disabled")
     if rule.existing:
@@ -700,18 +770,13 @@ def evaluate(registry: Registry, rule_id: str, facts: Mapping[str, object], *, k
     if is_paused(directory, rule.id, now.timestamp()):
         return done("dry" if dry else "suppressed", "rule_paused")
     if in_quiet_hours(now, config.quiet):
-        if not dry:
-            collect_text(directory, now.timestamp(), rule.id, key, "quiet_hours", text)
-        return done("dry" if dry else "suppressed", "quiet_hours")
+        return hold_back("quiet_hours")
     if is_low_time_day(directory, now.date()):
-        if not dry:
-            collect_text(directory, now.timestamp(), rule.id, key, "low_time_day", text)
-        return done("dry" if dry else "suppressed", "low_time_day")
+        return hold_back("low_time_day")
 
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     now_ts = now.timestamp()
     bucket_name = MODE_DRY if dry else MODE_ON
-    message_key = f"{rule.id}:{key}"
     with file_lock(directory / STATE_FILE):
         state = _load_state(directory, now.date().isoformat())
         bucket = state["modes"][bucket_name]

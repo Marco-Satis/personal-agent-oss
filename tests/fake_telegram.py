@@ -144,6 +144,9 @@ class FakeBotAPI:
             return
         method = path[len(prefix):]
         with self._cond:
+            if method == "sendMessage":
+                self._next_message += 1
+                body["_message_id"] = self._next_message  # for tests: set before the call becomes visible
             self.calls.append((method, body))
             queued = self._failures.get(method)
             failure = queued.pop(0) if queued else None
@@ -194,11 +197,7 @@ class FakeBotAPI:
         text = body.get("text")
         if not isinstance(text, str) or not text or utf16_len(text) > 4096:
             return 400, {"ok": False, "error_code": 400, "description": "Bad Request: message is too long"}
-        with self._cond:
-            self._next_message += 1
-            message_id = self._next_message
-            body["_message_id"] = message_id  # for tests: the id this call returned
-        return {"message_id": message_id, "chat": {"id": body.get("chat_id"), "type": "private"}, "text": text}
+        return {"message_id": body["_message_id"], "chat": {"id": body.get("chat_id"), "type": "private"}, "text": text}
 
     def _m_answerCallbackQuery(self, body: dict) -> bool:
         return True
