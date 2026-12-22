@@ -17,17 +17,28 @@
   const here = $derived(trail.length ? trail[trail.length - 1].id : '');
   const label = $derived(trail.length ? trail[trail.length - 1].name : rootLabel);
 
+  // The texts of the file view promise a reload of that view; here the person goes on in the dialog.
+  function reason(e) {
+    if (e instanceof ApiError && e.status === 404) return 'Diesen Ordner gibt es nicht mehr. Geh eine Ebene höher und wähle einen anderen.';
+    if (e instanceof ApiError && e.status === 409 && e.body.error !== 'the file root is not available') return 'Der Ordner hat sich gerade geändert. Versuche es noch einmal.';
+    return problem(e);
+  }
+
+  let seq = 0; // of the last request: a late answer must not list another folder than the target shown
   async function open(next) {
+    const own = ++seq;
     load = 'loading';
     note = '';
     try {
       const data = await api(`/api/files?parent=${encodeURIComponent(next)}&limit=200`);
+      if (own !== seq) return;
       folders = (data.entries || []).filter((e) => e.kind === 'dir' && !exclude.includes(e.id));
       load = 'ready';
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) { signedOut(); return; }
+      if (own !== seq) return;
       load = 'error';
-      note = problem(e);
+      note = reason(e);
     }
   }
 
@@ -61,6 +72,7 @@
   </div>
   {#if load === 'error'}
     <p class="error" role="alert">{note || explain(null)}</p>
+    <button type="button" class="btn sm" onclick={() => { heading.focus({ preventScroll: true }); open(here); }}>Noch einmal versuchen</button>
   {:else if load === 'ready'}
     {#if folders.length}
       <ul class="folders" aria-label="Ordner in diesem Ordner">

@@ -1,4 +1,5 @@
 <script>
+  import { tick } from 'svelte';
   import { isImage, isText, sizeText, dateText, textPreview, problem, MAX_TEXT_BYTES } from '../lib/files.js';
   import UndoNotice from './UndoNotice.svelte';
 
@@ -32,6 +33,7 @@
   let busy = $state(false);
   let preview = $state({ state: 'none', text: '', cut: false }); // none | loading | ready | error
   let renameInput = $state();
+  let labelInput = $state();
 
   const isDir = $derived(entry.kind === 'dir');
   const image = $derived(!isDir && isImage(entry.name));
@@ -44,16 +46,20 @@
     heading.focus({ preventScroll: true });
   });
 
-  // The text preview loads once per entry (every read counts against the rate limit).
+  // The text preview loads once per entry and version (every read counts against the rate limit). A new version of the
+  // same file keeps the old text until the new one is there.
   let shownFor = '';
+  let shownId = '';
   $effect(() => {
     const id = entry.id;
-    if (!textable || shownFor === id) return;
-    shownFor = id;
-    preview = { state: 'loading', text: '', cut: false };
+    const version = `${id}:${entry.etag}:${entry.mtime}:${entry.size}`;
+    if (!textable || shownFor === version) return;
+    shownFor = version;
+    if (shownId !== id) preview = { state: 'loading', text: '', cut: false };
+    shownId = id;
     textPreview(id).then(
-      (r) => { if (shownFor === id) preview = { state: 'ready', text: r.text, cut: r.cut }; },
-      () => { if (shownFor === id) preview = { state: 'error', text: '', cut: false }; },
+      (r) => { if (shownFor === version) preview = { state: 'ready', text: r.text, cut: r.cut }; },
+      () => { if (shownFor === version) preview = { state: 'error', text: '', cut: false }; },
     );
   });
 
@@ -71,8 +77,10 @@
     busy = true;
     renameProblem = await onrename(name);
     busy = false;
+    if (!renameProblem) renaming = false;
+    await tick(); // the field is still disabled until the page is updated, and a disabled field takes no focus
     if (renameProblem) renameInput?.focus();
-    else { renaming = false; heading?.focus(); }
+    else heading?.focus();
   }
   async function addLabel(event) {
     event.preventDefault();
@@ -83,11 +91,19 @@
     labelProblem = await onlabels([...labels, label]);
     busy = false;
     if (!labelProblem) labelDraft = '';
+    await focusLabels();
+  }
+  // The button that was used is gone or disabled: go on in the label field, or at the top when 20 labels are reached.
+  async function focusLabels() {
+    await tick();
+    if (labelInput && !labelInput.disabled) labelInput.focus();
+    else heading?.focus();
   }
   async function dropLabel(label) {
     busy = true;
     labelProblem = await onlabels(labels.filter((l) => l !== label));
     busy = false;
+    await focusLabels();
   }
 </script>
 
@@ -161,7 +177,7 @@
     {/if}
     <form class="add" onsubmit={addLabel}>
       <label for="fd-label" class="sr">Neues Etikett</label>
-      <input id="fd-label" class="field" bind:value={labelDraft} maxlength="40" placeholder="Etikett hinzufügen" autocomplete="off" list="fd-known" disabled={busy || labels.length >= 20} />
+      <input id="fd-label" class="field" bind:this={labelInput} bind:value={labelDraft} maxlength="40" placeholder="Etikett hinzufügen" autocomplete="off" list="fd-known" disabled={busy || labels.length >= 20} />
       <datalist id="fd-known">{#each suggestions as s (s)}<option value={s}></option>{/each}</datalist>
       <button type="submit" class="btn sm" disabled={busy || !labelDraft.trim() || labels.length >= 20}>Hinzufügen</button>
     </form>

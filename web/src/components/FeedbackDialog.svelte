@@ -74,6 +74,8 @@
         : e instanceof ApiError && e.status === 403
           ? 'Dafür fehlt dieser Anmeldung die Berechtigung.'
           : explain(e);
+      busy = false;
+      await tick(); // the field is still disabled until the page is updated, and a disabled field takes no focus
       area?.focus();
     } finally {
       busy = false;

@@ -1,4 +1,5 @@
 <script>
+  import { tick } from 'svelte';
   import { api, ApiError, explain } from '../lib/api.js';
   import { signedOut } from '../lib/session.svelte.js';
 
@@ -59,6 +60,8 @@
       problem = e instanceof ApiError && e.status === 401
         ? 'Der Code stimmt nicht. Er wechselt alle 30 Sekunden, nimm den aktuellen aus der App.'
         : explain(e);
+      busy = false;
+      await tick(); // the field is still disabled until the page is updated, and a disabled field takes no focus
       input?.focus();
     } finally {
       busy = false;
