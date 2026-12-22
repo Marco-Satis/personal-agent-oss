@@ -38,7 +38,7 @@ from pathlib import Path
 from ..server import MAX_BODY, Agent, Handler
 from .auth import (
     CODE_FAILS_PER_DAY, DEVICE_COOKIE, DEVICE_MAX_S, PASSKEY_BEGINS_PER_MINUTE, PENDING_COOKIE, PENDING_MAX_FAILS,
-    PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
+    NOTICED_WINDOW_S, NOTICED_WRITES, PENDING_TTL_S, SESSION_COOKIE, SESSION_MAX_S,
     USER_RE, Accounts, AuthError, Busy, Lockout, Pending, RateLimit, Sessions, address_key, csrf_token, device_token, device_user,
     new_totp_secret, otpauth_uri, prepare, server_key, verify_password,
 )
@@ -179,6 +179,9 @@ class WebState:
         # sign-in challenges are public: their own pot, so a flood of them cannot push out a registration (C3-05)
         self.pending_passkey_login = Pending()
         self.passkey_rate = RateLimit(general=PASSKEY_BEGINS_PER_MINUTE)  # begin calls per client address (C3-05)
+        # what an account can trigger at will must not use up the notices a foreign sign-in needs
+        self.feedback_notices = RateLimit(general=NOTICED_WRITES, window_s=NOTICED_WINDOW_S)  # all accounts together
+        self.push_adds = RateLimit(general=NOTICED_WRITES, window_s=NOTICED_WINDOW_S)         # per account
         self.events = live.EventHub()
         self.push: PushSender  # set by make_web_server (needs the configuration)
         self.file_rate = RateLimit(general=FILE_READS_PER_MINUTE)  # file reads per session (D2)
@@ -651,8 +654,9 @@ class WebHandler(Handler):
                           target=note_id)
         except Exception as exc:  # noqa: BLE001 - the note is stored; a missing audit line must not fail it
             log.warning("feedback audit failed: %s", type(exc).__name__)
-        # one key per note: a second note within the hour must not be swallowed as a repeat
-        self._notice(f"New feedback ({data['category']})", key=f"feedback:{note_id}")
+        if not self.web.feedback_notices.hit("feedback"):  # beyond that the note is only stored
+            # one key per note: a second note within the hour must not be swallowed as a repeat
+            self._notice(f"New feedback ({data['category']})", key=f"feedback:{note_id}")
         self._json(200, {"ok": True})
 
     def _web_focus_add(self, params: dict, query: str, body: bytes) -> None:
@@ -851,6 +855,10 @@ class WebHandler(Handler):
             return
         person, endpoint = self.user or "", subscription["endpoint"]
         if not any(p == person and s.get("endpoint") == endpoint for p, s in self.web.push.subscriptions.all()):
+            wait = self.web.push_adds.hit(person)
+            if wait:  # refused rather than stored without its notice
+                self._rate_limited(wait)
+                return
             # before it is stored, so the devices known so far hear of it; and always over ntfy, because a new
             # subscription is what could redirect every later notice
             self._notice(f"web: {person} added a device for notices from {self._address()}",

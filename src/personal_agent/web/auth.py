@@ -828,6 +828,8 @@ class Lockout:
 WRITES_PER_MINUTE = 60          # every writing route, per signed-in session (MB621)
 SENSITIVE_WRITES_PER_MINUTE = 10  # drop, settings and secrets: the narrower bucket
 PASSKEY_BEGINS_PER_MINUTE = 20  # public sign-in challenges per client address (C3-05)
+NOTICED_WRITES = 3              # writes that each cause a security notice: new push devices, feedback ...
+NOTICED_WINDOW_S = 10 * 60      # ... per this window, the one in which the notifier sends at most ten notices
 RATE_WINDOW_S = 60
 MAX_RATE_SESSIONS = 1_000
 
@@ -841,8 +843,9 @@ class RateLimit:
     """
 
     def __init__(self, clock: Callable[[], float] = time.time, general: int | None = None,
-                 sensitive: int | None = None) -> None:
+                 sensitive: int | None = None, window_s: float = RATE_WINDOW_S) -> None:
         self.clock = clock
+        self.window_s = window_s
         self.general = WRITES_PER_MINUTE if general is None else general
         self.sensitive = SENSITIVE_WRITES_PER_MINUTE if sensitive is None else sensitive
         self._calls: OrderedDict[tuple[str, bool], list[float]] = OrderedDict()
@@ -857,10 +860,10 @@ class RateLimit:
             for bucket, limit in (((key, False), self.general), ((key, True), self.sensitive)):
                 if bucket[1] and not sensitive:
                     continue
-                recent = [t for t in self._calls.get(bucket, []) if now - t < RATE_WINDOW_S]
+                recent = [t for t in self._calls.get(bucket, []) if now - t < self.window_s]
                 fresh[bucket] = recent
                 if len(recent) >= limit:
-                    waits.append(recent[len(recent) - limit] + RATE_WINDOW_S - now)
+                    waits.append(recent[len(recent) - limit] + self.window_s - now)
             if waits:
                 for bucket, recent in fresh.items():
                     self._calls.pop(bucket, None)

@@ -532,3 +532,34 @@ def test_every_feedback_note_is_announced(secure):
         assert call(base + "/api/feedback", "POST", {"category": "wunsch", "text": text}, session)[0] == 200
     keys = [key for _, _, key in said.items]
     assert len(set(keys)) == 2 and all(key.startswith("feedback:") for key in keys)
+
+
+def test_a_flood_of_feedback_leaves_the_notices_of_a_foreign_sign_in(secure):
+    _, base, config, _, said, session = secure("auto")
+    for n in range(8):
+        assert call(base + "/api/feedback", "POST", {"category": "wunsch", "text": f"note {n}"}, session)[0] == 200
+    assert len(said.items) == 3  # the notifier sends ten security notices per window, all kinds together
+    assert len((config.state_dir / "feedback.jsonl").read_text().splitlines()) == 8  # but every note is stored
+
+
+def test_a_flood_of_new_devices_is_refused_before_it_uses_up_the_notices(secure):
+    server, base, _, sender, said, session = secure("off")
+
+    def add(n):
+        body = {"endpoint": _sub(n)["endpoint"], "keys": {"p256dh": UA_PUBLIC, "auth": AUTH}}
+        return call(base + "/api/push/subscribe", "POST", body, session)
+
+    assert [add(n)[0] for n in range(3)] == [200] * 3
+    code, headers, answer = add(3)
+    assert code == 429 and answer["error"] == "rate limited" and 1 <= answer["retry_after"] <= 600
+    assert len(said.items) == len(sender.subscriptions.all()) == 3  # never stored without its notice
+    assert add(2)[0] == 200  # renewing a known browser is no news and always works
+    web = server.RequestHandlerClass.web
+    web.push_adds.clock = lambda: time.time() + web.push_adds.window_s + 1
+    assert add(3)[0] == 200 and len(said.items) == 4
+
+
+def test_two_accounts_and_feedback_together_stay_below_the_notice_limit():
+    from personal_agent.web import auth
+
+    assert 3 * auth.NOTICED_WRITES < push.NOTICE_RATE_LIMIT and auth.NOTICED_WINDOW_S == push.NOTICE_RATE_WINDOW_S
